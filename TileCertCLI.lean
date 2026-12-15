@@ -13,6 +13,7 @@ import TileCert.Bridge.Parser
 import TileCert.Bridge.CppExporter
 import TileCert.Isa.AmdIsa
 import TileCert.Isa.PtxIsa
+import TileCert.Isa.SassIsa
 import TileCert.Isa.Ttgir
 
 /-!
@@ -220,6 +221,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_89|sm_90a|sm_100a|sm_120|sm_120a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def readTextFileSafe (path : String) : IO (Except String String) := do
@@ -1875,6 +1877,165 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
 
+private def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array SassKernelResult) : String := Id.run do
+  let mut thms : Array String := #[]
+  let mut kIdx := 0
+  for k in kernels do
+    for s in k.sites do
+      if s.resolved && !s.bankConflictFree && s.kind != .atomic && s.sampleAddrs.size == 32 then
+        if let some fx := suggestPtxFix? k.arch s.accessWidth s.sampleAddrs then
+          let wStr := widthName s.accessWidth
+          let kDoc := sanitizeCommentStr k.name
+          match fx with
+          | .swizzle sw _ _ _ _ =>
+              let addrList := (List.finRange 32).map (fun l => toString (s.sampleAddrs[l.val]?.getD 0))
+              let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
+              let nm := s!"k{kIdx}_pc{s.pc}_suggested_swizzle"
+              thms := thms.push s!"/-- Verified suggested SASS fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
+              thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
+              thms := thms.push "  decide"
+              thms := thms.push ""
+          | .padRowStride base stride pad _ =>
+              let nm := s!"k{kIdx}_pc{s.pc}_suggested_pad"
+              thms := thms.push s!"/-- Verified suggested SASS row-stride padding fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): +{pad}B. -/"
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) := by"
+              thms := thms.push "  decide"
+              thms := thms.push ""
+    kIdx := kIdx + 1
+  if thms.isEmpty then return certTxt
+  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
+  let body := String.intercalate "\n" thms.toList
+  withImport.replace "end TileCert.Cert.Sass" (body ++ "end TileCert.Cert.Sass")
+
+private def sassCurrentFindingKeys (kernels : Array SassKernelResult) (hotOnly : Bool := false) : List String := Id.run do
+  let mut keys : List String := []
+  for k in kernels do
+    for s in k.sites do
+      if hotOnly && !s.inLoop then continue
+      if s.resolved && (s.maxWay > 1 || s.excessWavefronts > 0) then
+        keys := keys ++ [s!"{k.name}|bank_conflict|{s.opcode}"]
+      if s.misaligned then
+        keys := keys ++ [s!"{k.name}|alignment_trap|{s.opcode}"]
+      if s.writeRace then
+        keys := keys ++ [s!"{k.name}|write_race|{s.opcode}"]
+    for ps in k.parametricSites do
+      if hotOnly && !ps.inLoop then continue
+      if ps.verdict == .alwaysConflict then
+        keys := keys ++ [s!"{k.name}|bank_conflict|{ps.opcode}"]
+  return keys
+
+private def cmdAuditSass (args : List String) : IO UInt32 := do
+  let o ← match parseAuditOpts args false with
+    | .ok o => pure o
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let archOverride : Option String :=
+    match o.archRaw with
+    | some v => if v.toLower == "auto" then none else some v
+    | none => none
+  let baseKeys? ← match ← preloadBaselineSafe o with
+    | .ok bk => pure bk
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let (srcName, text) ← match ← readAuditInputSafe o.filePath with
+    | .ok pair => pure pair
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let rawKernels := auditSassText text archOverride o.checkGlobal
+  let kernels :=
+    if o.firstPartyOnly then rawKernels.filter (fun k => !isVendorMangledKernel k.name)
+    else rawKernels
+  if let some cp := o.certOut then
+    let baseCert := emitSassLeanCert kernels o.maxCertSites
+    let certTxt := if o.suggestFix then appendSassSuggestedFixCerts baseCert kernels else baseCert
+    if let .error e := ← writeFileSafe cp certTxt then
+      IO.eprintln s!"ERROR: {e}"; return 2
+  let hasErrors := kernels.any fun k =>
+    k.errorSites > 0 ||
+    (o.strictMode && (k.unresolvedSites > 0 || k.parametricSites.any (fun ps => ps.verdict != .alwaysBcf)))
+  if o.sarifMode then
+    let mut findings : List SarifFinding := []
+    for k in kernels do
+      for s in k.sites do
+        if o.hotOnly && !s.inLoop then continue
+        let fUri := s.sourceFile.getD srcName
+        let fLine := s.sourceLine.getD 1
+        if s.misaligned then
+          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := fUri, line := fLine }]
+        if s.writeRace then
+          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := fUri, line := fLine }]
+        if s.resolved && !s.bankConflictFree then
+          let fixSuffix :=
+            if o.suggestFix then
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              | some f => s!" | suggested fix: {f}"
+              | none => ""
+            else ""
+          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := fUri, line := fLine }]
+      for ps in k.parametricSites do
+        if o.hotOnly && !ps.inLoop then continue
+        let fUri := ps.sourceFile.getD srcName
+        let fLine := ps.sourceLine.getD 1
+        if ps.verdict == .alwaysConflict then
+          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} unconditional parametric conflict over {ps.paramName} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+        else if ps.verdict == .conditionalBcf then
+          findings := findings ++ [{ ruleId := "tilecert/parametric-precondition", level := "note", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} conditional BCF: {ps.precondition} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+      for w in k.warnings do
+        findings := findings ++ [{ ruleId := "tilecert/sass-pattern", level := "note", message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
+    IO.println (emitSarifJson findings)
+  else if o.jsonMode then
+    let kJsons := kernels.toList.map sassKernelToJson
+    IO.println ("{" ++ s!"\"file\":\"{jsonEscape srcName}\",\"kernels\":[{String.intercalate "," kJsons}]" ++ "}")
+  else
+    let fmtLoc (sf : Option String) (sl : Option Nat) : String :=
+      match sf, sl with
+      | some f, some l => s!" @ {f}:{l}"
+      | some f, none   => s!" @ {f}"
+      | _, _           => ""
+    for k in kernels do
+      let paramConf := k.parametricSites.foldl (fun acc ps => if ps.verdict == .alwaysConflict then acc + 1 else acc) 0
+      let tag := if k.errorSites > 0 then "FAIL" else if k.conflictSites + paramConf > 0 || !k.warnings.isEmpty then "WARN" else "PASS"
+      let totalSites := k.sites.size + k.parametricSites.size
+      let resolvedCnt := (k.sites.size - k.unresolvedSites) + k.parametricSites.size
+      let paramSuffix := if k.parametricSites.isEmpty then "" else s!" param={k.parametricSites.size}"
+      IO.println s!"[{tag}] {srcName} :: {k.name} ({k.arch}) instrs={k.totalInstrs} sites={resolvedCnt}/{totalSites}{paramSuffix} conflicts={k.conflictSites + paramConf} errors={k.errorSites}"
+      let st := k.stats
+      IO.println s!"  SASS SMEM: LDS.32={st.lds32} LDS.64={st.lds64} LDS.128={st.lds128} STS.32={st.sts32} STS.64={st.sts64} STS.128={st.sts128} LDSM={st.ldsm} STSM={st.stsm} LDGSTS={st.ldgsts} ATOMS={st.atoms} | SPILLS(LDL/STL)={st.ldlSpills}/{st.stlSpills}"
+      for s in k.sites do
+        if o.hotOnly && !s.inLoop then continue
+        let pcHex := String.ofList (Nat.toDigits 16 s.pc)
+        let loc := fmtLoc s.sourceFile s.sourceLine
+        if !s.resolved then
+          IO.println s!"  [UNRESOLVED] pc=0x{pcHex} {s.opcode} (active={s.activeLanes}){loc}"
+        else if s.misaligned || s.writeRace then
+          IO.println s!"  [ERR] pc=0x{pcHex} {s.opcode} misaligned={s.misaligned} writeRace={s.writeRace} maxWay={s.maxWay}{loc}"
+        else if !s.bankConflictFree then
+          let fixSuffix :=
+            if o.suggestFix then
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              | some f => s!" -> FIX: {f}"
+              | none => ""
+            else ""
+          IO.println s!"  [CONFLICT] pc=0x{pcHex} {s.opcode} maxWay={s.maxWay} excess={s.excessWavefronts} active={s.activeLanes}{loc}{fixSuffix}"
+        else
+          IO.println s!"  [BCF] pc=0x{pcHex} {s.opcode} ({reprStr s.accessWidth}, active={s.activeLanes}){loc}"
+      for ps in k.parametricSites do
+        if o.hotOnly && !ps.inLoop then continue
+        let pcHex := String.ofList (Nat.toDigits 16 ps.pc)
+        let loc := fmtLoc ps.sourceFile ps.sourceLine
+        IO.println s!"  [PARAM:{ps.verdict.toStr}] pc=0x{pcHex} {ps.opcode} ({ps.paramName}, worstWay={ps.worstWay}) {ps.precondition}{loc}"
+      for g in k.globalSites do
+        let pcHex := String.ofList (Nat.toDigits 16 g.pc)
+        let loc := fmtLoc g.sourceFile g.sourceLine
+        if g.resolved then
+          let gtag := if g.coalesced then "COALESCED" else "UNCOALESCED"
+          IO.println s!"  [GLOBAL:{gtag}] pc=0x{pcHex} {g.opcode} sectors={g.distinctSectors}/{g.optimalSectors}{loc}"
+      for w in k.warnings do
+        IO.println s!"  [WARN] {w}"
+    if let some cp := o.certOut then
+      IO.println s!"EMITTED_CERT={cp}"
+  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) hasErrors
+
 private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let mut filePath : Option String := none
   let mut arch : String := "auto"
@@ -2480,6 +2641,7 @@ def main (args : List String) : IO UInt32 := do
       | "check-sf"       => cmdCheckSf rest
       | "audit-amdgpu"   => cmdAuditAmdGpu rest
       | "audit-ptx"      => cmdAuditPtx rest
+      | "audit-sass"     => cmdAuditSass rest
       | "audit-ttgir"    => cmdAuditTtgir rest
       | _ =>
           IO.eprintln s!"ERROR: unknown subcommand '{cmd}'"

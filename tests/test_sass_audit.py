@@ -1,0 +1,1136 @@
+"""End-to-end tests for native NVIDIA SASS auditing (`tilecert-lean audit-sass`)."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+TILECERT_CLI = [sys.executable, "-m", "tilecert.cli"]
+
+
+def run_sass(sass_text: str, *extra_args: str, tmp_path: Path):
+    p = tmp_path / "test.sass"
+    p.write_text(sass_text)
+    return subprocess.run(
+        [str(BIN), "audit-sass", str(p), *extra_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_sass_sm120_smem_and_global_coalesced(tmp_path: Path):
+    """SM120 shared memory staging + descriptor-addressed LDG/STG coalescing."""
+    sass = """
+Fatbin elf code:
+================
+arch = sm_120
+	.target	sm_120
+		Function : vector_smem_sm120
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR4, SR_CTAID.X ;
+        /*0020*/  LDC R9, c[0x0][0x360] ;
+        /*0030*/  IMAD R5, R9, UR4, R0 ;
+        /*0040*/  LDC.64 R2, c[0x0][0x380] ;
+        /*0050*/  LDCU.64 UR6, c[0x0][0x358] ;
+        /*0060*/  IMAD.WIDE R2, R5, 0x4, R2 ;
+        /*0070*/  LDG.E R3, desc[UR6][R2.64] ;
+        /*0080*/  S2UR UR5, SR_CgaCtaId ;
+        /*0090*/  UMOV UR4, 0x400 ;
+        /*00a0*/  ULEA UR4, UR5, UR4, 0x18 ;
+        /*00b0*/  LEA R7, R0, UR4, 0x2 ;
+        /*00c0*/  STS [R7], R3 ;
+        /*00d0*/  LDS R8, [R7] ;
+        /*00e0*/  STG.E desc[UR6][R2.64], R8 ;
+        /*00f0*/  EXIT ;
+"""
+    r = run_sass(sass, "--check-global", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert len(data["kernels"]) == 1
+    k = data["kernels"][0]
+    assert k["arch"] == "sm_120"
+    assert k["conflict_sites"] == 0
+    assert k["unresolved_sites"] == 0
+    assert k["error_sites"] == 0
+    assert len(k["sites"]) == 2
+    assert all(s["bank_conflict_free"] for s in k["sites"])
+    assert len(k["global_sites"]) == 2
+    assert all(g["coalesced"] and g["distinct_sectors"] == 4 for g in k["global_sites"])
+
+
+def test_sass_sm89_scaled_reg_addressing(tmp_path: Path):
+    """SM89 `[R11.X4]` register-scaled shared memory addressing."""
+    sass = """
+arch = sm_89
+		Function : vector_smem_sm89
+        /*0000*/  S2R R11, SR_TID.X ;
+        /*0010*/  STS [R11.X4], R6 ;
+        /*0020*/  IMAD.SHL.U32 R4, R11, 0x4, RZ ;
+        /*0030*/  LDS R5, [R4] ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["conflict_sites"] == 0
+    assert k["error_sites"] == 0
+    assert len(k["sites"]) == 2
+    assert all(s["bank_conflict_free"] and not s["misaligned"] for s in k["sites"])
+
+
+def test_sass_stsm_and_lds128_conflict_plus_swizzle_fix(tmp_path: Path):
+    """SM120a STSM.16.M88.4 and LDS.128 at 32B stride cause 2-way conflict; Swizzle<3,4,3> fixes it."""
+    sass = """
+arch = sm_120a
+		Function : stsm_epilogue_stride32
+        /*0000*/  S2R R17, SR_TID.X ;
+        /*0010*/  S2UR UR5, SR_CgaCtaId ;
+        /*0020*/  UMOV UR4, 0x400 ;
+        /*0030*/  ULEA UR4, UR5, UR4, 0x18 ;
+        /*0040*/  LEA R0, R17, UR4, 0x5 ;
+        /*0050*/  STSM.16.M88.4 [R0], R4 ;
+        /*0060*/  LDS.128 R12, [R0] ;
+        /*0070*/  EXIT ;
+"""
+    r = run_sass(sass, "--suggest-fix", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "maxWay=2 excess=4" in r.stdout
+    assert "FIX: Swizzle<3,4,3>" in r.stdout
+
+
+def test_sass_lop3_xor_swizzle_eliminates_conflict(tmp_path: Path):
+    """LOP3.LUT (0x3c = a ^ b) XOR swizzle eliminates 32-way bank conflict in SASS."""
+    sass = """
+arch = sm_90a
+		Function : swizzled_col_load
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+        /*0020*/  IMAD.SHL.U32 R2, R0, 0x4, RZ ;
+        /*0030*/  LOP3.LUT R2, R2, 0x7c, RZ, 0xc0, !PT ;
+        /*0040*/  LOP3.LUT R3, R1, R2, RZ, 0x3c, !PT ;
+        /*0050*/  LDS R4, [R3] ;
+        /*0060*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 1
+    assert k["sites"][0]["bank_conflict_free"]
+
+
+def test_sass_detects_ptxas_lds64_split_and_hot_spills(tmp_path: Path):
+    """Detects consecutive +4B LDS.32 splits (FBGEMM#6979) and PATTERN-09 hot-loop LDL/STL spills."""
+    sass = """
+arch = sm_90a
+		Function : fbgemm_split_lds32_and_spill
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  LDS R5, [R1+0x4] ;
+        /*0040*/  STL [R2], R4 ;
+        /*0050*/  LDL R6, [R2] ;
+        /*0060*/  BRA 0x20 ;
+        /*0070*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["stats"]["lds_32"] == 2
+    assert k["stats"]["ldl_spills"] == 1
+    assert k["stats"]["stl_spills"] == 1
+    assert k["stats"]["hot_spills"] == 2
+    assert any("LDS.64" in w for w in k["warnings"])
+    assert any("PATTERN-09" in w for w in k["warnings"])
+
+
+def test_sass_emit_cert_typechecks(tmp_path: Path):
+    """Emitted SASS Lean 4 certificate typechecks independently via `lake env lean`."""
+    sass = """
+arch = sm_120
+		Function : clean_lds128_cert
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x4 ;
+        /*0020*/  LDS.128 R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    cert_path = tmp_path / "SassCert.lean"
+    r = run_sass(sass, "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert cert_path.exists()
+    cert_txt = cert_path.read_text()
+    assert "MaskedBankConflictFree .load .b128" in cert_txt
+    code_lines = [ln for ln in cert_txt.splitlines() if "Zero `sorry`" not in ln]
+    code_body = "\n".join(code_lines)
+    assert "sorry" not in code_body and "native_decide" not in code_body
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr
+
+
+def test_sass_sm120_pipelined_uiadd3_voteu_and_predicated_ldgsts(tmp_path: Path):
+    """SM120 2-predicate UIADD3, VOTEU.ALL, @!P0 predicated LDGSTS, and dead @!PT LDS filtering."""
+    sass = """
+arch = sm_120
+		Function : pipelined_tile_kernel
+        /*0010*/  S2R R20, SR_TID.X ;
+        /*0020*/  S2UR UR6, SR_CgaCtaId ;
+        /*0040*/  UMOV UR4, 0x400 ;
+        /*0050*/  UIADD3 UR5, UPT, UPT, UR4, 0x400, URZ ;
+        /*0080*/  ULEA UR7, UR6, UR4, 0x18 ;
+        /*0090*/  ULEA UR5, UR6, UR5, 0x18 ;
+        /*00a0*/  ISETP.GT.U32.AND P0, PT, R20.reuse, 0xf, PT ;
+        /*00c0*/  SHF.L.U32 R0, R20, 0x4, RZ ;
+        /*00e0*/  LOP3.LUT R6, R0, 0xf0, RZ, 0xc0, !PT ;
+        /*0100*/  IADD R7, R0, UR7 ;
+        /*0110*/  VOTEU.ALL UP0, P0 ;
+        /*0120*/  @!P0 IADD R9, R0.reuse, UR5 ;
+        /*0130*/  @!PT LDS RZ, [RZ] ;
+        /*0160*/  LDGSTS.E.LTC128B.128 [R7], desc[UR8][R2.64] ;
+        /*0170*/  @!UP0 UIADD3 UR4, UPT, UPT, UR4, 0x400, URZ ;
+        /*0180*/  @!P0 LDGSTS.E.LTC128B.128 [R9], desc[UR8][R4.64] ;
+        /*0190*/  @!UP0 ULEA UR4, UR6, UR4, 0x18 ;
+        /*01c0*/  @!P0 IADD R21, R0, UR4 ;
+        /*01d0*/  @!P0 LDGSTS.E.LTC128B.128 [R21+0x100], desc[UR8][R4.64+0x100] ;
+        /*0240*/  LDSM.16.M88.2 R10, [R6+UR5] ;
+        /*0250*/  LDSM.16.M88.4 R12, [R0+UR7] ;
+        /*02f0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["stats"]["lds_32"] == 0  # dead @!PT LDS filtered
+    assert len(k["sites"]) == 5  # 3 LDGSTS + 2 LDSM, all resolved and BCF
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_suggest_fix_cert_typechecks(tmp_path: Path):
+    """`audit-sass --suggest-fix --emit-cert` emits kernel-checked Swizzle.Valid + BCF theorems."""
+    sass = """
+arch = sm_120a
+		Function : stsm_conflict_fix_cert
+        /*0000*/  S2R R17, SR_TID.X ;
+        /*0010*/  UMOV UR4, 0x400 ;
+        /*0020*/  LEA R0, R17, UR4, 0x5 ;
+        /*0030*/  STSM.16.M88.4 [R0], R4 ;
+        /*0040*/  EXIT ;
+"""
+    cert_path = tmp_path / "SassFixCert.lean"
+    r = run_sass(sass, "--suggest-fix", "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    txt = cert_path.read_text()
+    assert "suggested_swizzle_valid" in txt
+    assert "suggested_swizzle_bcf" in txt
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr
+
+
+def test_python_cli_audit_and_compare_sass(tmp_path: Path):
+    """Python CLI `tilecert audit` and `tilecert compare` support `.sass` directly."""
+    before_sass = tmp_path / "before.sass"
+    after_sass = tmp_path / "after.sass"
+    before_sass.write_text("""
+arch = sm_90a
+		Function : vec_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS.64 R4, [R1] ;
+        /*0030*/  EXIT ;
+""")
+    after_sass.write_text("""
+arch = sm_90a
+		Function : vec_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  LDS R5, [R1+0x4] ;
+        /*0040*/  EXIT ;
+""")
+    ra = subprocess.run([*TILECERT_CLI, "audit", str(before_sass)], capture_output=True, text=True, check=False)
+    assert ra.returncode == 0, ra.stdout + ra.stderr
+    assert "vec_kernel" in ra.stdout
+
+    rc = subprocess.run([*TILECERT_CLI, "compare", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
+    assert rc.returncode == 1, rc.stdout + rc.stderr
+    cmp_doc = json.loads(rc.stdout)
+    assert cmp_doc["passed"] is False
+    assert cmp_doc["kernels"][0]["vectorization_regression"] is True
+
+
+def test_sass_sm90a_leahi_signed_div_bias_fbgemm_pattern(tmp_path: Path):
+    """SM90a `SHF.R.S32.HI` + `LEA.HI` signed `tid / 2^k` division bias (FBGEMM#6979 pattern)."""
+    sass = """
+arch = sm_90a
+		Function : leahi_div_bias_kernel
+        /*0010*/  S2R R0, SR_TID.X ;
+        /*0020*/  SHF.R.S32.HI R3, RZ, 0x1f, R0 ;
+        /*0030*/  LEA.HI R2, R3, R0, RZ, 0x2 ;
+        /*0040*/  SHF.R.S32.HI R4, RZ, 0x2, R2 ;
+        /*0050*/  UMOV UR4, 0x400 ;
+        /*0060*/  LEA R7, R4, UR4, 0x7 ;
+        /*0070*/  LDS.128 R12, [R7] ;
+        /*0080*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert len(k["sites"]) == 1
+    assert k["sites"][0]["resolved"] is True
+    assert k["sites"][0]["max_way"] == 2
+
+
+def test_sass_sm120a_annotations_and_viadd_prmt_sgxt(tmp_path: Path):
+    """SM120a `&wr=...`/`?trans1` scoreboard annotations + VIADD/SGXT/CS2R parse cleanly."""
+    sass = """
+	code for sm_120a
+		Function : sm120a_annotated_kernel
+        /*0000*/  S2R R0, SR_TID.X                                                ?trans1;
+        /*0010*/  CS2R R8, SRZ                                                    ?WAIT3_END_GROUP;
+        /*0020*/  SGXT.U32 R1, R0, 0x5                                            ?trans1;
+        /*0030*/  VIADD R2, R1, R8                                                ?trans1;
+        /*0040*/  LEA R4, R2, RZ, 0x4                                             ?trans1;
+        /*0050*/  LDS.128 R4, [R4+0xe0]                               &wr=0x1     ?trans1;
+        /*0060*/  EXIT                                                            ?trans1;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["arch"] == "sm_120a"
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["error_sites"] == 0
+
+
+def test_sass_leahi_3op_cub_padding_no_false_conflict(tmp_path: Path):
+    """3-operand `LEA.HI.SX32 Rd, Ra, Rb, 0x1b` implements CUB `idx + (idx >> 5)` padding."""
+    sass = """
+	code for sm_90a
+		Function : cub_warp_transpose_padded
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x4 ;
+        /*0020*/  LEA.HI.SX32 R1, R1, R1, 0x1b ;
+        /*0030*/  LEA R1, R1, RZ, 0x2 ;
+        /*0040*/  LDS R4, [R1] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+
+
+def test_sass_stsm_x2_pointer_lane_mask_no_false_write_race(tmp_path: Path):
+    """`STSM.16.M88.2` only uses lanes 0..15 pointers (lanes 16..31 ignored by hardware)."""
+    sass = """
+	code for sm_120a
+		Function : stsm_x2_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT R1, R0, 0xf, RZ, 0xc0, !PT ;
+        /*0020*/  LEA R2, R1, RZ, 0x4 ;
+        /*0030*/  STSM.16.M88.2 [R2], R4 ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["error_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 16
+    assert k["sites"][0]["write_race"] is False
+
+
+def test_sass_arch_code_for_sm89_and_first_party_filter(tmp_path: Path):
+    """Detects `code for sm_89` and filters CUB vendor kernels under `--first-party-only`."""
+    sass = """
+	code for sm_89
+		Function : _ZN3cub17CUB_200802_SM_89012VendorKernelEv
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDS R2, [R0] ;
+        /*0020*/  EXIT ;
+		Function : first_party_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  LDS R2, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    r = run_sass(sass, "--first-party-only", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    ks = json.loads(r.stdout)["kernels"]
+    assert len(ks) == 1
+    assert ks[0]["name"] == "first_party_kernel"
+    assert ks[0]["arch"] == "sm_89"
+    assert ks[0]["conflict_sites"] == 0
+
+
+def test_sass_uniform_sts_after_branch_no_false_write_race(tmp_path: Path):
+    """Warp-leader uniform `STS [UR7+0x1c0]` after a branch is not flagged as a 32-lane write race."""
+    sass = """
+	code for sm_100a
+		Function : warp_specialized_uniform_sts
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR7, 0x100 ;
+        /*0020*/  @!P0 BRA 0x40 ;
+        /*0030*/  STS [UR7+0x1c0], R4 ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["sites"][0]["write_race"] is False
+
+
+def test_sass_unresolved_coverage_and_hot_only_exit(tmp_path):
+    """`smem_sites_sliced` tracks resolved sites only, and `--hot-only` filters exit keys."""
+    sass = """
+\tcode for sm_90a
+\tFunction : cold_conflict_and_unresolved
+\t/*0000*/ S2R R0, SR_TID.X ;
+\t/*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+\t/*0020*/ LDS R2, [R1] ;
+\t/*0030*/ LDS R3, [R99] ;
+\t/*0040*/ EXIT ;
+"""
+    p = tmp_path / "cold.sass"
+    p.write_text(sass)
+    empty_base = tmp_path / "base.json"
+    empty_base.write_text('{"findings": []}\n')
+
+    r_all = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--baseline", str(empty_base), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_all.returncode == 1
+    k = json.loads(r_all.stdout)["kernels"][0]
+    assert k["smem_sites_total"] == 2
+    assert k["resolved_sites"] == 1
+    assert k["smem_sites_sliced"] == 1
+    assert "smem_site_reports" not in k
+
+    r_hot = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--baseline", str(empty_base), "--hot-only", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_hot.returncode == 0
+
+    r_strict = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--strict", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_strict.returncode == 1
+
+
+def test_sass_imad_hi_barrett_division(tmp_path: Path):
+    """Exact 64-bit signed `IMAD.HI` and unsigned `IMAD.HI.U32` resolve magic-number div/mod."""
+    sass = """
+	code for sm_90a
+		Function : barrett_div_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.HI.U32 R1, R0, 0xaaaaaaab, RZ ;
+        /*0020*/  SHF.R.U32.HI R1, RZ, 0x1, R1 ;
+        /*0030*/  IMAD R2, -R1, 0x3, R0 ;
+        /*0040*/  LEA R3, R2, RZ, 0x2 ;
+        /*0050*/  LDS R4, [R3] ;
+        /*0060*/  IADD3 R5, R0, 0xb0, RZ ;
+        /*0070*/  IMAD.HI R6, R5, -0x4de9bd37, R5 ;
+        /*0080*/  SHF.R.S32.HI R6, RZ, 0x7, R6 ;
+        /*0090*/  LEA R7, R6, RZ, 0x2 ;
+        /*00a0*/  LDS R8, [R7] ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert len(k["sites"]) == 2
+    # Both `tid % 3 * 4` (broadcasts across 3 words) and `(tid + 176) / 184 * 4` (0 or 4) are BCF!
+    assert k["conflict_sites"] == 0
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_const_bank_param_no_zero_annihilation_and_parametric(tmp_path: Path):
+    """`c[0x0][off]` runtime stride never zero-annihilates and triggers exact mod-128B parametric check."""
+    sass = """
+	code for sm_90a
+		Function : param_stride_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDC R9, c[0x0][0x168] ;
+        /*0020*/  IMAD R4, R0, R9, RZ ;
+        /*0030*/  LEA R4, R4, RZ, 0x2 ;
+        /*0040*/  LDS R5, [R4] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["smem_sites_total"] == 1
+    assert k["smem_sites_sliced"] == 0
+    assert k["resolved_sites"] == 1
+    assert len(k["parametric_sites"]) == 1
+    ps = k["parametric_sites"][0]
+    assert ps["param_name"] == "c[0x0][0x168]"
+    assert ps["verdict"] == "CONDITIONAL_BCF"
+    assert ps["worst_way"] == 32
+    assert ps["periodicity_proved"] is True
+
+
+def test_sass_shfl_bfly_idx_up_down(tmp_path: Path):
+    """Concrete 32-lane `SHFL.{BFLY,IDX,UP,DOWN}` resolves shuffle-computed SMEM addresses."""
+    sass = """
+	code for sm_90a
+		Function : shfl_smem_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHFL.BFLY PT, R1, R0, 0x1, 0x1f ;
+        /*0020*/  LEA R2, R1, RZ, 0x2 ;
+        /*0030*/  LDS R4, [R2] ;
+        /*0040*/  SHFL.IDX PT, R3, R2, RZ, 0x1f ;
+        /*0050*/  LDS R5, [R3] ;
+        /*0060*/  SHFL.UP PT, R6, R0, 0x1, RZ ;
+        /*0070*/  SHFL.DOWN PT, R7, R0, 0x1, 0x1f ;
+        /*0080*/  LEA R8, R6, RZ, 0x2 ;
+        /*0090*/  LEA R9, R7, RZ, 0x2 ;
+        /*00a0*/  LDS R10, [R8] ;
+        /*00b0*/  LDS R11, [R9] ;
+        /*00c0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 4
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_cfg_diamond_join_dead_branch_and_warpspec(tmp_path: Path):
+    """CFG prevents post-EXIT poison, resolves warpspecialized BRA.U roles, and joins differing defs soundly."""
+    sass = """
+	code for sm_100a
+		Function : cfg_warpspec_and_join
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR0, SR_WARPID ;
+        /*0020*/  LEA R4, R0, RZ, 0x2 ;
+        /*0030*/  UISETP.EQ.AND UP0, UPT, UR0, URZ, UPT ;
+        /*0040*/  BRA.U !UP0, 0x80 ;
+        /*0050*/  LDS R4, [R4] ;
+        /*0060*/  MOV R4, R99 ;
+        /*0070*/  EXIT ;
+        /*0080*/  LDS R5, [R4] ;
+        /*0090*/  @P6 BRA 0xc0 ;
+        /*00a0*/  LEA R10, R0, RZ, 0x2 ;
+        /*00b0*/  BRA 0xd0 ;
+        /*00c0*/  LEA R10, R0, RZ, 0x3 ;
+        /*00d0*/  LDS R11, [R10] ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    # Site 0 (0x50 producer) and Site 1 (0x80 consumer, NOT poisoned by 0x60/0x70 EXIT) both resolve BCF!
+    # Site 2 (0xd0 join of differing R10 defs under unknown P6) soundly stays unresolved.
+    assert len(k["sites"]) == 3
+    assert k["sites"][0]["pc"] == 0x50 and k["sites"][0]["resolved"] and k["sites"][0]["bank_conflict_free"]
+    assert k["sites"][1]["pc"] == 0x80 and k["sites"][1]["resolved"] and k["sites"][1]["bank_conflict_free"]
+    assert k["sites"][2]["pc"] == 0xd0 and not k["sites"][2]["resolved"]
+
+
+def test_sass_lineinfo_json_sarif_and_text(tmp_path: Path):
+    """`-lineinfo` `//## File "...", line N` maps SASS sites to source files in JSON, SARIF, and text."""
+    sass = """
+	code for sm_90a
+		Function : lineinfo_conflict_kernel
+	//## File "/workspace/kernels/my_gemm.cu", line 142
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+	//## File "/workspace/kernels/tile.cuh", line 88, inlined at "/workspace/kernels/my_gemm.cu", line 145
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    rj = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert rj.returncode == 0, rj.stderr
+    s0 = json.loads(rj.stdout)["kernels"][0]["sites"][0]
+    assert s0["source_file"] == "/workspace/kernels/tile.cuh"
+    assert s0["source_line"] == 88
+
+    rs = run_sass(sass, "--format", "sarif", tmp_path=tmp_path)
+    assert rs.returncode == 0, rs.stderr
+    sarif = json.loads(rs.stdout)
+    loc = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert loc["artifactLocation"]["uri"] == "/workspace/kernels/tile.cuh"
+    assert loc["region"]["startLine"] == 88
+
+    rt = run_sass(sass, tmp_path=tmp_path)
+    assert rt.returncode == 0, rt.stderr
+    assert "@ /workspace/kernels/tile.cuh:88" in rt.stdout
+
+
+def test_sass_lop3_pred_dst_and_isetp_combiner(tmp_path: Path):
+    """7-operand `LOP3.LUT P2, RZ, ...` writes predicate `P2` for subsequent `@!P2 LDS` masking."""
+    sass = """
+	code for sm_100a
+		Function : lop3_pred_dst_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT P2, RZ, R0, 0x10, RZ, 0xc0, !PT ;
+        /*0020*/  @!P2 LEA R4, R0, RZ, 0x2 ;
+        /*0030*/  @!P2 LDS R5, [R4] ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 16
+    assert k["sites"][0]["bank_conflict_free"] is True
+
+
+def test_sass_brx_switch_jump_table_and_sibling_scoping(tmp_path: Path):
+    """Sibling `BRX` switches resolve orphaned post-`EXIT` case blocks without cross-switch poisoning."""
+    sass = """
+	code for sm_100a
+		Function : brx_sibling_switches
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R15, R0, RZ, 0x2 ;
+        /*0020*/  @P5 BRA 0x80 ;
+        /*0030*/  LDC R6, c[0x2][R0+0x18] ;
+        /*0040*/  BRX R6 -0x50 ;
+        /*0050*/  LDS R10, [R15] ;
+        /*0060*/  EXIT ;
+        /*0070*/  LDS R11, [R15+0x80] ;
+        /*0078*/  EXIT ;
+        /*0080*/  LEA R6, R0, RZ, 0x2 ;
+        /*0090*/  LDC R8, c[0x2][R0+0x28] ;
+        /*00a0*/  BRX R8 -0xb0 ;
+        /*00b0*/  LDS R12, [R6] ;
+        /*00c0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 3
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_plop3_and_viaddmnmx_popc_flo_redux(tmp_path: Path):
+    """`PLOP3.LUT`, `VIADDMNMX.U32`, `POPC`, `FLO.U32`, and `REDUX.MAX.U32` evaluate concretely."""
+    sass = """
+	code for sm_100a
+		Function : plop3_and_int_ops
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR0, SR_WARPID ;
+        /*0020*/  UISETP.EQ.AND UP3, UPT, UR0, URZ, UPT ;
+        /*0030*/  PLOP3.LUT P0, PT, PT, PT, UP3, 0x80, 0x8 ;
+        /*0040*/  VIADDMNMX.U32 R2, R0, 0x0, 0x1f, !PT ;
+        /*0050*/  POPC R3, R2 ;
+        /*0060*/  FLO.U32 R4, 0x10 ;
+        /*0070*/  REDUX.MAX.U32 UR4, R2 ;
+        /*0080*/  IADD3 R5, R2, R4, UR4 ;
+        /*0090*/  LEA R6, R5, RZ, 0x2 ;
+        /*00a0*/  @P0 LDS R8, [R6] ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 32
+    assert k["sites"][0]["bank_conflict_free"] is True
+
+
+def test_sass_stl_ldl_stack_slot_forwarding(tmp_path: Path):
+    """Spilled SMEM address register forwarded across `STL [R1+off]` / `LDL [R1+off]`."""
+    sass = """
+	code for sm_90a
+		Function : stl_ldl_address_spill
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R4, R0, RZ, 0x2 ;
+        /*0020*/  STL [R1+0x10], R4 ;
+        /*0030*/  MOV R4, R99 ;
+        /*0040*/  LDL R7, [R1+0x10] ;
+        /*0050*/  LDS R8, [R7] ;
+        /*0060*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["stats"]["stl_spills"] == 1
+    assert k["stats"]["ldl_spills"] == 1
+    assert k["sites"][0]["resolved"] and k["sites"][0]["bank_conflict_free"]
+
+
+def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
+    """`tilecert audit --sass` works seamlessly on `.cu`, `.ptx`, `.so` (forcing SASS over PTX), and `wrap-nvcc --sass`."""
+    import os
+    import stat
+
+    sample_sass = """
+	code for sm_90a
+		Function : cli_sass_mode_kernel
+	//## File "/workspace/src/my_kernel.cu", line 77
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    # Tiny stub binaries simulating nvcc, ptxas, nvdisasm -g, and cuobjdump
+    def make_exec(name: str, body: str) -> str:
+        p = tmp_path / name
+        p.write_text("#!/usr/bin/env bash\nset -e\n" + body + "\n")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        return str(p)
+
+    fake_nvcc = make_exec(
+        "fake_nvcc",
+        'out=""\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n  shift\ndone\n[ -n "$out" ] && printf "FAKE_CUBIN" > "$out"\n',
+    )
+    fake_ptxas = make_exec(
+        "fake_ptxas",
+        'out=""\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n  shift\ndone\n[ -n "$out" ] && printf "FAKE_CUBIN" > "$out"\n',
+    )
+    fake_nvdisasm = make_exec("fake_nvdisasm", f"cat <<'EOF'\n{sample_sass}\nEOF")
+    fake_cuobjdump = make_exec(
+        "fake_cuobjdump",
+        f'if [ "$1" = "--dump-sass" ]; then cat <<\'EOF\'\n{sample_sass}\nEOF\nelse echo ".version 8.0"; fi',
+    )
+
+    env = os.environ.copy()
+    env.update({
+        "TILECERT_REAL_NVCC": fake_nvcc,
+        "TILECERT_PTXAS": fake_ptxas,
+        "TILECERT_NVDISASM": fake_nvdisasm,
+        "TILECERT_CUOBJDUMP": fake_cuobjdump,
+    })
+
+    cu_f = tmp_path / "k.cu"
+    cu_f.write_text("__global__ void cli_sass_mode_kernel() {}\n")
+    ptx_f = tmp_path / "k.ptx"
+    ptx_f.write_text(".version 8.4\n.target sm_90a\n.address_size 64\n")
+    so_f = tmp_path / "libdual.so"
+    so_f.write_bytes(b"FAKE_ELF")
+
+    # 1. `.cu` with `--sass` preserves `-lineinfo` via nvdisasm -g
+    j_cu = tmp_path / "cu.json"
+    r1 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(cu_f), "--json", str(j_cu)], env=env, capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    k1 = json.loads(j_cu.read_text())["files"][0]["kernels"][0]
+    assert k1["name"] == "cli_sass_mode_kernel"
+    assert k1["sites"][0]["source_file"] == "/workspace/src/my_kernel.cu"
+    assert k1["sites"][0]["source_line"] == 77
+
+    # 2. `.ptx` with `--sass` assembles via ptxas and audits SASS
+    j_ptx = tmp_path / "ptx.json"
+    r2 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(ptx_f), "--json", str(j_ptx)], env=env, capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert json.loads(j_ptx.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+    # 3. `.so` with `--sass` forces SASS even if PTX exists
+    j_so = tmp_path / "so.json"
+    r3 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(so_f), "--json", str(j_so)], env=env, capture_output=True, text=True)
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    assert json.loads(j_so.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+    # 4. `wrap-nvcc --sass` writes SASS audit report
+    rep_dir = tmp_path / "wrap_reps"
+    obj_out = tmp_path / "k.o"
+    r4 = subprocess.run(
+        [*TILECERT_CLI, "wrap-nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
+        env=env, capture_output=True, text=True,
+    )
+    assert r4.returncode == 0, r4.stdout + r4.stderr
+    reps = list(rep_dir.glob("*.json"))
+    assert len(reps) == 1
+    assert json.loads(reps[0].read_text())["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+
+def test_sass_loop_multi_iter_catches_k1_misalignment_and_respects_trip_bound(tmp_path: Path):
+    """Multi-iteration loop IV pass catches `k=1` misalignment (`LDS.64` +4B step) while respecting `k<1` exit."""
+    sass_bug = """
+	code for sm_90a
+		Function : loop_k1_misalign
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  MOV R4, RZ ;
+        /*0020*/  MOV R5, RZ ;
+        /*0030*/  LEA R7, R0, R4, 0x3 ;
+        /*0040*/  LDS.64 R8, [R7] ;
+        /*0050*/  IADD3 R4, R4, 0x4, RZ ;
+        /*0060*/  IADD3 R5, R5, 0x1, RZ ;
+        /*0070*/  ISETP.LT.U32.AND P0, PT, R5, 0x4, PT ;
+        /*0080*/  @P0 BRA 0x30 ;
+        /*0090*/  EXIT ;
+"""
+    r = run_sass(sass_bug, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 1
+    assert k["sites"][0]["misaligned"] is True
+
+    # Trip count = 1 (`R5 < 1` is false after k=0 -> R5=1): must NOT run k=1!
+    sass_one = sass_bug.replace("0x4, PT", "0x1, PT")
+    r2 = run_sass(sass_one, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 0
+    assert k2["sites"][0]["misaligned"] is False
+
+
+def test_sass_nonzero_tidy_and_warpid_feasible_probing(tmp_path: Path):
+    """Non-zero `SR_TID.Y=1` and `SR_WARPID=1` probes catch row/warp-stride traps without false-firing on warp-0-only blocks."""
+    sass = """
+	code for sm_100a
+		Function : tidy_and_warpid_probe
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2R R1, SR_TID.Y ;
+        /*0020*/  S2UR UR0, SR_WARPID ;
+        /*0030*/  IMAD R2, R1, 0x4, RZ ;
+        /*0040*/  LEA R3, R0, R2, 0x3 ;
+        /*0050*/  LDS.64 R4, [R3] ;
+        /*0060*/  UISETP.EQ.AND UP0, UPT, UR0, URZ, UPT ;
+        /*0070*/  BRA.U !UP0, 0xb0 ;
+        /*0080*/  IMAD R6, UR0, 0x4, RZ ;
+        /*0090*/  LEA R7, R0, R6, 0x3 ;
+        /*00a0*/  LDS.64 R8, [R7] ;
+        /*00a8*/  EXIT ;
+        /*00b0*/  IMAD R9, UR0, 0x80, RZ ;
+        /*00c0*/  IMAD R10, R0, 0x80, R9 ;
+        /*00d0*/  LDS R11, [R10] ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert len(k["sites"]) == 3
+    # Site 0 (0x50): aligned for tid.y=0, MISALIGNED for tid.y=1 -> caught!
+    assert k["sites"][0]["pc"] == 0x50 and k["sites"][0]["misaligned"] is True
+    # Site 1 (0xa0): inside `warpid == 0`-only block -> NOT falsely flagged by warpid=1 probe!
+    assert k["sites"][1]["pc"] == 0xa0 and k["sites"][1]["misaligned"] is False and k["sites"][1]["bank_conflict_free"] is True
+    # Site 2 (0xd0): inside `warpid >= 1` consumer block -> 32-way bank conflict caught!
+    assert k["sites"][2]["pc"] == 0xd0 and k["sites"][2]["max_way"] == 32
+
+
+def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tmp_path: Path):
+    """Post-branch warp-uniform `.vec` `STS`, unknown-guard `@!P3 LDGSTS`, and elected `ATOMS [UR4]` do not false-fire,
+    while unbranched unguarded overlapping `STS` is still caught as a write race."""
+    sass_clean = """
+	code for sm_100a
+		Function : elected_and_guarded_stores
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHF.R.U32.HI R1, RZ, 0x5, R0 ;
+        /*0020*/  UMOV UR4, 0x400 ;
+        /*0030*/  @!P3 LDGSTS.E.LTC128B [UR4], desc[UR8][R2.64] ;
+        /*0040*/  @!P4 BRA 0x80 ;
+        /*0050*/  LEA R5, R1, UR4, 0x2 ;
+        /*0060*/  STS [R5], R4 ;
+        /*0070*/  ATOMS.OR RZ, [UR4], R6 ;
+        /*0080*/  EXIT ;
+"""
+    r = run_sass(sass_clean, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert all(not s["write_race"] and s["bank_conflict_free"] for s in k["sites"])
+
+    sass_real_race = """
+	code for sm_90a
+		Function : unguarded_write_race
+        /*0000*/  UMOV UR4, 0x400 ;
+        /*0010*/  STS [UR4], R4 ;
+        /*0020*/  EXIT ;
+"""
+    r2 = run_sass(sass_real_race, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 1, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 1
+    assert k2["sites"][0]["write_race"] is True
+
+
+def test_sass_vs_ptx_differential_agreement(tmp_path: Path):
+    """Differential cross-check: `audit-ptx` and `audit-sass` agree exactly across 5 layout classes."""
+    cases = [
+        (
+            "contig_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_contig(.param .u64 out) {
+  .shared .align 16 .b8 smem[4096];
+  .reg .u32 %r<5>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 2;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.u32 %r4, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_contig
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LEA R1, R0, RZ, 0x2 ;
+  /*0020*/ LDS R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (True, 1, 0),
+        ),
+        (
+            "conflict_32way_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_conf32(.param .u64 out) {
+  .shared .align 16 .b8 smem[8192];
+  .reg .u32 %r<5>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 7;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.u32 %r4, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_conf32
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+  /*0020*/ LDS R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (False, 32, 31),
+        ),
+        (
+            "swizzled_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_swiz(.param .u64 out) {
+  .shared .align 16 .b8 smem[8192];
+  .reg .u32 %r<8>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 7;
+  shl.b32 %r2, %r0, 2;
+  and.b32 %r3, %r2, 124;
+  xor.b32 %r4, %r1, %r3;
+  mov.u32 %r5, smem;
+  add.s32 %r6, %r5, %r4;
+  ld.shared.u32 %r7, [%r6];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r7;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_swiz
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+  /*0020*/ IMAD.SHL.U32 R2, R0, 0x4, RZ ;
+  /*0030*/ LOP3.LUT R2, R2, 0x7c, RZ, 0xc0, !PT ;
+  /*0040*/ LOP3.LUT R3, R1, R2, RZ, 0x3c, !PT ;
+  /*0050*/ LDS R4, [R3] ;
+  /*0060*/ EXIT ;
+""",
+            (True, 1, 0),
+        ),
+        (
+            "conflict_2way_b128",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_b128(.param .u64 out) {
+  .shared .align 16 .b8 smem[4096];
+  .reg .u32 %r<8>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 5;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_b128
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LEA R1, R0, RZ, 0x5 ;
+  /*0020*/ LDS.128 R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (False, 2, 4),
+        ),
+    ]
+
+    for tag, ptx_txt, sass_txt, expected in cases:
+        ptx_p = tmp_path / f"{tag}.ptx"
+        sass_p = tmp_path / f"{tag}.sass"
+        ptx_p.write_text(ptx_txt)
+        sass_p.write_text(sass_txt)
+        rp = subprocess.run([str(BIN), "audit-ptx", str(ptx_p), "--arch", "sm_90a", "--json"], capture_output=True, text=True)
+        rs = subprocess.run([str(BIN), "audit-sass", str(sass_p), "--json"], capture_output=True, text=True)
+        assert rp.returncode == 0, rp.stderr
+        assert rs.returncode == 0, rs.stderr
+        sp = json.loads(rp.stdout)["kernels"][0]["smem_site_reports"][0]
+        ss = json.loads(rs.stdout)["kernels"][0]["sites"][0]
+        got_p = (sp["max_way"] == 1 and sp["excess_wavefronts"] == 0, sp["max_way"], sp["excess_wavefronts"])
+        got_s = (ss["bank_conflict_free"], ss["max_way"], ss["excess_wavefronts"])
+        assert got_p == expected, f"{tag} PTX mismatch: {got_p} != {expected}"
+        assert got_s == expected, f"{tag} SASS mismatch: {got_s} != {expected}"
+        assert got_p == got_s
+
+    # 5. Parametric runtime stride: both PTX (`ld.param`) and SASS (`c[0x0][0x168]`) agree on CONDITIONAL_BCF + worst_way=32
+    ptx_param = tmp_path / "param.ptx"
+    ptx_param.write_text("""
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_param(.param .u32 stride, .param .u64 out) {
+  .shared .align 16 .b8 smem[16384];
+  .reg .u32 %r<7>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  ld.param.u32 %r1, [stride];
+  mul.lo.u32 %r2, %r0, %r1;
+  shl.b32 %r3, %r2, 2;
+  mov.u32 %r4, smem;
+  add.s32 %r5, %r4, %r3;
+  ld.shared.u32 %r6, [%r5];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r6;
+  ret;
+}
+""")
+    sass_param = tmp_path / "param.sass"
+    sass_param.write_text("""
+code for sm_90a
+Function : k_param
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LDC R1, c[0x0][0x168] ;
+  /*0020*/ IMAD R2, R0, R1, RZ ;
+  /*0030*/ LEA R2, R2, RZ, 0x2 ;
+  /*0040*/ LDS R5, [R2] ;
+  /*0050*/ EXIT ;
+""")
+    rp = subprocess.run([str(BIN), "audit-ptx", str(ptx_param), "--arch", "sm_90a", "--json"], capture_output=True, text=True)
+    rs = subprocess.run([str(BIN), "audit-sass", str(sass_param), "--json"], capture_output=True, text=True)
+    assert rp.returncode == 0 and rs.returncode == 0
+    pp = json.loads(rp.stdout)["kernels"][0]["parametric_sites"][0]
+    ps = json.loads(rs.stdout)["kernels"][0]["parametric_sites"][0]
+    assert pp["verdict"] == ps["verdict"] == "CONDITIONAL_BCF"
+    assert pp["worst_way"] == ps["worst_way"] == 32
+
+
+def test_sass_cert_skips_elected_atomic_and_strict_fails_conditional_param(tmp_path: Path):
+    """`--emit-cert` skips heuristically-suppressed elected `ATOMS` so Lean typechecks,
+    and `--strict` fails closed on `CONDITIONAL_BCF` parametric `c[0x0]` strides."""
+    sass_atom = """
+	code for sm_100a
+		Function : elected_atomic_plus_clean_lds
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR4, 0x400 ;
+        /*0020*/  @!P4 BRA 0x50 ;
+        /*0030*/  ATOMS.OR RZ, [UR4], R6 ;
+        /*0040*/  LEA R1, R0, UR4, 0x2 ;
+        /*0050*/  LDS R4, [R1] ;
+        /*0060*/  EXIT ;
+"""
+    cert_path = tmp_path / "ElectedCert.lean"
+    r = run_sass(sass_atom, "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr
+
+    sass_param = """
+	code for sm_90a
+		Function : strict_param_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDC R9, c[0x0][0x168] ;
+        /*0020*/  IMAD R4, R0, R9, RZ ;
+        /*0030*/  LEA R4, R4, RZ, 0x2 ;
+        /*0040*/  LDS R5, [R4] ;
+        /*0050*/  EXIT ;
+"""
+    rs = run_sass(sass_param, "--strict", "--json", tmp_path=tmp_path)
+    assert rs.returncode == 1
+
+
+def test_sass_simt_early_exit_and_divergent_bra_reconvergence(tmp_path: Path):
+    """`@P0 EXIT` narrows `activeWarpMask` to surviving lanes (CUB half-warp sort pattern),
+    and divergent `@P0 BRA` reconverges the full 32-lane mask at the CFG join block."""
+    # Pattern from CUB DeviceSegmentedSortFallbackKernel: lanes 16..31 exit, lanes 0..15
+    # store to `0x400 + (tid.x % 16) * 4` with zero write race and 16 active lanes.
+    sass_exit = """
+	code for sm_90a
+		Function : cub_half_warp_early_exit
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  ISETP.GT.U32.AND P0, PT, R0, 0xf, PT ;
+        /*0020*/  @P0 EXIT ;
+        /*0030*/  IMAD.SHL.U32 R4, R0, 0x4, RZ ;
+        /*0040*/  LOP3.LUT R4, R4, 0x3c, RZ, 0xc0, !PT ;
+        /*0050*/  STS [R4+0x400], R22 ;
+        /*0060*/  EXIT ;
+"""
+    r1 = run_sass(sass_exit, "--json", tmp_path=tmp_path)
+    assert r1.returncode == 0, r1.stderr
+    k1 = json.loads(r1.stdout)["kernels"][0]
+    assert k1["error_sites"] == 0
+    assert k1["conflict_sites"] == 0
+    assert k1["sites"][0]["active_lanes"] == 16
+    assert k1["sites"][0]["write_race"] is False
+
+    # Divergent branch: lanes 0..15 take branch, lanes 16..31 fall through, then both
+    # reconverge at 0x60 where all 32 lanes execute LDS [tid.x * 4].
+    sass_bra = """
+	code for sm_90a
+		Function : divergent_bra_reconverge
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  ISETP.LT.U32.AND P0, PT, R0, 0x10, PT ;
+        /*0030*/  @P0 BRA 0x50 ;
+        /*0040*/  BRA 0x60 ;
+        /*0050*/  NOP ;
+        /*0060*/  LDS R4, [R1] ;
+        /*0070*/  EXIT ;
+"""
+    r2 = run_sass(sass_bra, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 0
+    assert k2["conflict_sites"] == 0
+    assert k2["sites"][0]["active_lanes"] == 32
