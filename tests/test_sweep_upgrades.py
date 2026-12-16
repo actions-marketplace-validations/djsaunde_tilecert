@@ -1138,3 +1138,116 @@ def test_compare_load_store_trap_spills_dropped_amdgpu_and_ttgir(tmp_path: Path)
     )
     assert tc_cli.main(["compare", str(t_bad), str(t_ok), "--arch", "gfx950"]) == 0
     assert tc_cli.main(["compare", str(t_ok), str(t_bad), "--arch", "gfx950"]) == 1
+
+
+def test_amdgpu_hot_loop_scratch_spills(tmp_path: Path):
+    """audit-amdgpu distinguishes hot-loop scratch/spill ops (flat scratch + folded MUBUF)
+    from cold prologue/epilogue scratch ops, emits PATTERN-09 warnings + SARIF rule,
+    and feeds spill counts into `tilecert compare`."""
+    asm = """
+\t.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+\t.globl hot_spill_k
+hot_spill_k:
+\tscratch_store_dword off, v2, s32 offset:0
+\ts_mov_b32 s4, 0
+.LBB0_1:
+\tscratch_load_dword v3, off, s32 offset:4
+\tscratch_store_dword off, v3, s32 offset:8
+\tbuffer_load_dword v4, off, s[0:3], s32 offset:12 ; 4-byte Folded Reload
+\tbuffer_store_dword v4, off, s[0:3], s32 offset:16 ; 4-byte Folded Spill
+\tbuffer_load_dword v5, v0, s[8:11], 0 offen
+\ts_add_u32 s4, s4, 1
+\ts_cmp_lt_u32 s4, 16
+\ts_cbranch_scc1 .LBB0_1
+\tscratch_load_dword v6, off, s32 offset:0
+\ts_endpgm
+\t.amdhsa_kernel hot_spill_k
+\t\t.amdhsa_private_segment_fixed_size 128
+\t.end_amdhsa_kernel
+"""
+    p = tmp_path / "hot_spill.s"
+    p.write_text(asm)
+    r = _run_lean(["audit-amdgpu", str(p), "--arch", "gfx942", "--json"])
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["scratch_ops"] == 6
+    assert k["scratch_load_ops"] == 3
+    assert k["scratch_store_ops"] == 3
+    assert k["scratch_hot_ops"] == 4
+    assert k["private_scratch_bytes"] == 128
+    assert any("PATTERN-09: 4 hot-loop scratch/spill op(s)" in w for w in k["warnings"])
+
+    r_txt = _run_lean(["audit-amdgpu", str(p), "--arch", "gfx942"])
+    assert "spills=6 hot_spills=4" in r_txt.stdout
+    assert "hot_spills=4" in r_txt.stdout
+
+    r_sarif = _run_lean(["audit-amdgpu", str(p), "--arch", "gfx942", "--format", "sarif"])
+    sarif = json.loads(r_sarif.stdout)
+    rules = [res["ruleId"] for res in sarif["runs"][0]["results"]]
+    assert "tilecert/hot-loop-spills" in rules
+
+    # Cold-only spill kernel must report scratch_hot_ops == 0 and no PATTERN-09 hot-loop warning
+    cold_asm = """
+\t.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+\t.globl hot_spill_k
+hot_spill_k:
+\tscratch_store_dword off, v2, s32 offset:0
+\tscratch_load_dword v3, off, s32 offset:0
+\ts_endpgm
+\t.amdhsa_kernel hot_spill_k
+\t\t.amdhsa_private_segment_fixed_size 16
+\t.end_amdhsa_kernel
+"""
+    p_cold = tmp_path / "cold_spill.s"
+    p_cold.write_text(cold_asm)
+    r_cold = _run_lean(["audit-amdgpu", str(p_cold), "--arch", "gfx942", "--json"])
+    kc = json.loads(r_cold.stdout)["kernels"][0]
+    assert kc["scratch_ops"] == 2
+    assert kc["scratch_hot_ops"] == 0
+    assert not any("PATTERN-09" in w for w in kc["warnings"])
+
+    # `tilecert compare` catches AMDGPU scratch spill regression (2 -> 6 spills)
+    from tilecert import cli as tc_cli
+
+    assert tc_cli.main(["compare", str(p_cold), str(p), "--arch", "gfx942"]) == 1
+    assert tc_cli.main(["compare", str(p), str(p_cold), "--arch", "gfx942"]) == 0
+
+
+def test_compare_sass_catches_2sided_load_vs_store_trap():
+    """Regression test (ggml-org/llama.cpp#34263): `tilecert compare` on SASS JSON
+    must classify `STS`/`STS.*`/`STSM`/`LDGSTS` as stores so a patch that eliminates
+    4-way `LDS` conflicts while introducing 2-way `STS` conflicts fails as a store regression."""
+    from tilecert import cli as tc_cli
+
+    before_doc = {
+        "isa": "sass",
+        "kernels": [{
+            "name": "ssm_conv_long_token",
+            "smem_sites_total": 2,
+            "smem_sites_bank_conflicts": 1,
+            "sites": [
+                {"pc": 100, "opcode": "STS", "max_way": 1, "excess_wavefronts": 0, "in_loop": True},
+                {"pc": 200, "opcode": "LDS", "max_way": 4, "excess_wavefronts": 3, "in_loop": True},
+            ],
+            "stats": {"lds_32": 1, "lds_64": 0, "lds_128": 0, "sts_32": 1, "sts_64": 0, "sts_128": 0},
+        }],
+    }
+    after_doc = {
+        "isa": "sass",
+        "kernels": [{
+            "name": "ssm_conv_long_token",
+            "smem_sites_total": 2,
+            "smem_sites_bank_conflicts": 1,
+            "sites": [
+                {"pc": 100, "opcode": "STS", "max_way": 2, "excess_wavefronts": 1, "in_loop": True},
+                {"pc": 200, "opcode": "LDS", "max_way": 1, "excess_wavefronts": 0, "in_loop": True},
+            ],
+            "stats": {"lds_32": 1, "lds_64": 0, "lds_128": 0, "sts_32": 1, "sts_64": 0, "sts_128": 0},
+        }],
+    }
+    rep = tc_cli.compare_ptx_reports(before_doc, after_doc)
+    assert rep["passed"] is False
+    k0 = rep["kernels"][0]
+    assert k0["store_regression"] is True
+    assert k0["load_regression"] is False
+    assert k0["status"] == "STORE_REGRESSION"

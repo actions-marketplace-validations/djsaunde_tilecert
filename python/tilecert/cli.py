@@ -16,13 +16,17 @@ import ast
 import glob
 import hashlib
 import importlib.util
+import io
 import json
+import mmap
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,44 +50,102 @@ NVIDIA_BIN_EXTS = (".cubin", ".fatbin", ".o", ".so", ".a")
 AMD_BIN_EXTS = (".hsaco", ".co")
 
 _COMMON_VEC_SHIM = r"""
+struct alignas(2) char2 { signed char x, y; };
+struct char3 { signed char x, y, z; };
 struct alignas(4) char4 { signed char x, y, z, w; };
+struct alignas(2) uchar2 { unsigned char x, y; };
+struct uchar3 { unsigned char x, y, z; };
 struct alignas(4) uchar4 { unsigned char x, y, z, w; };
 struct alignas(4) short2 { short x, y; };
+struct short3 { short x, y, z; };
 struct alignas(8) short4 { short x, y, z, w; };
 struct alignas(4) ushort2 { unsigned short x, y; };
+struct ushort3 { unsigned short x, y, z; };
 struct alignas(8) ushort4 { unsigned short x, y, z, w; };
 struct alignas(8) int2 { int x, y; };
+struct int3 { int x, y, z; };
 struct alignas(16) int4 { int x, y, z, w; };
 struct alignas(8) uint2 { unsigned int x, y; };
+struct uint3 { unsigned int x, y, z; };
 struct alignas(16) uint4 { unsigned int x, y, z, w; };
+struct alignas(16) longlong2 { long long x, y; };
+struct alignas(16) ulonglong2 { unsigned long long x, y; };
 struct alignas(8) float2 { float x, y; };
+struct float3 { float x, y, z; };
 struct alignas(16) float4 { float x, y, z, w; };
 struct alignas(16) double2 { double x, y; };
+struct double3 { double x, y, z; };
+struct alignas(16) double4 { double x, y, z, w; };
 struct alignas(2) __half { unsigned short __x; __device__ __host__ __half() = default; __device__ __host__ __half(float f) : __x(static_cast<unsigned short>(f)) {} __device__ __host__ operator float() const { return static_cast<float>(__x); } };
 typedef __half half;
 struct alignas(4) __half2 { __half x, y; };
 typedef __half2 half2;
 struct alignas(2) __nv_bfloat16 { unsigned short __x; __device__ __host__ __nv_bfloat16() = default; __device__ __host__ __nv_bfloat16(float f) : __x(static_cast<unsigned short>(f)) {} __device__ __host__ operator float() const { return static_cast<float>(__x); } };
 struct alignas(4) __nv_bfloat162 { __nv_bfloat16 x, y; };
-__device__ __forceinline__ float2 make_float2(float x, float y) { return {x, y}; }
-__device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
-__device__ __forceinline__ int2 make_int2(int x, int y) { return {x, y}; }
-__device__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
-__device__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { return {x, y}; }
-__device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ uchar2 make_uchar2(unsigned char x, unsigned char y) { return {x, y}; }
+__device__ __host__ __forceinline__ uchar3 make_uchar3(unsigned char x, unsigned char y, unsigned char z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ uchar4 make_uchar4(unsigned char x, unsigned char y, unsigned char z, unsigned char w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ float2 make_float2(float x, float y) { return {x, y}; }
+__device__ __host__ __forceinline__ float3 make_float3(float x, float y, float z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ int2 make_int2(int x, int y) { return {x, y}; }
+__device__ __host__ __forceinline__ int3 make_int3(int x, int y, int z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { return {x, y}; }
+__device__ __host__ __forceinline__ uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { return {x, y, z, w}; }
 template <typename T> __device__ __forceinline__ T __ldg(const T* p) { return *p; }
 """
 
 _MINIMAL_CUDA_SHIM = (
     r"""
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#define CUDART_VERSION 12060
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __constant__ __attribute__((constant))
 #define __forceinline__ __attribute__((always_inline)) inline
+struct dim3 {
+  unsigned int x, y, z;
+  __host__ __device__ constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1) : x(vx), y(vy), z(vz) {}
+};
 struct __tc_dim3 { unsigned int x, y, z; };
+typedef struct CUstream_st* CUstream;
+typedef CUstream cudaStream_t;
+typedef unsigned long long cudaTextureObject_t;
+typedef unsigned long long cudaSurfaceObject_t;
+enum cudaError_t { cudaSuccess = 0 };
+enum cudaMemcpyKind {
+  cudaMemcpyHostToHost = 0,
+  cudaMemcpyHostToDevice = 1,
+  cudaMemcpyDeviceToHost = 2,
+  cudaMemcpyDeviceToDevice = 3,
+  cudaMemcpyDefault = 4
+};
+struct cudaResourceDesc { int resType; };
+struct cudaTextureDesc { int addressMode[3]; int filterMode; int readMode; int normalizedCoords; };
+extern "C" {
+  int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
+  cudaError_t cudaMalloc(void**, size_t);
+  cudaError_t cudaFree(void*);
+  cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
+  cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t = nullptr);
+  cudaError_t cudaDeviceSynchronize(void);
+  cudaError_t cudaCreateTextureObject(cudaTextureObject_t*, const cudaResourceDesc*, const cudaTextureDesc*, const void* = nullptr);
+  cudaError_t cudaDestroyTextureObject(cudaTextureObject_t);
+}
+template <typename T>
+__host__ inline cudaError_t cudaMemcpyToSymbol(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice) { return cudaSuccess; }
+template <typename T>
+__host__ inline cudaError_t cudaMemcpyToSymbolAsync(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice, cudaStream_t = nullptr) { return cudaSuccess; }
+__device__ __host__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
+__device__ __host__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
+__device__ __host__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
+__device__ __host__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
 __device__ __forceinline__ unsigned int __tc_tidx() { unsigned int r; asm("mov.u32 %0, %%tid.x;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidy() { unsigned int r; asm("mov.u32 %0, %%tid.y;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidz() { unsigned int r; asm("mov.u32 %0, %%tid.z;" : "=r"(r)); return r; }
@@ -237,6 +299,7 @@ def _cuda_tool_candidates(tool: str, pip_pkg: str) -> Tuple[str, ...]:
         os.path.expanduser(f"~/.local/cuda/bin/{tool}"),
         f"/usr/local/cuda/bin/{tool}",
     ])
+    cands.extend(sorted(glob.glob(os.path.join(sys.prefix, f"lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     cands.extend(sorted(glob.glob(os.path.join(REPO_ROOT, f".venv/lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     return tuple(cands)
 
@@ -483,6 +546,81 @@ def merge_sarif_docs(docs: List[Tuple[Dict[str, Any], str]], base_dir: str) -> D
     }
 
 
+def _clang_candidates() -> Tuple[str, ...]:
+    if sys.platform == "darwin":
+        return (
+            "/opt/homebrew/opt/llvm/bin/clang++",
+            "/usr/local/opt/llvm/bin/clang++",
+            "clang++",
+            "clang++-19",
+            "clang++-18",
+            "clang++-17",
+        )
+    return ("clang++", "clang++-19", "clang++-18", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+
+
+_AUTO_TORCH_INC_CACHE: Optional[List[str]] = None
+
+
+def _auto_torch_include_dirs() -> List[str]:
+    """Locate PyTorch C++ include dirs without importing heavy `torch`."""
+    global _AUTO_TORCH_INC_CACHE
+    if _AUTO_TORCH_INC_CACHE is not None:
+        return list(_AUTO_TORCH_INC_CACHE)
+    import importlib.util
+    found: List[str] = []
+    try:
+        spec = importlib.util.find_spec("torch")
+        locs = list(spec.submodule_search_locations or []) if spec else []
+        for root in locs:
+            for rel in ("include", os.path.join("include", "torch", "csrc", "api", "include")):
+                p = os.path.join(root, rel)
+                if os.path.isdir(p) and p not in found:
+                    found.append(p)
+    except Exception:
+        pass
+    _AUTO_TORCH_INC_CACHE = found
+    return list(found)
+
+
+def _format_compile_error(err: str, target_kind: str) -> str:
+    """Turn opaque Apple-Clang / missing-header diagnostics into concise actionable guidance."""
+    if target_kind == "hip" and (
+        "-amdgpu-internalize-symbols" in err
+        or "No available targets are compatible with triple 'amdgcn" in err
+        or "unknown target triple 'amdgcn" in err
+    ):
+        return (
+            "clang++ does not include the AMDGPU backend (Apple Clang omits GPU targets); "
+            "install Homebrew LLVM (`brew install llvm`) or ROCm `hipcc` to compile .hip files."
+        )
+    if target_kind == "cuda" and (
+        "No available targets are compatible with triple 'nvptx" in err
+        or "unknown target triple 'nvptx" in err
+    ):
+        return (
+            "clang++ does not include the NVPTX backend (Apple Clang omits GPU targets); "
+            "install Homebrew LLVM (`brew install llvm`) or NVIDIA `nvcc` to compile .cu files."
+        )
+    m = re.search(r"fatal error:\s*'([^']+)'\s*file not found", err)
+    if m:
+        hdr = m.group(1)
+        return (
+            f"{err}\n"
+            f"Hint: external header '{hdr}' not found; pass -I <dir>, "
+            "--compile-commands compile_commands.json, or audit the compiled .so/.cubin/.ptx directly."
+        )
+    return err
+
+
+def _is_parametric_always_conflict(ps: Dict[str, Any]) -> bool:
+    return (
+        ps.get("verdict") == "ALWAYS_CONFLICT"
+        and bool(ps.get("periodicity_proved", True))
+        and ps.get("kind") != "atomic"
+    )
+
+
 def compile_cu_to_ptx(
     cu_path: str,
     out_ptx: str,
@@ -493,7 +631,8 @@ def compile_cu_to_ptx(
     defines: Optional[List[str]] = None,
     extra_flags: Optional[List[str]] = None,
 ) -> Tuple[bool, str, str]:
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
     eff_arch = "sm_90a" if arch == "auto" else arch
@@ -501,7 +640,7 @@ def compile_cu_to_ptx(
         return False, eff_arch, "compiler 'hipcc' cannot compile CUDA .cu files; use nvcc, clang, or auto"
 
     nvcc_bin = _find_tool("TILECERT_REAL_NVCC", _nvcc_candidates())
-    clang_bin = _find_tool("TILECERT_CLANG", ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++"))
+    clang_bin = _find_tool("TILECERT_CLANG", _clang_candidates())
 
     nvcc_err = ""
     if compiler == "nvcc" or (compiler == "auto" and nvcc_bin):
@@ -541,8 +680,8 @@ def compile_cu_to_ptx(
     finally:
         shutil.rmtree(shim_dir, ignore_errors=True)
     if nvcc_err:
-        return False, eff_arch, f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{last_err}"
-    return False, eff_arch, last_err
+        return False, eff_arch, _format_compile_error(f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{last_err}", "cuda")
+    return False, eff_arch, _format_compile_error(last_err, "cuda")
 
 
 def compile_ptx_to_sass(
@@ -597,7 +736,8 @@ def compile_cu_to_sass(
 ) -> Tuple[bool, str, str]:
     """Compile `.cu` to `.cubin` with `-lineinfo` (CPU-only) and disassemble to SASS.
     Uses `nvcc -cubin` when available, or falls back to `clang++ -> PTX -> ptxas -> SASS`."""
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
     eff_arch = "sm_90a" if arch == "auto" else arch
@@ -650,19 +790,16 @@ def compile_hip_to_asm(
     defines: Optional[List[str]] = None,
     extra_flags: Optional[List[str]] = None,
 ) -> Tuple[bool, str, str]:
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
-    eff_arch = "gfx942" if arch == "auto" else arch
-    if eff_arch.lower() in ("cdna3", "mi300", "mi300x"):
-        eff_arch = "gfx942"
-    elif eff_arch.lower() in ("cdna4", "mi350", "mi350x", "mi355", "mi355x"):
-        eff_arch = "gfx950"
+    eff_arch = "gfx942" if arch == "auto" else _normalize_rocm_arch(arch)
     if compiler == "nvcc":
         return False, eff_arch, "compiler 'nvcc' cannot compile HIP .hip files; use hipcc, clang, or auto"
 
     hipcc_bin = _find_tool("TILECERT_REAL_HIPCC", _hipcc_candidates())
-    clang_bin = _find_tool("TILECERT_CLANG", ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++"))
+    clang_bin = _find_tool("TILECERT_CLANG", _clang_candidates())
 
     hipcc_err = ""
     if compiler == "hipcc" or (compiler == "auto" and hipcc_bin):
@@ -699,8 +836,8 @@ def compile_hip_to_asm(
         if os.path.exists(shim_path):
             os.unlink(shim_path)
     if hipcc_err:
-        return False, eff_arch, f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}"
-    return False, eff_arch, last_err
+        return False, eff_arch, _format_compile_error(f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}", "hip")
+    return False, eff_arch, _format_compile_error(last_err, "hip")
 
 
 def _load_compile_commands_flags(
@@ -891,13 +1028,7 @@ def _print_lean_summary(
             tot_all = int(k.get("lds_sites_total", tot_s))
             unmodeled = int(k.get("unmodeled_lds_ops", 0))
         psites = k.get("parametric_sites") or []
-        param_always_conf = sum(
-            1
-            for ps in psites
-            if ps.get("verdict") == "ALWAYS_CONFLICT"
-            and ps.get("periodicity_proved", True)
-            and ps.get("kind") != "atomic"
-        )
+        param_always_conf = sum(1 for ps in psites if _is_parametric_always_conflict(ps))
         kc += param_always_conf
         n_err += len(k_errs)
         n_conf += kc
@@ -971,12 +1102,14 @@ def _print_lean_summary(
                 file=stream,
             )
         if check_global:
-            for g in k.get("global_site_reports") or []:
+            for g in k.get("global_site_reports") or k.get("global_sites") or []:
                 if not g.get("coalesced", True):
-                    if "distinct_sectors_32b" in g:
+                    if "distinct_sectors_32b" in g or "distinct_sectors" in g:
+                        ds = g.get("distinct_sectors_32b", g.get("distinct_sectors"))
+                        ids = g.get("ideal_sectors_32b", g.get("ideal_sectors"))
                         print(
                             f"  [GLOBAL] pc={g.get('pc')} {g.get('opcode')}: "
-                            f"{g.get('distinct_sectors_32b')} 32B sectors (ideal {g.get('ideal_sectors_32b')})",
+                            f"{ds} 32B sectors (ideal {ids})",
                             file=stream,
                         )
                     else:
@@ -991,7 +1124,42 @@ def _print_lean_summary(
 
 
 GRID_FILENAMES = (".tilecert-grid.json", "tilecert-grid.json")
-_SKIP_GRID_DIRS = {".git", ".venv", "venv", "node_modules", ".lake", "__pycache__", "build", "dist", "third_party"}
+_SKIP_GRID_DIRS = {
+    ".git", ".venv", "venv", "node_modules", ".lake", "__pycache__",
+    "build", "dist", "third_party", "target", "cmake-build-debug", "cmake-build-release",
+}
+_HOST_CONTAINER_EXTS = (".a", ".so", ".o")
+_GPU_DEVICE_MARKERS = (
+    b".nv_fatbin",
+    b"__nv_relfatbin",
+    b".nv.info",
+    b"__CLANG_OFFLOAD_BUNDLE__",
+    b".hip_fatbin",
+)
+
+
+def _has_gpu_device_code(path: str) -> bool:
+    """Fast pure-Python check for embedded CUDA/ROCm device code in `.a`/`.so`/`.o` archives."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+            if len(head) >= 20 and head[:4] == b"\x7fELF":
+                e_machine = int.from_bytes(head[18:20], "little")
+                if e_machine in (0xBE, 0xE0):  # EM_CUDA / EM_AMDGPU
+                    return True
+            if head.startswith(b"CCOB") or any(m in head for m in _GPU_DEVICE_MARKERS):
+                return True
+            tail = head[-32:]
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    return False
+                buf = tail + chunk
+                if any(m in buf for m in _GPU_DEVICE_MARKERS):
+                    return True
+                tail = chunk[-32:]
+    except OSError:
+        return False
 
 
 def _discover_grid_files(raw_targets: List[str]) -> List[str]:
@@ -1036,6 +1204,9 @@ def _expand_targets(raw_targets: List[str], include_bins: bool = True) -> List[s
                     for fn in sorted(fnames):
                         if _is_auditable_filename(fn, include_bins=include_bins):
                             fp = os.path.join(root, fn)
+                            low_fn = fn.lower()
+                            if (low_fn.endswith(_HOST_CONTAINER_EXTS) or ".so." in low_fn) and not _has_gpu_device_code(fp):
+                                continue
                             rp = os.path.realpath(fp)
                             if rp not in seen:
                                 seen.add(rp)
@@ -1048,22 +1219,343 @@ def _expand_targets(raw_targets: List[str], include_bins: bool = True) -> List[s
     return files
 
 
+_AMDGPU_EF_MACH_TO_GFX: Dict[int, str] = {
+    0x28: "gfx900",
+    0x2C: "gfx906",
+    0x3C: "gfx908",
+    0x3F: "gfx90a",
+    0x4C: "gfx940",
+    0x4D: "gfx941",
+    0x4E: "gfx942",
+    0x4F: "gfx950",
+    0x36: "gfx1030",
+    0x46: "gfx1100",
+    0x47: "gfx1101",
+    0x48: "gfx1102",
+    0x4A: "gfx1103",
+    0x44: "gfx1200",
+    0x45: "gfx1201",
+}
+
+_CLANG_OFFLOAD_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
+_CCOB_MAGIC = b"CCOB"
+
+
+def _llvm_objdump_candidates() -> Tuple[str, ...]:
+    base = (
+        "llvm-objdump",
+        "/opt/rocm/llvm/bin/llvm-objdump",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump-17",
+        "llvm-objdump-16",
+    )
+    if sys.platform == "darwin":
+        return ("/opt/homebrew/opt/llvm/bin/llvm-objdump", "/usr/local/opt/llvm/bin/llvm-objdump") + base
+    return base
+
+
+def _normalize_rocm_arch(arch: str) -> str:
+    lo = arch.strip().lower()
+    if lo in ("cdna3", "mi300", "mi300x"):
+        return "gfx942"
+    if lo in ("cdna4", "mi350", "mi350x", "mi355", "mi355x"):
+        return "gfx950"
+    return lo
+
+
+def _detect_amdgpu_elf_arch(data: bytes | memoryview) -> Optional[str]:
+    """Return canonical `gfx*` arch if `data` is an AMDGPU ELF (`EM_AMDGPU == 224`), else `None`."""
+    if len(data) < 52 or bytes(data[:4]) != b"\x7fELF":
+        return None
+    ei_class = data[4]
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 224:  # EM_AMDGPU
+        return None
+    e_flags_off = 48 if ei_class == 2 else 36
+    if len(data) >= e_flags_off + 4:
+        e_flags = struct.unpack_from("<I", data, e_flags_off)[0]
+        return _AMDGPU_EF_MACH_TO_GFX.get(e_flags & 0xFF, "gfx942")
+    return "gfx942"
+
+
+def _extract_gfx_from_triple(triple: str) -> Optional[str]:
+    m = re.search(r"(gfx[0-9a-z]+)", triple.lower())
+    return m.group(1) if m else None
+
+
+def _parse_clang_offload_bundle(buf: bytes | memoryview) -> List[Tuple[str, bytes]]:
+    """Parse an uncompressed `__CLANG_OFFLOAD_BUNDLE__` buffer into `[(gfx_arch, hsaco_bytes), ...]`."""
+    n = len(buf)
+    if n < 32 or bytes(buf[:24]) != _CLANG_OFFLOAD_MAGIC:
+        return []
+    num_bundles = struct.unpack_from("<Q", buf, 24)[0]
+    if num_bundles == 0 or num_bundles > 1024:
+        return []
+    cur = 32
+    entries: List[Tuple[str, int, int]] = []
+    for _ in range(num_bundles):
+        if cur + 24 > n:
+            return []
+        off, sz, tlen = struct.unpack_from("<QQQ", buf, cur)
+        cur += 24
+        if tlen > 4096 or cur + tlen > n:
+            return []
+        triple = bytes(buf[cur : cur + tlen]).decode("ascii", errors="ignore")
+        cur += tlen
+        entries.append((triple, off, sz))
+    out: List[Tuple[str, bytes]] = []
+    for triple, off, sz in entries:
+        if sz < 64 or off + sz > n:
+            continue
+        if "amdgcn" not in triple.lower() and "hip" not in triple.lower():
+            continue
+        payload = bytes(buf[off : off + sz])
+        elf_arch = _detect_amdgpu_elf_arch(payload)
+        if elf_arch is None:
+            continue
+        gfx = _extract_gfx_from_triple(triple) or elf_arch
+        out.append((gfx, payload))
+    return out
+
+
+def _decompress_zstd(payload: bytes, max_output_size: int = 0) -> Optional[bytes]:
+    try:
+        import zstandard  # type: ignore
+
+        dctx = zstandard.ZstdDecompressor()
+        try:
+            if max_output_size > 0:
+                return dctx.decompress(payload, max_output_size=max_output_size)
+            return dctx.decompress(payload)
+        except Exception:
+            with dctx.stream_reader(io.BytesIO(payload)) as reader:
+                return reader.read()
+    except ImportError:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        r = subprocess.run([zstd_bin, "-dc"], input=payload, capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+    return None
+
+
+def _decompress_ccob_at(mm: bytes | mmap.mmap, pos: int) -> Tuple[Optional[bytes], int]:
+    """Decompress a single LLVM `CCOB` (v1/v2/v3) compressed offload bundle starting at `pos`.
+    Returns `(uncompressed_bundle_bytes_or_None, next_scan_offset)`."""
+    n = len(mm)
+    if pos + 20 > n or mm[pos : pos + 4] != _CCOB_MAGIC:
+        return None, pos + 4
+    ver, method = struct.unpack_from("<HH", mm, pos + 4)
+    if ver not in (1, 2, 3) or method not in (0, 1):
+        return None, pos + 4
+    if ver == 1:
+        hdr_sz = 20
+        uncomp_sz = struct.unpack_from("<I", mm, pos + 8)[0]
+        total_sz = min(n - pos, max(uncomp_sz + 64, 4096))
+    elif ver == 2:
+        if pos + 24 > n:
+            return None, pos + 4
+        hdr_sz = 24
+        total_sz, uncomp_sz = struct.unpack_from("<II", mm, pos + 8)
+    else:  # ver == 3
+        if pos + 32 > n:
+            return None, pos + 4
+        hdr_sz = 32
+        total_sz, uncomp_sz = struct.unpack_from("<QQ", mm, pos + 8)
+    if total_sz <= hdr_sz or pos + total_sz > n or uncomp_sz == 0 or uncomp_sz > 512 * 1024 * 1024:
+        return None, pos + 4
+    comp = bytes(mm[pos + hdr_sz : pos + total_sz])
+    raw: Optional[bytes] = None
+    if method == 0:
+        try:
+            raw = zlib.decompress(comp)
+        except Exception:
+            raw = None
+    elif method == 1:
+        raw = _decompress_zstd(comp, max_output_size=uncomp_sz)
+    if raw and raw.startswith(_CLANG_OFFLOAD_MAGIC):
+        return raw, pos + total_sz
+    return None, pos + 4
+
+
+def _is_rocm_binary(fpath: str) -> bool:
+    """Fast mmap-backed detection of AMDGPU `.hsaco`/`.co` ELFs or HIP fatbin `.so`/`.o`/`.a` binaries."""
+    low = fpath.lower()
+    if low.endswith(AMD_BIN_EXTS):
+        return True
+    try:
+        st_size = os.path.getsize(fpath)
+        if st_size < 52:
+            return False
+        with open(fpath, "rb") as f:
+            hdr = f.read(64)
+            if _detect_amdgpu_elf_arch(hdr) is not None:
+                return True
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if mm.find(b".hip_fatbin") != -1 or mm.find(_CLANG_OFFLOAD_MAGIC) != -1:
+                    return True
+                # Verify a real CCOB header (not accidental ASCII "CCOB")
+                pos = 0
+                while True:
+                    idx = mm.find(_CCOB_MAGIC, pos)
+                    if idx == -1 or idx + 24 > st_size:
+                        return False
+                    ver, method = struct.unpack_from("<HH", mm, idx + 4)
+                    if ver in (1, 2, 3) and method in (0, 1):
+                        if ver == 2 and idx + 28 <= st_size:
+                            tot, uncomp = struct.unpack_from("<II", mm, idx + 8)
+                            if 24 < tot <= st_size - idx and 0 < uncomp <= 512 * 1024 * 1024:
+                                return True
+                        elif ver == 3 and idx + 36 <= st_size:
+                            tot, uncomp = struct.unpack_from("<QQ", mm, idx + 8)
+                            if 32 < tot <= st_size - idx and 0 < uncomp <= 512 * 1024 * 1024:
+                                return True
+                        elif ver == 1:
+                            return True
+                    pos = idx + 4
+    except OSError:
+        return False
+
+
+def _select_rocm_code_objects(
+    objs: List[Tuple[str, bytes]], arch: str
+) -> List[Tuple[str, bytes]]:
+    """Filter extracted `(gfx_arch, hsaco_bytes)` pairs by requested `arch` (or CDNA3/CDNA4 priority for `auto`)."""
+    if not objs:
+        return []
+    if arch != "auto":
+        want = _normalize_rocm_arch(arch)
+        matched = [(g, b) for g, b in objs if g == want]
+        return matched if matched else [(want, b) for _, b in objs]
+    # Auto-arch priority: prefer CDNA3 (`gfx942`) / CDNA4 (`gfx950`), then CDNA2 (`gfx90a`), then any `gfx9*`
+    for pref in ("gfx942", "gfx950", "gfx90a", "gfx908"):
+        matched = [(g, b) for g, b in objs if g == pref]
+        if matched:
+            return matched
+    gfx9 = [(g, b) for g, b in objs if g.startswith("gfx9")]
+    return gfx9 if gfx9 else objs
+
+
+def _extract_hip_code_objects(
+    fpath: str, tmpdir: str, idx: int, arch: str = "auto"
+) -> Tuple[List[Tuple[str, str]], Optional[str]]:
+    """Extract AMDGPU `.hsaco` ELF code objects from a `.hsaco`, `.co`, `.so`, `.o`, or `.a` binary.
+    Handles direct `EM_AMDGPU` ELFs, uncompressed `__CLANG_OFFLOAD_BUNDLE__`, and `CCOB` (zlib/zstd) bundles.
+    Returns `([(hsaco_path, eff_gfx_arch), ...], error_msg)`."""
+    try:
+        st_size = os.path.getsize(fpath)
+    except OSError as e:
+        return [], f"cannot read {fpath}: {e}"
+    is_direct_ext = fpath.lower().endswith(AMD_BIN_EXTS)
+    if st_size < 52:
+        if is_direct_ext:
+            eff = "gfx942" if arch == "auto" else _normalize_rocm_arch(arch)
+            return [(fpath, eff)], None
+        return [], f"{fpath} is too small to contain an AMDGPU code object"
+
+    with open(fpath, "rb") as f:
+        hdr = f.read(64)
+        direct_arch = _detect_amdgpu_elf_arch(hdr)
+        if direct_arch is not None:
+            eff = direct_arch if arch == "auto" else _normalize_rocm_arch(arch)
+            return [(fpath, eff)], None
+        if is_direct_ext:
+            eff = "gfx942" if arch == "auto" else _normalize_rocm_arch(arch)
+            return [(fpath, eff)], None
+
+        found: List[Tuple[str, bytes]] = []
+        seen_hashes: set[bytes] = set()
+        ccob_seen = 0
+        ccob_ok = 0
+
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            # 1. Scan uncompressed `__CLANG_OFFLOAD_BUNDLE__` entries
+            pos = 0
+            while True:
+                p0 = mm.find(_CLANG_OFFLOAD_MAGIC, pos)
+                if p0 == -1:
+                    break
+                # Bound slice to next bundle or end of file (capped at 256 MiB for safety)
+                next_p = mm.find(_CLANG_OFFLOAD_MAGIC, p0 + 24)
+                end = min(st_size, next_p if next_p != -1 else st_size, p0 + 256 * 1024 * 1024)
+                for g, payload in _parse_clang_offload_bundle(memoryview(mm)[p0:end]):
+                    h = hashlib.sha256(payload).digest()
+                    if h not in seen_hashes:
+                        seen_hashes.add(h)
+                        found.append((g, payload))
+                pos = p0 + 24
+
+            # 2. Scan compressed `CCOB` (v1/v2/v3, zlib/zstd) offload bundles
+            pos = 0
+            while True:
+                p0 = mm.find(_CCOB_MAGIC, pos)
+                if p0 == -1:
+                    break
+                raw_bundle, next_pos = _decompress_ccob_at(mm, p0)
+                if raw_bundle is not None:
+                    ccob_seen += 1
+                    ccob_ok += 1
+                    for g, payload in _parse_clang_offload_bundle(raw_bundle):
+                        h = hashlib.sha256(payload).digest()
+                        if h not in seen_hashes:
+                            seen_hashes.add(h)
+                            found.append((g, payload))
+                else:
+                    # Track if this looked like a valid zstd CCOB we lacked a decoder for
+                    if p0 + 8 <= st_size:
+                        ver, method = struct.unpack_from("<HH", mm, p0 + 4)
+                        if ver in (1, 2, 3) and method == 1:
+                            ccob_seen += 1
+                pos = max(next_pos, p0 + 4)
+
+    if not found:
+        if ccob_seen > 0 and ccob_ok == 0:
+            return [], f"found {ccob_seen} zstd-compressed CCOB HIP fatbin bundle(s) in {fpath}, but neither Python `zstandard` nor `zstd` CLI is installed"
+        return [], f"no AMDGPU code objects found in {fpath}"
+
+    selected = _select_rocm_code_objects(found, arch)
+    out: List[Tuple[str, str]] = []
+    stem = Path(fpath).stem
+    for ci, (g, payload) in enumerate(selected):
+        co_path = os.path.join(tmpdir, f"{idx}_{ci}_{stem}_{g}.hsaco")
+        Path(co_path).write_bytes(payload)
+        out.append((co_path, g))
+    return out, None
+
+
 def _unpack_binary(
     fpath: str, tmpdir: str, idx: int, arch: str, prefer_sass: bool = False
 ) -> Tuple[List[Tuple[str, str, str]], Optional[str]]:
-    """Unpack `.cubin`/`.so`/`.o` via `cuobjdump`/`nvdisasm` or `.hsaco`/`.co` via `llvm-objdump`.
+    """Unpack `.cubin`/`.so`/`.o` via `cuobjdump`/`nvdisasm` or ROCm `.hsaco`/`.co`/`.so`/`.o` via `llvm-objdump`.
     Returns `(list of (subcmd, artifact_path, eff_arch), error_msg)`."""
     low = fpath.lower()
-    if low.endswith(AMD_BIN_EXTS):
-        objdump = _find_tool("TILECERT_LLVM_OBJDUMP", ("llvm-objdump", "/opt/rocm/llvm/bin/llvm-objdump", "llvm-objdump-18"))
+    want_rocm = (
+        low.endswith(AMD_BIN_EXTS)
+        or arch.strip().lower().startswith(("gfx", "cdna"))
+        or (not prefer_sass and _is_rocm_binary(fpath))
+    )
+    if want_rocm:
+        objdump = _find_tool("TILECERT_LLVM_OBJDUMP", _llvm_objdump_candidates())
         if not objdump:
             return [], f"llvm-objdump not found to disassemble {fpath}"
-        r = subprocess.run([objdump, "-d", fpath], text=True, capture_output=True)
-        if r.returncode != 0 or not r.stdout.strip():
-            return [], f"llvm-objdump failed on {fpath}: {r.stderr.strip()}"
-        out_s = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.s")
-        Path(out_s).write_text(r.stdout)
-        return [("audit-amdgpu", out_s, "gfx942" if arch == "auto" else arch)], None
+        code_objs, err = _extract_hip_code_objects(fpath, tmpdir, idx, arch=arch)
+        if err or not code_objs:
+            return [], err or f"no AMDGPU code objects extracted from {fpath}"
+        out_rocm: List[Tuple[str, str, str]] = []
+        stem = Path(fpath).stem
+        for ci, (co_path, eff_gfx) in enumerate(code_objs):
+            r = subprocess.run([objdump, "-d", co_path], text=True, capture_output=True)
+            if r.returncode != 0 or not r.stdout.strip():
+                continue
+            out_s = os.path.join(tmpdir, f"{idx}_{ci}_{stem}_{eff_gfx}.s")
+            Path(out_s).write_text(r.stdout)
+            out_rocm.append(("audit-amdgpu", out_s, eff_gfx))
+        if not out_rocm:
+            return [], f"llvm-objdump produced no AMDGPU disassembly for {fpath}"
+        return out_rocm, None
 
     if prefer_sass:
         out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
@@ -1237,8 +1729,6 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                                     f"STS.32={sd['sts_32']} STS.64={sd['sts_64']} STS.128={sd['sts_128']}"
                                 )
                     continue
-            else:
-                continue
 
             for ji, (subcmd, artifact_path, eff_arch) in enumerate(jobs):
                 cert_out: Optional[str] = None
@@ -1284,14 +1774,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                         cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
                     else:
                         cc = sum(
-                            int(k.get("smem_sites_bank_conflicts", k.get("lds_sites_bank_conflicts", 0)))
-                            + sum(
-                                1
-                                for ps in (k.get("parametric_sites") or [])
-                                if ps.get("verdict") == "ALWAYS_CONFLICT"
-                                and ps.get("periodicity_proved", True)
-                                and ps.get("kind") != "atomic"
-                            )
+                            int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
+                            + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
                             for k in (j_obj.get("kernels") or [])
                             if isinstance(k, dict)
                         )
@@ -1480,12 +1964,9 @@ def _resolve_triton_target_spec(arch: str, warp_size: Optional[int] = None) -> T
         return ("cuda", 80, warp_size or 32)
     if a in ("sm_89", "sm89", "ada"):
         return ("cuda", 89, warp_size or 32)
-    if a in ("gfx942", "cdna3", "mi300x"):
-        return ("hip", "gfx942", warp_size or 64)
-    if a in ("gfx950", "cdna4", "mi350x", "mi355x"):
-        return ("hip", "gfx950", warp_size or 64)
-    if a.startswith("gfx"):
-        return ("hip", a, warp_size or 64)
+    norm_amd = _normalize_rocm_arch(a)
+    if norm_amd.startswith("gfx"):
+        return ("hip", norm_amd, warp_size or 64)
     m = re.match(r"^sm_?(\d+)", a)
     if m:
         return ("cuda", int(m.group(1)), warp_size or 32)
@@ -1977,6 +2458,12 @@ def _is_store_opcode(op: str) -> bool:
     o = (op or "").lower()
     return (
         o.startswith("st.")
+        or o == "sts"
+        or o.startswith("sts.")
+        or o.startswith("stsm")
+        or o.startswith("ldgsts")
+        or o.startswith("atoms")
+        or o.startswith("reds")
         or o.startswith("ds_write")
         or o.startswith("ds_store")
         or o.startswith("atom.")
@@ -2005,7 +2492,12 @@ def _extract_rw_metrics(k: Dict[str, Any]) -> Dict[str, int]:
         if not isinstance(s, dict):
             continue
         op = str(s.get("opcode") or "")
-        is_st = bool(s["is_store"]) if "is_store" in s else _is_store_opcode(op)
+        if "is_store" in s:
+            is_st = bool(s["is_store"])
+        elif "kind" in s:
+            is_st = str(s.get("kind") or "").lower() in ("store", "atomic")
+        else:
+            is_st = _is_store_opcode(op)
         if is_st:
             wr_sites += 1
         else:
@@ -2187,19 +2679,31 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         a_b128 = int(ak.get("smem_ops_b128", 0))
         b_vec = b_b64 + b_b128
         a_vec = a_b64 + a_b128
-        b_spills = int(bk.get("local_spill_ops", 0) or 0)
-        a_spills = int(ak.get("local_spill_ops", 0) or 0)
+        b_spills = int(bk.get("local_spill_ops") or bk.get("scratch_ops") or 0)
+        a_spills = int(ak.get("local_spill_ops") or ak.get("scratch_ops") or 0)
 
         # Also check SASS histograms when available on both reports
-        b_sass = bk.get("sass_smem_ops") if isinstance(bk.get("sass_smem_ops"), dict) else None
-        a_sass = ak.get("sass_smem_ops") if isinstance(ak.get("sass_smem_ops"), dict) else None
+        b_sass = bk.get("sass_smem_ops") or bk.get("stats")
+        a_sass = ak.get("sass_smem_ops") or ak.get("stats")
+        b_sass = b_sass if isinstance(b_sass, dict) else None
+        a_sass = a_sass if isinstance(a_sass, dict) else None
         sass_vec_regressed = False
+        sass_global_vec_regressed = False
         if b_sass and a_sass:
             b_sv = int(b_sass.get("lds_64", 0)) + int(b_sass.get("lds_128", 0)) + int(b_sass.get("sts_64", 0)) + int(b_sass.get("sts_128", 0))
             a_sv = int(a_sass.get("lds_64", 0)) + int(a_sass.get("lds_128", 0)) + int(a_sass.get("sts_64", 0)) + int(a_sass.get("sts_128", 0))
             b_s32 = int(b_sass.get("lds_32", 0)) + int(b_sass.get("sts_32", 0))
             a_s32 = int(a_sass.get("lds_32", 0)) + int(a_sass.get("sts_32", 0))
             sass_vec_regressed = (a_sv < b_sv) and (a_s32 > b_s32)
+            b_gv = int(b_sass.get("ldg_64", 0)) + int(b_sass.get("ldg_128", 0)) + int(b_sass.get("stg_64", 0)) + int(b_sass.get("stg_128", 0))
+            a_gv = int(a_sass.get("ldg_64", 0)) + int(a_sass.get("ldg_128", 0)) + int(a_sass.get("stg_64", 0)) + int(a_sass.get("stg_128", 0))
+            b_gn = int(b_sass.get("ldg_narrow", 0)) + int(b_sass.get("stg_narrow", 0)) + int(b_sass.get("ldg_32", 0)) + int(b_sass.get("stg_32", 0))
+            a_gn = int(a_sass.get("ldg_narrow", 0)) + int(a_sass.get("stg_narrow", 0)) + int(a_sass.get("ldg_32", 0)) + int(a_sass.get("stg_32", 0))
+            sass_global_vec_regressed = (a_gv < b_gv) and (a_gn > b_gn)
+
+        b_gdevec = int(bk.get("global_devec_bursts", 0))
+        a_gdevec = int(ak.get("global_devec_bursts", 0))
+        global_devec_reg = (a_gdevec > b_gdevec) or sass_global_vec_regressed
 
         vec_regressed = sass_vec_regressed or (
             (a_vec < b_vec) and (a_b32 > b_b32) and (a_wf >= b_wf)
@@ -2233,20 +2737,8 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
 
         b_psites = bk.get("parametric_sites") or []
         a_psites = ak.get("parametric_sites") or []
-        b_param_always_conf = sum(
-            1
-            for p in b_psites
-            if p.get("verdict") == "ALWAYS_CONFLICT"
-            and p.get("periodicity_proved", True)
-            and p.get("kind") != "atomic"
-        )
-        a_param_always_conf = sum(
-            1
-            for p in a_psites
-            if p.get("verdict") == "ALWAYS_CONFLICT"
-            and p.get("periodicity_proved", True)
-            and p.get("kind") != "atomic"
-        )
+        b_param_always_conf = sum(1 for p in b_psites if _is_parametric_always_conflict(p))
+        a_param_always_conf = sum(1 for p in a_psites if _is_parametric_always_conflict(p))
         b_param_worst_way = max((int(p.get("worst_way", 1)) for p in b_psites), default=1)
         a_param_worst_way = max((int(p.get("worst_way", 1)) for p in a_psites), default=1)
         param_reg = (a_param_always_conf > b_param_always_conf) or (
@@ -2259,6 +2751,10 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         if vec_regressed:
             regressions.append(
                 f"[VECTORIZATION REGRESSION] {nm}: ops(b32/b64/b128) {b_b32}/{b_b64}/{b_b128} -> {a_b32}/{a_b64}/{a_b128}"
+            )
+        if global_devec_reg:
+            regressions.append(
+                f"[GLOBAL DE-VECTORIZATION REGRESSION] {nm}: global devec bursts {b_gdevec}->{a_gdevec}"
             )
         if wr_reg:
             trap = " (2-sided buffer trap: loads improved while stores regressed)" if rd_improved else ""
@@ -2288,6 +2784,9 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
 
         if vec_regressed:
             status = "VECTORIZATION_REGRESSION"
+            any_regression = True
+        elif global_devec_reg:
+            status = "GLOBAL_DEVEC_REGRESSION"
             any_regression = True
         elif wr_reg:
             status = "STORE_REGRESSION"
@@ -2335,6 +2834,7 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             "after_spills": a_spills,
             "new_errors": new_errs,
             "vectorization_regression": vec_regressed,
+            "global_devectorization_regression": global_devec_reg,
             "wavefront_regression": wf_regressed,
             "load_regression": rd_reg,
             "store_regression": wr_reg,
@@ -2510,6 +3010,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "check-parametric",
         "optimize-parametric",
         "audit-amdgpu",
+        "audit-sass",
         "audit-ttgir",
     }
 
@@ -2538,11 +3039,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if cmd == "audit":
         return cmd_audit(rest)
     if cmd == "audit-cuda":
-        if "--arch" not in rest and "-h" not in rest and "--help" not in rest:
+        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
             rest = ["--arch", "sm_90a"] + rest
         return cmd_audit(rest, prog="tilecert audit-cuda")
     if cmd == "audit-hip":
-        if "--arch" not in rest and "-h" not in rest and "--help" not in rest:
+        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
             rest = ["--arch", "gfx950"] + rest
         return cmd_audit(rest, prog="tilecert audit-hip")
     if cmd == "audit-triton":

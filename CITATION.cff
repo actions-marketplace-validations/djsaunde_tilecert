@@ -9,8 +9,8 @@ authors:
 repository-code: "https://github.com/djsaunde/tilecert"
 url: "https://github.com/djsaunde/tilecert"
 license: MIT
-version: "0.3.0"
-date-released: "2026-12-12"
+version: "0.4.1"
+date-released: "2026-12-16"
 keywords:
   - lean4
   - formal-verification
@@ -18,6 +18,8 @@ keywords:
   - cuda
   - rocm
   - ptx
+  - sass
   - amdgcn
+  - triton
   - cute
   - bank-conflicts

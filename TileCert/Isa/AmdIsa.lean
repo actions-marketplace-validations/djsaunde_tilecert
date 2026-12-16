@@ -11,12 +11,10 @@
     transpose loads `ds_read_b64_tr_b8`), `global_load/store`, `v_mfma_*`, and `scratch_*`.
   - Exact 64-lane `UInt32` + 64-bit `EXEC` operational semantics (`stepAmdInstr`).
   - Mechanized soundness theorems (standard Lean axioms only, zero `sorry` / `native_decide`):
-      * `auditAmdSite_bcf_iff`: executable site checker ↔ `MaskedAmdLdsConflictFree`
+      * `checkAmdSiteBcf_eq_true_iff`: executable site checker ↔ `MaskedAmdLdsConflictFree`
       * `saveExecAnd_exec_subset`: `s_and_saveexec_b64` monotonically restricts `EXEC`
-      * `singleLane_cmp_saveExec_bcf`: `v_cmp_eq` on `v0` + `s_and_saveexec_b64` guarantees
-        LDS bank-conflict-freedom for any `ds_read`/`ds_write`
-      * `auditAmdProgram_sound`: every site passing `auditAmdProgram` provably satisfies
-        `MaskedAmdLdsConflictFree` under the exact 64-lane operational semantics.
+      * `singleLane_exec_site_bcf`: single-lane `EXEC` mask guarantees LDS bank-conflict freedom
+      * `checkAllSlicedSitesBcf_eq_true_iff`: whole-program soundness over `stepAmdInstr`.
 -/
 
 import Std.Data.HashMap
@@ -168,38 +166,16 @@ private def alistSet (xs : List (String × Nat)) (k : String) (v : Nat) : List (
 private def alistErase (xs : List (String × Nat)) (k : String) : List (String × Nat) :=
   xs.filter (fun p => p.1 != k)
 
-@[inline] private def hasSubstr (s sub : String) : Bool :=
-  fastHasSub s sub
-
-private def parseNatHexOrDec? (s : String) : Option Nat := Id.run do
-  let t := fastTrimSlice s 0 s.utf8ByteSize
-  let n := t.utf8ByteSize
-  if n == 0 then return none
-  if n ≥ 2 && fastByteAt t 0 == '0'.toUInt8 &&
-     (fastByteAt t 1 == 'x'.toUInt8 || fastByteAt t 1 == 'X'.toUInt8) then
-    if n == 2 then return none
-    let mut acc : Nat := 0
-    for i in [2:n] do
-      let b := fastByteAt t i
-      if '0'.toUInt8 ≤ b && b ≤ '9'.toUInt8 then
-        acc := acc * 16 + (b - '0'.toUInt8).toNat
-      else if 'a'.toUInt8 ≤ b && b ≤ 'f'.toUInt8 then
-        acc := acc * 16 + (b - 'a'.toUInt8).toNat + 10
-      else if 'A'.toUInt8 ≤ b && b ≤ 'F'.toUInt8 then
-        acc := acc * 16 + (b - 'A'.toUInt8).toNat + 10
-      else
-        return none
-    return some acc
-  else
-    return t.toNat?
+@[inline] private def hasSubstr (s sub : String) : Bool := fastHasSub s sub
+@[inline] private def parseNatHexOrDec? (s : String) : Option Nat := parseNatHexDec? s
 
 private def parseLit64? (s : String) : Option Nat :=
-  let t := s.trimAscii.toString
+  let t := trimStr s
   if t == "-1" then some fullWaveMask64
   else parseNatHexOrDec? t
 
 def AmdWaveState.lookupMask64 (st : AmdWaveState) (tok : String) : Option Nat :=
-  let t := tok.trimAscii.toString
+  let t := trimStr tok
   if t == "exec" then some st.execMask
   else match alistGet st.sgprMasks t with
   | some m => some m
@@ -208,8 +184,7 @@ def AmdWaveState.lookupMask64 (st : AmdWaveState) (tok : String) : Option Nat :=
       | some m => some m
       | none => (parseLit64? t).map (fun m => m &&& fullWaveMask64)
 
-@[inline] private def u32ToI32 (x : UInt32) : Int :=
-  if x.toNat ≥ 0x80000000 then Int.ofNat x.toNat - 0x100000000 else Int.ofNat x.toNat
+@[inline] private def u32ToI32 (x : UInt32) : Int := toSigned32 x
 
 @[inline] private def mulHiS32 (a b : UInt32) : UInt32 :=
   let prod : Int := u32ToI32 a * u32ToI32 b
@@ -226,9 +201,6 @@ def AmdWaveState.lookupMask64 (st : AmdWaveState) (tok : String) : Option Nat :=
     UInt32.ofNat (lo ||| signMask)
   else
     UInt32.ofNat lo
-
-@[inline] private def popcount32 (n : Nat) : Nat :=
-  (List.range 32).foldl (fun acc i => if n.testBit i then acc + 1 else acc) 0
 
 @[inline] private def bfrev32 (a : UInt32) : UInt32 :=
   let an := a.toNat
@@ -766,7 +738,7 @@ private def stripCommentsAndObjdump (line : String) : String := Id.run do
   while j < hi do
     let b := fastByteAt line j
     if b == ':'.toUInt8 then
-      if j > lo && allHex && j + 1 < hi && fastByteAt line (j + 1) == ' '.toUInt8 then
+      if j > lo && allHex && j + 1 < hi && isAsciiWs (fastByteAt line (j + 1)) then
         return fastTrimSlice line (j + 1) hi
       break
     if !isHexByte b then
@@ -775,24 +747,8 @@ private def stripCommentsAndObjdump (line : String) : String := Id.run do
     j := j + 1
   return fastSlice line lo hi
 
-private def splitOperands (s : String) : List String := Id.run do
-  let n := s.utf8ByteSize
-  let mut depth : Nat := 0
-  let mut start : Nat := 0
-  let mut out : Array String := #[]
-  for i in [0:n] do
-    let b := fastByteAt s i
-    if b == '['.toUInt8 || b == '('.toUInt8 then
-      depth := depth + 1
-    else if b == ']'.toUInt8 || b == ')'.toUInt8 then
-      depth := depth - 1
-    else if b == ','.toUInt8 && depth == 0 then
-      let tok := fastTrimSlice s start i
-      if !tok.isEmpty then out := out.push tok
-      start := i + 1
-  let last := fastTrimSlice s start n
-  if !last.isEmpty then out := out.push last
-  return out.toList
+@[inline] private def splitOperands (s : String) : List String :=
+  (splitDelimitedOps s 91 93 40 41).toList
 
 private def stripEncSuffix (op : String) : String :=
   if op.endsWith "_e32" then (op.dropEnd 4).toString
@@ -1058,11 +1014,16 @@ def parseAmdLine (raw : String) : AmdInstr :=
       let toks := opsTail.splitOn " "
       if toks.any (fun t => let tt := stripTrailComma t; tt == "lds" || tt.endsWith ",lds") then
         .bufferLoadLds
+      else if fastHasSub raw "Folded Reload" then
+        let ops := splitOperands opsTail
+        .scratch true (ops.head?.bind parseRegRange?)
       else
         let ops := splitOperands opsTail
         match ops.head?.bind parseRegRange? with
         | some rng => .invalidate rng
         | none => .nop
+    else if op.startsWith "buffer_store_" && fastHasSub raw "Folded Spill" then
+      .scratch false none
     else if op.startsWith "global_load_lds_" then
       .bufferLoadLds
     else if op.startsWith "ds_read" || op.startsWith "ds_write" ||
@@ -1380,6 +1341,11 @@ structure AmdKernelResult where
   bufferLdsOps         : Nat
   mfmaOps              : Nat
   scratchOps           : Nat
+  scratchLoadOps       : Nat := 0
+  scratchStoreOps      : Nat := 0
+  scratchHotOps        : Nat := 0
+  globalDevecBursts    : Nat := 0
+  globalDevecHotBursts : Nat := 0
   ldsSitesTotal        : Nat
   ldsSitesSliced       : Nat
   ldsSitesBcf          : Nat
@@ -1405,12 +1371,6 @@ structure AmdKernelResult where
   alignedAssumptions   : List (String × Nat) := []
   parametricSites      : Array AmdParamSiteResult := #[]
   deriving Repr
-
-private def popcount64 (m : Nat) : Nat := Id.run do
-  let mut c := 0
-  for i in [0:64] do
-    if m.testBit i then c := c + 1
-  return c
 
 private def stripInlineComment (s : String) : String := Id.run do
   let n := s.utf8ByteSize
@@ -1449,20 +1409,8 @@ private def AmdSymExpr.usesParam : AmdSymExpr → Bool
   | .bin _ a b => a.usesParam || b.usesParam
   | .tri _ a b c => a.usesParam || b.usesParam || c.usesParam
 
-private def amdTrailingZeros32 (c : Nat) : Nat := Id.run do
-  if c == 0 then return 32
-  let mut x := c
-  for k in [0:32] do
-    if (x &&& 1) == 1 then return k
-    x := x >>> 1
-  return 32
-
-private def amdBitWidth32 (m : Nat) : Nat := Id.run do
-  let mut x := m &&& 0xFFFFFFFF
-  for k in [0:32] do
-    if x == 0 then return k
-    x := x >>> 1
-  return 32
+@[inline] private def amdTrailingZeros32 (c : Nat) : Nat := trailingZeros32 c
+@[inline] private def amdBitWidth32 (m : Nat) : Nat := bitWidth32 (m &&& 0xFFFFFFFF)
 
 private def AmdSymExpr.constValOpt : AmdSymExpr → Option Nat
   | .const v => some v
@@ -1675,23 +1623,9 @@ private def AmdSymExpr.toBv32Lean? (pMap : List (String × String)) : AmdSymExpr
       | .mad => some s!"(({sa} * {sb}) + {sc})"
       | _ => none
 
-private def amdPow2Factor256 (c : Nat) : Nat :=
-  if c == 0 then 256
-  else if c % 256 == 0 then 256
-  else if c % 128 == 0 then 128
-  else if c % 64 == 0 then 64
-  else if c % 32 == 0 then 32
-  else if c % 16 == 0 then 16
-  else if c % 8 == 0 then 8
-  else if c % 4 == 0 then 4
-  else if c % 2 == 0 then 2
-  else 1
+@[inline] private def amdPow2Factor256 (c : Nat) : Nat := pow2Factor256 c
 
-private def AmdSymExpr.constVal? : AmdSymExpr → Option Nat
-  | .const v => some v
-  | .concrete arr =>
-      if arr.size > 0 && isUniform64 arr then some arr[0]!.toNat else none
-  | _ => none
+@[inline] private def AmdSymExpr.constVal? (e : AmdSymExpr) : Option Nat := e.constValOpt
 
 private def AmdSymExpr.paramMulPow2 (pv : String) : AmdSymExpr → Nat
   | .const _ | .lane _ | .concrete _ => 256
@@ -2816,6 +2750,9 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
   let mut globalMemOps := 0
   let mut bufferLdsOps := 0
   let mut scratchOps := 0
+  let mut scratchLoadOps := 0
+  let mut scratchStoreOps := 0
+  let mut scratchHotOps := 0
   let mut sitesTotal := 0
   let mut sitesSliced := 0
   let mut sitesBcf := 0
@@ -3074,6 +3011,9 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     | .mfma => mfmaOps := mfmaOps + 1
     | .scratch isLoad dstInv? =>
         scratchOps := scratchOps + 1
+        if isLoad then scratchLoadOps := scratchLoadOps + 1
+        else scratchStoreOps := scratchStoreOps + 1
+        if inLp then scratchHotOps := scratchHotOps + 1
         if isLoad then
           if let some rng := dstInv? then
             if certAstEligible && certAstOps.size < 40 then
@@ -4086,8 +4026,10 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
         ("hot-loop", 100 * s.loopDepth + 10 * s.excessWavefronts)
     { s with impactTier := tier, priorityScore := score }
 
-  if scratchOps > 0 || metaInfo.scratch > 0 then
-    warnings := warnings.push s!"Scratch/register spill activity: {scratchOps} scratch ops, {metaInfo.scratch}B private segment"
+  if scratchHotOps > 0 then
+    warnings := warnings.push s!"PATTERN-09: {scratchHotOps} hot-loop scratch/spill op(s) ({scratchLoadOps} loads, {scratchStoreOps} stores, {metaInfo.scratch}B private segment)"
+  else if scratchOps > 0 || metaInfo.scratch > 0 then
+    warnings := warnings.push s!"Scratch/register spill activity: {scratchOps} scratch ops ({scratchLoadOps} loads, {scratchStoreOps} stores), {metaInfo.scratch}B private segment"
 
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
@@ -4100,6 +4042,8 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     dsReadOps := dsReadOps, dsWriteOps := dsWriteOps, dsTransposeOps := dsTransposeOps,
     globalMemOps := globalMemOps, bufferLdsOps := bufferLdsOps,
     mfmaOps := mfmaOps, scratchOps := scratchOps,
+    scratchLoadOps := scratchLoadOps, scratchStoreOps := scratchStoreOps,
+    scratchHotOps := scratchHotOps,
     ldsSitesTotal := sitesTotal, ldsSitesSliced := sitesSliced,
     ldsSitesBcf := sitesBcf, ldsSitesConf := sitesConf,
     ldsSitesHotConf := sitesHotConf, ldsSitesMisaligned := sitesMis,
@@ -4120,6 +4064,84 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     parametricSites := parametricSites
   }, sawStaticWaveSkip)
 
+/-- Detect same-base contiguous narrow AMDGPU global load/store bursts (`global_load/store` <= 4B,
+    >= 4 adjacent offsets within one basic block without intervening base-register mutation). -/
+private def detectAmdGlobalDevecBursts (instrs : Array AmdInstr) (depths : Array Nat) :
+    Nat × Nat × Array String := Id.run do
+  let mut bursts : Nat := 0
+  let mut hotBursts : Nat := 0
+  let mut warns : Array String := #[]
+  let mut gBursts : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+  let flushEntries (entries : Array (Bool × Nat × Nat × Array (Int × Bool)))
+      (bc hc : Nat) (ws : Array String) : Nat × Nat × Array String := Id.run do
+    let mut b := bc
+    let mut h := hc
+    let mut w := ws
+    for (isSt, eb, rk, arr) in entries do
+      for (runLen, o0, oLast, isHot) in findContiguousAccessBursts eb arr do
+        b := b + 1
+        if isHot then h := h + 1
+        let span := runLen * eb
+        let tgtW := if span ≥ 16 then "b128" else if span ≥ 8 then "b64" else "b32"
+        let opNm := if isSt then "global_store" else "global_load"
+        let regNm := if rk ≥ 1000 then s!"s{rk - 1000}" else s!"v{rk}"
+        let hotTag := if isHot then " (hot loop)" else ""
+        w := w.push s!"GLOBAL-DEVEC{hotTag}: {runLen}x contiguous {eb}B `{opNm}` on [{regNm}+{o0}..+{oLast}] ({span}B span; vectorizable to {tgtW})"
+    return (b, h, w)
+  let flushAll (m : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)))
+      (bc hc : Nat) (ws : Array String) : Nat × Nat × Array String :=
+    if m.isEmpty then (bc, hc, ws)
+    else
+      let arr := m.toList.toArray.map (fun ((isSt, eb, rk), a) => (isSt, eb, rk, a))
+      flushEntries arr bc hc ws
+  let flushRegRange (m : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)))
+      (kind : AmdRegKind) (lo hi : Nat) (bc hc : Nat) (ws : Array String) :
+      Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) × Nat × Nat × Array String := Id.run do
+    if m.isEmpty then return (m, bc, hc, ws)
+    let baseOff : Nat := match kind with | .vgpr => 0 | .sgpr => 1000
+    let kLo := baseOff + lo
+    let kHi := baseOff + hi
+    let mut toFlush : Array (Bool × Nat × Nat × Array (Int × Bool)) := #[]
+    let mut nextM : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+    for ((isSt, eb, rk), arr) in m.toList do
+      -- 64-bit AMDGPU global base pointers occupy register pair `[rk : rk+1]`
+      let ov := (rk ≥ kLo && rk ≤ kHi) || (rk + 1 ≥ kLo && rk + 1 ≤ kHi)
+      if ov then toFlush := toFlush.push (isSt, eb, rk, arr)
+      else nextM := nextM.insert (isSt, eb, rk) arr
+    if toFlush.isEmpty then return (m, bc, hc, ws)
+    let (b', h', w') := flushEntries toFlush bc hc ws
+    return (nextM, b', h', w')
+  for pc in [0:instrs.size] do
+    let inLp := (depths.getD pc 0) > 0
+    match instrs[pc]! with
+    | .label _ | .branch _ =>
+        let (b', h', w') := flushAll gBursts bursts hotBursts warns
+        bursts := b'; hotBursts := h'; warns := w'; gBursts := {}
+    | .globalMem _ eb isStore addrOp off dstInv? =>
+        if eb ≤ 4 then
+          if let .reg r := addrOp then
+            let key := (isStore, eb, amdRegKey r)
+            let prev := gBursts.getD key #[]
+            gBursts := gBursts.insert key (prev.push (Int.ofNat off, inLp))
+        if !isStore then
+          if let some rng := dstInv? then
+            let (m', b', h', w') := flushRegRange gBursts rng.kind rng.lo rng.hi bursts hotBursts warns
+            gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | .mov dst _ | .mbcntLo dst | .mbcntHi dst _ | .readfirstlane dst _
+    | .laneShuffle _ dst _ _ _ | .binOp _ dst _ _ | .triOp _ dst _ _ _ =>
+        let (m', b', h', w') := flushRegRange gBursts dst.kind dst.idx dst.idx bursts hotBursts warns
+        gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | .permlaneSwap _ dst src =>
+        let (m1, b1, h1, w1) := flushRegRange gBursts dst.kind dst.idx dst.idx bursts hotBursts warns
+        let (m2, b2, h2, w2) := flushRegRange m1 src.kind src.idx src.idx b1 h1 w1
+        gBursts := m2; bursts := b2; hotBursts := h2; warns := w2
+    | .dsMem _ _ _ _ _ (some rng) | .scratch _ (some rng) | .invalidate rng =>
+        let (m', b', h', w') := flushRegRange gBursts rng.kind rng.lo rng.hi bursts hotBursts warns
+        gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | _ => pure ()
+  let (b', h', w') := flushAll gBursts bursts hotBursts warns
+  return (b', h', w')
+
 /-- Fast array-backed runtime audit of a single AMDGPU kernel (exact parity with `stepAmdInstr`
     and `fastMaskedAmdLdsStats`), with wave-specialization live-wavefront probing (`waveIdx = 0..7`),
     static LDS bounds, cross-`s_barrier` read-before-write, direct-to-LDS DMA, CDNA4 transpose,
@@ -4131,7 +4153,13 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     (alignedArgs : List (String × Nat) := []) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
-  let (res0, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
+  let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
+  let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
+  let res0 := { res0Raw with
+    globalDevecBursts := gDevecB,
+    globalDevecHotBursts := gDevecHotB,
+    warnings := res0Raw.warnings ++ gDevecWarns
+  }
   let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
   if !sawWaveSkip && !hasDeadSite then
     return res0
@@ -4303,7 +4331,8 @@ private def isInternalLabel (nm : String) : Bool :=
 private def looksLikeAmdInstr (raw : String) : Bool :=
   let c := stripCommentsAndObjdump raw
   c.startsWith "s_" || c.startsWith "v_" || c.startsWith "ds_" ||
-  c.startsWith "global_" || c.startsWith "flat_" || c.startsWith "buffer_"
+  c.startsWith "global_" || c.startsWith "flat_" || c.startsWith "buffer_" ||
+  c.startsWith "scratch_"
 
 private def splitAmdModuleLines (lineArr : Array String) : Array (String × AmdKernelMeta × Array String) := Id.run do
   let yamlMeta := parseAmdYamlMeta lineArr
@@ -4398,27 +4427,15 @@ private def splitAmdModuleLines (lineArr : Array String) : Array (String × AmdK
       if curName.isSome then curBody := curBody.push raw
       continue
     if b0 != 46 && fastHasSub raw ":" then
-      let s := trimStr raw
-      if s.endsWith ":" && !s.startsWith ".L" && !(s.contains ' ') then
-        let noCmt := stripCommentsAndObjdump s
-        if noCmt.endsWith ":" then
-          let lbl := trimStr (noCmt.dropEnd 1).toString
-          if knownFuncs.contains lbl || (knownFuncs.isEmpty && !lbl.startsWith ".") then
-            if let some nm := curName then
-              out := out.push (nm, getMeta nm, curBody)
-            curName := some lbl
-            curBody := #[]
-            continue
-      else
-        let noCmt := stripCommentsAndObjdump s
-        if noCmt.endsWith ":" && !noCmt.startsWith ".L" && !(noCmt.contains ' ') then
-          let lbl := trimStr (noCmt.dropEnd 1).toString
-          if knownFuncs.contains lbl || (knownFuncs.isEmpty && !lbl.startsWith ".") then
-            if let some nm := curName then
-              out := out.push (nm, getMeta nm, curBody)
-            curName := some lbl
-            curBody := #[]
-            continue
+      let noCmt := stripCommentsAndObjdump (trimStr raw)
+      if noCmt.endsWith ":" && !noCmt.startsWith ".L" && !(noCmt.contains ' ') then
+        let lbl := trimStr (noCmt.dropEnd 1).toString
+        if knownFuncs.contains lbl || (knownFuncs.isEmpty && !lbl.startsWith ".") then
+          if let some nm := curName then
+            out := out.push (nm, getMeta nm, curBody)
+          curName := some lbl
+          curBody := #[]
+          continue
     if let some nm := curName then
       if b0 == 46 then
         let s := trimStr raw
@@ -4461,17 +4478,6 @@ def auditAmdAsmText (text : String) (archOpt : Option AmdGpuArch := none)
   (auditAmdAsmTextFiltered text archOpt constArgs alignedArgs false).1
 
 /-! ### 6. JSON Serializer for Native CLI Output -/
-
-private def jsonOptStr : Option String → String
-  | some s => jsonStr s
-  | none   => "null"
-
-private def jsonOptNat : Option Nat → String
-  | some n => toString n
-  | none   => "null"
-
-private def jsonNatList (xs : List Nat) : String :=
-  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
 
 private def amdSiteKindStr (s : AmdSiteResult) : String :=
   match s.kind with
@@ -4523,43 +4529,36 @@ private def amdGlobalSiteToJson (g : AmdGlobalSiteResult) : String :=
 
 private def amdParamSiteToJson (p : AmdParamSiteResult) : String :=
   let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
-  "{" ++ String.intercalate "," [
-    s!"\"pc\":{p.pc}",
-    s!"\"opcode\":{jsonStr p.opcode}",
-    s!"\"kind\":{jsonStr kindStr}",
-    s!"\"width\":{jsonStr (amdWidthStr p.width)}",
-    s!"\"is_store\":{p.isStore}",
-    s!"\"offset\":{p.offset}",
-    s!"\"active_mask\":{p.activeMask}",
-    s!"\"active_lanes\":{p.activeLanes}",
-    s!"\"in_loop\":{p.inLoop}",
-    s!"\"param_name\":{jsonStr p.paramName}",
-    s!"\"param2_name\":{jsonOptStr p.param2Name}",
-    s!"\"modulus\":{p.modulus}",
-    s!"\"align_step\":{p.alignStep}",
-    s!"\"periodicity_proved\":{p.periodicityProved}",
-    s!"\"proof_method\":{jsonStr p.proofMethod}",
-    s!"\"verdict\":{jsonStr p.verdict.toStr}",
-    s!"\"precondition\":{jsonStr p.precondition}",
-    s!"\"good_residues\":{jsonNatList p.goodResidues}",
-    s!"\"bad_residues\":{jsonNatList p.badResidues}",
-    s!"\"worst_way\":{p.worstWay}",
-    s!"\"worst_witness\":{jsonOptNat p.worstWitness}",
-    s!"\"source_file\":{jsonOptStr p.sourceFile}",
-    s!"\"source_line\":{jsonOptNat p.sourceLine}"
-  ] ++ "}"
+  jsonParamSite p.pc p.opcode kindStr
+    [ s!"\"width\":{jsonStr (amdWidthStr p.width)}",
+      s!"\"is_store\":{p.isStore}",
+      s!"\"offset\":{p.offset}" ]
+    p.activeMask p.activeLanes p.inLoop p.paramName p.param2Name
+    p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
+    p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
 def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map amdSiteToJson) ++ "]"
   let gsitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map amdGlobalSiteToJson) ++ "]"
   let psitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map amdParamSiteToJson) ++ "]"
-  let errsJson := "[" ++ String.intercalate "," (k.errors.toList.map jsonStr) ++ "]"
-  let warnsJson := "[" ++ String.intercalate "," (k.warnings.toList.map jsonStr) ++ "]"
-  let assumesJson := "[" ++ String.intercalate "," (k.assumptions.toList.map jsonStr) ++ "]"
+  let errsJson := jsonStrList k.errors.toList
+  let warnsJson := jsonStrList k.warnings.toList
+  let assumesJson := jsonStrList k.assumptions.toList
+  let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
+  let boundaryJson := jsonVerificationBoundary
+    ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity"]
+    ["hot_loop_scratch_spills", "global_devectorization"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
     s!"\"ok\":{k.errors.isEmpty}",
+    s!"\"smem_sites_total\":{k.ldsSitesTotal}",
+    s!"\"resolved_sites\":{resolvedTotal}",
+    s!"\"conflicts\":{k.ldsSitesConf}",
+    s!"\"hot_conflicts\":{k.ldsSitesHotConf}",
+    s!"\"hot_spills\":{k.scratchHotOps}",
+    s!"\"global_devec_bursts\":{k.globalDevecBursts}",
+    s!"\"verification_boundary\":{boundaryJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",
     s!"\"private_scratch_bytes\":{k.scratchBytes}",
@@ -4574,6 +4573,9 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"buffer_lds_ops\":{k.bufferLdsOps}",
     s!"\"mfma_ops\":{k.mfmaOps}",
     s!"\"scratch_ops\":{k.scratchOps}",
+    s!"\"scratch_load_ops\":{k.scratchLoadOps}",
+    s!"\"scratch_store_ops\":{k.scratchStoreOps}",
+    s!"\"scratch_hot_ops\":{k.scratchHotOps}",
     s!"\"lds_sites_total\":{k.ldsSitesTotal}",
     s!"\"lds_sites_sliced\":{k.ldsSitesSliced}",
     s!"\"lds_sites_verified_bcf\":{k.ldsSitesBcf}",
@@ -4607,9 +4609,7 @@ private def amdArchLeanCtor : AmdGpuArch → String
 private def amdArchFullCtor : AmdGpuArch → String
   | .cdna3 => "AmdGpuArch.cdna3" | .cdna4 => "AmdGpuArch.cdna4"
 
-private def amdWidthLeanCtor : AmdLdsWidth → String
-  | .b8 => ".b8" | .b16 => ".b16" | .b32 => ".b32"
-  | .b64 => ".b64" | .b96 => ".b96" | .b128 => ".b128"
+@[inline] private def amdWidthLeanCtor (w : AmdLdsWidth) : String := fmtCertWidth w
 
 abbrev fmtAmdUserAssumeBinders := fmtUserAssumeBinders
 
