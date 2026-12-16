@@ -1416,3 +1416,100 @@ def test_sass_idempotent_shfl_bfly_reduction_sts_vs_real_write_race(tmp_path: Pa
     assert k["sites"][1]["pc"] == 0x90 and k["sites"][1]["write_race"] is True
     assert k["sites"][2]["pc"] == 0xa0 and k["sites"][2]["write_race"] is True
     assert k["error_sites"] == 2
+
+
+def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path):
+    """`--emit-cert` emits kernel-checkable Lean 4 certs for BCF, WRF, idempotent STS, descriptors (certified+hi32), TMA, and TMEM."""
+    sass = """
+	code for sm_100a
+		Function : full_cert_parity_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  LDS R2, [R1] ;
+        /*0030*/  STS [R1], R2 ;
+        /*0040*/  LOP3.LUT R11, R0, 0x18, RZ, 0xc0, !PT ;
+        /*0050*/  SHFL.BFLY PT, R7, R6, 0x4, 0x1f ;
+        /*0060*/  FADD R7, R6, R7 ;
+        /*0070*/  SHFL.BFLY PT, R4, R7, 0x2, 0x1f ;
+        /*0080*/  FADD R10, R7, R4 ;
+        /*0090*/  SHFL.BFLY PT, R13, R10, 0x1, 0x1f ;
+        /*00a0*/  FADD R13, R10, R13 ;
+        /*00b0*/  STS [R11], R13 ;
+        /*00c0*/  ULOP3.LUT UR6, UR20, 0xfffffff0, URZ, 0xc0, !UPT ;
+        /*00d0*/  UIADD3 UR6, UPT, UPT, UR6, 0x400, URZ ;
+        /*00e0*/  UTMALDG.2D [UR6], [UR10], desc[UR12] ;
+        /*00f0*/  ULOP3.LUT UR42, UR10, 0x3fff, URZ, 0xc0, !UPT ;
+        /*0100*/  UMOV UR43, 0x40004040 ;
+        /*0110*/  UMOV UR45, 0x80004020 ;
+        /*0120*/  STTM.x64 tmem[0x100], R4 ;
+        /*0130*/  FENCE.VIEW.ASYNC.T ;
+        /*0140*/  UTCQMMA gdesc[UR42], gdesc[UR44], tmem[0x100], tmem[0x140], idesc[UR31], !UPT ;
+        /*0150*/  LDTM.x64 R4, tmem[0x1c0] ;
+        /*0160*/  EXIT ;
+
+	code for sm_90a
+		Function : hopper_hi32_cert_kernel
+        /*0000*/  UMOV UR13, 0xc0000010 ;
+        /*0010*/  HGMMA.64x64x16.F32.BF16 R56, gdesc[UR12], RZ, !UPT, gsb0 ;
+        /*0020*/  EXIT ;
+"""
+    cert_path = tmp_path / "FullSassParityCert.lean"
+    r = run_sass(sass, "--json", "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    cert_text = cert_path.read_text(encoding="utf-8")
+    code_lines = [ln for ln in cert_text.splitlines() if not ln.lstrip().startswith(("Zero ", "/--", "/-!", "-/", "Auto-", "Independently"))]
+    code_body = "\n".join(code_lines)
+    assert "sorry" not in code_body and "native_decide" not in code_body
+    assert "import TileCert.Isa.Soundness" in cert_text
+    assert "MaskedBankConflictFree" in cert_text
+    assert "MaskedWarpByteWriteRaceFree" in cert_text
+    assert "IdempotentWarpByteStoreSafe" in cert_text
+    assert "checkIdempotentBroadcastStore_sound" in cert_text
+    assert "checkWgmmaDescHiKbBool_sound" in cert_text
+    assert "checkUmmaDescKbBool_sound" in cert_text
+    assert "checkUmmaDescHiKbBool_sound" in cert_text
+    assert "sass_tma_align16_sound" in cert_text
+    assert "sass_tmem_bounds_sound" in cert_text
+    # Independently typecheck the emitted Lean 4 certificate with Lean's kernel!
+    chk = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert chk.returncode == 0, f"Emitted SASS cert failed Lean kernel check:\n{chk.stdout}\n{chk.stderr}"
+
+
+def test_sass_uiadd3_64_hopper_wgmma_desc_and_lds_broadcast_sts128(tmp_path: Path):
+    """Inductor `UIADD3.64` Hopper `HGMMA` descriptor pair & `LDS`-broadcast `STS.128` produce zero false positives."""
+    sass = """
+	code for sm_90a
+		Function : inductor_triton_mm_and_red
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHF.R.U32.HI UR24, URZ, 0x4, UR20 ;
+        /*0020*/  UMOV UR25, URZ ;
+        /*0030*/  UMOV UR8, 0x4000006 ;
+        /*0040*/  UMOV UR9, 0x40000040 ;
+        /*0050*/  UIADD3.64 UR4, UR24, UR8, URZ ;
+        /*0060*/  HGMMA.64x128x16.F32.BF16 R88, gdesc[UR4].tnspB, R88 ;
+        /*0070*/  LOP3.LUT R2, R0, 0x18, RZ, 0xc0, !PT ;
+        /*0080*/  LDS R4, [R2] ;
+        /*0090*/  LDS R5, [R2+0x10] ;
+        /*00a0*/  LDS R6, [R2+0x20] ;
+        /*00b0*/  LDS R7, [R2+0x30] ;
+        /*00c0*/  IMAD.SHL.U32 R15, R2, 0x4, RZ ;
+        /*00d0*/  STS.128 [R15], R4 ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0, k
+    ds = k["descriptor_sites"][0]
+    assert ds["ok"] is True
+    assert ds["status"] == "verified_hi32"
+    assert ds["swizzle_mode"] == "SWIZZLE_128B"
+    assert ds["sbo_bytes"] == 1024
+    sts_site = [s for s in k["sites"] if s["opcode"] == "STS.128"][0]
+    assert sts_site["write_race"] is False
