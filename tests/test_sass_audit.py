@@ -1173,3 +1173,246 @@ kernel_beta:
     assert ks[0]["conflict_sites"] == 0
     assert ks[1]["conflict_sites"] == 1
     assert ks[1]["sites"][0]["max_way"] == 32
+
+
+def test_sass_blackwell_global_256bit_coalescing(tmp_path: Path):
+    """Blackwell 256-bit global ops (`STG.E.NA.EFL2.256`, `LDG.E.256`) use 32 bytes/lane."""
+    sass = """
+	code for sm_100a
+		Function : blackwell_256b_global
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R2, R0, 0x20, RZ ;
+        /*0020*/  STG.E.NA.EFL2.256 desc[UR6][R2.64], R4 ;
+        /*0030*/  IADD3 R3, R2, 0x10, RZ ;
+        /*0040*/  LDG.E.256 R8, desc[UR6][R3.64] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--check-global", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    gs = json.loads(r.stdout)["kernels"][0]["global_sites"]
+    assert len(gs) == 2
+    assert gs[0]["bytes_per_lane"] == 32
+    assert gs[0]["distinct_sectors"] == 32
+    assert gs[0]["optimal_sectors"] == 32
+    assert gs[0]["coalesced"] is True
+    assert gs[1]["bytes_per_lane"] == 32
+    assert gs[1]["distinct_sectors"] == 33
+    assert gs[1]["optimal_sectors"] == 32
+    assert gs[1]["coalesced"] is False
+
+
+def test_sass_tma_alignment_and_arch_conformance(tmp_path: Path):
+    """TMA/bulk-copy (`UTMALDG`/`UTMASTG`/`UBLKCP`) enforces 16B SMEM alignment & SM90+ arch."""
+    # Valid 16B-aligned UTMALDG, UTMASTG, UBLKCP.S.G, and UBLKCP.G.S (including dynamic ULOP3+UIADD3 known-bits)
+    sass_ok = """
+	code for sm_100a
+		Function : tma_aligned_ok
+        /*0000*/  UMOV UR4, 0x1000 ;
+        /*0010*/  UTMALDG.2D [UR4], [UR10], desc[UR12] ;
+        /*0020*/  ULOP3.LUT UR6, UR20, 0xfffffff0, URZ, 0xc0, !UPT ;
+        /*0030*/  UIADD3 UR6, UPT, UPT, UR6, 0x400, URZ ;
+        /*0040*/  UTMASTG.2D [UR6], [UR10] ;
+        /*0050*/  UBLKCP.S.G [UR4], [UR14], UR16 ;
+        /*0060*/  UBLKCP.G.S [UR14], [UR6], UR16 ;
+        /*0070*/  EXIT ;
+"""
+    r_ok = run_sass(sass_ok, "--json", tmp_path=tmp_path)
+    assert r_ok.returncode == 0, r_ok.stderr
+    k_ok = json.loads(r_ok.stdout)["kernels"][0]
+    assert k_ok["error_sites"] == 0
+    assert k_ok["stats"]["tma"] == 4
+    assert len(k_ok["tma_sites"]) == 4
+    assert all(t["ok"] and t["aligned_16"] is True for t in k_ok["tma_sites"])
+    assert [t["direction"] for t in k_ok["tma_sites"]] == ["load", "store", "load", "store"]
+
+    # Misaligned concrete (+4B) and dynamic-known-bits (+8B) TMA ops fail closed
+    sass_bad = """
+	code for sm_90a
+		Function : tma_misaligned_bad
+        /*0000*/  UMOV UR4, 0x1004 ;
+        /*0010*/  UTMALDG.2D [UR4], [UR10], desc[UR12] ;
+        /*0020*/  ULOP3.LUT UR6, UR20, 0xfffffff0, URZ, 0xc0, !UPT ;
+        /*0030*/  UIADD3 UR6, UPT, UPT, UR6, 0x408, URZ ;
+        /*0040*/  UTMASTG.2D [UR6], [UR10] ;
+        /*0050*/  EXIT ;
+"""
+    r_bad = run_sass(sass_bad, "--json", tmp_path=tmp_path)
+    assert r_bad.returncode == 1
+    k_bad = json.loads(r_bad.stdout)["kernels"][0]
+    assert k_bad["error_sites"] == 2
+    assert all((not t["ok"]) and t["aligned_16"] is False for t in k_bad["tma_sites"])
+
+    # TMA on sm_89 (Ada) rejected
+    sass_arch = """
+	code for sm_89
+		Function : tma_wrong_arch
+        /*0000*/  UMOV UR4, 0x1000 ;
+        /*0010*/  UTMALDG.2D [UR4], [UR10], desc[UR12] ;
+        /*0020*/  EXIT ;
+"""
+    r_arch = run_sass(sass_arch, "--json", tmp_path=tmp_path)
+    assert r_arch.returncode == 1
+    assert "unsupported on" in json.loads(r_arch.stdout)["kernels"][0]["tma_sites"][0]["errors"][0]
+
+
+def test_sass_hopper_wgmma_64bit_descriptor_and_cert(tmp_path: Path):
+    """Hopper `HGMMA` `gdesc[URn]` is universally certified via `KnownBits32`+`checkWgmmaDescKbBool_sound`."""
+    # Exact ThunderKittens SM90 SASS pattern (dynamic SMEM start_addr in UR10, masked with 0x3fff)
+    sass_ok = """
+	code for sm_90a
+		Function : hopper_wgmma_ok
+        /*0000*/  ULOP3.LUT UR12, UR10, 0x3fff, URZ, 0xc0, !UPT ;
+        /*0010*/  ULOP3.LUT UR12, UR12, 0x10000, URZ, 0xfc, !UPT ;
+        /*0020*/  UMOV UR13, 0xc0000010 ;
+        /*0030*/  HGMMA.64x64x16.F32.BF16 R56, gdesc[UR12], RZ, !UPT, gsb0 ;
+        /*0040*/  EXIT ;
+"""
+    cert_path = tmp_path / "WgmmaCert.lean"
+    r_ok = run_sass(sass_ok, "--json", "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r_ok.returncode == 0, r_ok.stderr
+    k_ok = json.loads(r_ok.stdout)["kernels"][0]
+    assert k_ok["error_sites"] == 0
+    assert len(k_ok["descriptor_sites"]) == 1
+    ds = k_ok["descriptor_sites"][0]
+    assert ds["kind"] == "wgmma"
+    assert ds["reg"] == "UR12"
+    assert ds["status"] == "certified"
+    assert ds["ok"] is True
+    assert ds["swizzle_mode"] == "SWIZZLE_32B"
+    assert ds["sbo_bytes"] == 256
+    assert ds["lbo_bytes"] == 16
+    assert "checkWgmmaDescKbBool_sound" in cert_path.read_text(encoding="utf-8")
+
+    # Invalid Hopper descriptors: reserved bit set, SBO = 0, and wrong arch (sm_100a)
+    sass_bad = """
+	code for sm_90a
+		Function : hopper_wgmma_bad
+        /*0000*/  UMOV UR12, 0x00014000 ;
+        /*0010*/  UMOV UR13, 0x40000010 ;
+        /*0020*/  HGMMA.64x64x16.F32.BF16 R56, gdesc[UR12], RZ, !UPT, gsb0 ;
+        /*0030*/  UMOV UR14, 0x00010000 ;
+        /*0040*/  UMOV UR15, 0x40000000 ;
+        /*0050*/  HGMMA.64x64x16.F32.BF16 R56, gdesc[UR14], RZ, !UPT, gsb0 ;
+        /*0060*/  EXIT ;
+"""
+    r_bad = run_sass(sass_bad, "--json", tmp_path=tmp_path)
+    assert r_bad.returncode == 1
+    k_bad = json.loads(r_bad.stdout)["kernels"][0]
+    assert k_bad["error_sites"] == 2
+    assert "reserved bits" in k_bad["descriptor_sites"][0]["errors"][0]
+    assert "SBO" in k_bad["descriptor_sites"][1]["errors"][0]
+
+
+def test_sass_blackwell_umma_descriptors_and_tmem_bounds_and_hazards(tmp_path: Path):
+    """Blackwell `UTC*MMA`/`UTCCP` descriptors & `LDTM`/`STTM` TMEM bounds + `STTM -> UTC*MMA` fence hazard."""
+    # Valid CUTLASS SM100 pattern: UTCQMMA (SWIZZLE_128B, version=1, sbo=1024) + UTCCP + STTM + FENCE + LDTM
+    sass_ok = """
+	code for sm_100a
+		Function : blackwell_umma_tmem_ok
+        /*0000*/  ULOP3.LUT UR42, UR10, 0x3fff, URZ, 0xc0, !UPT ;
+        /*0010*/  UMOV UR43, 0x40004040 ;
+        /*0020*/  UMOV UR45, 0x80004020 ;
+        /*0030*/  STTM.x64 tmem[0x100], R4 ;
+        /*0040*/  FENCE.VIEW.ASYNC.T ;
+        /*0050*/  UTCQMMA gdesc[UR42], gdesc[UR44], tmem[0x100], tmem[0x140], idesc[UR31], !UPT ;
+        /*0060*/  UMOV UR9, 0x4008 ;
+        /*0070*/  UTCCP.T.S.2CTA.4x32dp128bit tmem[0x180], gdesc[UR8] ;
+        /*0080*/  LDTM.x64 R4, tmem[0x1c0] ;
+        /*0090*/  EXIT ;
+"""
+    r_ok = run_sass(sass_ok, "--json", tmp_path=tmp_path)
+    assert r_ok.returncode == 0, r_ok.stderr
+    k_ok = json.loads(r_ok.stdout)["kernels"][0]
+    assert k_ok["error_sites"] == 0
+    descs = k_ok["descriptor_sites"]
+    assert len(descs) == 3
+    assert descs[0]["status"] == "certified" and descs[0]["swizzle_mode"] == "SWIZZLE_128B" and descs[0]["sbo_bytes"] == 1024
+    assert descs[1]["status"] == "verified_hi32" and descs[1]["swizzle_mode"] == "SWIZZLE_64B" and descs[1]["sbo_bytes"] == 512
+    assert descs[2]["status"] == "verified_hi32" and descs[2]["swizzle_mode"] == "INTERLEAVE" and descs[2]["sbo_bytes"] == 128
+    tmems = k_ok["tmem_sites"]
+    assert len(tmems) == 5
+    assert all(tm["ok"] and tm["in_bounds"] is True and not tm["wait_hazard"] for tm in tmems)
+
+    # Invalid Blackwell cases: version=0, illegal layout_type=3, TMEM col OOB (480+64>512),
+    # TMEM row OOB (row=128), .PACK16B doubling OOB, and missing FENCE.VIEW.ASYNC.T between STTM and UTCHMMA
+    sass_bad = """
+	code for sm_100a
+		Function : blackwell_umma_tmem_bad
+        /*0000*/  UMOV UR43, 0x40000040 ;
+        /*0010*/  UMOV UR45, 0x60004040 ;
+        /*0020*/  STTM.x64 tmem[0x1e0], R4 ;
+        /*0030*/  UTCHMMA.2CTA gdesc[UR42], gdesc[UR44], tmem[0x00800000], idesc[UR31], !UPT ;
+        /*0040*/  LDTM.16dp128bit.x64.PACK16B R4, tmem[0x10] ;
+        /*0050*/  EXIT ;
+"""
+    r_bad = run_sass(sass_bad, "--json", tmp_path=tmp_path)
+    assert r_bad.returncode == 1
+    k_bad = json.loads(r_bad.stdout)["kernels"][0]
+    assert k_bad["error_sites"] >= 5
+    d_errs = [e for d in k_bad["descriptor_sites"] for e in d["errors"]]
+    t_errs = [e for tm in k_bad["tmem_sites"] for e in tm["errors"]]
+    assert any("version=0 != 1" in e for e in d_errs)
+    assert any("illegal layout_type=3" in e for e in d_errs)
+    assert any("cols [480, 544) out of bounds" in e for e in t_errs)
+    assert any("STTM followed by UTC*MMA" in e for e in t_errs)
+    assert any("row=128 out of bounds" in e for e in t_errs)
+    assert any("cols [16, 528) out of bounds" in e for e in t_errs)
+
+    # GeForce Blackwell (sm_120) does NOT support tcgen05 / TMEM
+    sass_sm120 = """
+	code for sm_120
+		Function : geforce_no_tmem
+        /*0000*/  LDTM.x32 R4, tmem[0x0] ;
+        /*0010*/  EXIT ;
+"""
+    r_120 = run_sass(sass_sm120, "--json", tmp_path=tmp_path)
+    assert r_120.returncode == 1
+    assert "unsupported on" in json.loads(r_120.stdout)["kernels"][0]["tmem_sites"][0]["errors"][0]
+
+
+def test_sass_predicated_r2ur_invalidates_stale_ur_descriptor(tmp_path: Path):
+    """3-operand `R2UR P1, UR9, R133` overwrites `UR9` instead of leaking stale constants into `gdesc[UR8]`."""
+    sass = """
+	code for sm_90a
+		Function : r2ur_pred_dst_no_stale_desc
+        /*0000*/  UMOV UR9, 0x14f00000 ;
+        /*0010*/  R2UR P1, UR9, R133 ;
+        /*0020*/  HGMMA.64x128x16.F32.BF16 R24, R120, gdesc[UR8].tnspB, R24 ;
+        /*0030*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["descriptor_sites"][0]["status"] == "unresolved"
+
+
+def test_sass_idempotent_shfl_bfly_reduction_sts_vs_real_write_race(tmp_path: Path):
+    """Post-`SHFL.BFLY` identical-value warp/sub-warp reduction `STS` is idempotent; partial/non-reduced collides."""
+    sass = """
+	code for sm_90a
+		Function : triton_bfly_reduction_sts
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT R11, R0, 0x18, RZ, 0xc0, !PT ;
+        /*0020*/  SHFL.BFLY PT, R7, R6, 0x4, 0x1f ;
+        /*0030*/  FADD R7, R6, R7 ;
+        /*0040*/  SHFL.BFLY PT, R4, R7, 0x2, 0x1f ;
+        /*0050*/  FADD R10, R7, R4 ;
+        /*0060*/  SHFL.BFLY PT, R13, R10, 0x1, 0x1f ;
+        /*0070*/  FADD R13, R10, R13 ;
+        /*0080*/  STS [R11], R13 ;
+        /*0090*/  STS [R11], R10 ;
+        /*00a0*/  STS [R11], R0 ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1
+    k = json.loads(r.stdout)["kernels"][0]
+    # pc=0x80: R13 reduced across XOR bits 4|2|1 = 0x7 matching 8-lane groups (R11 = tid & 0x18) -> idempotent!
+    # pc=0x90: R10 only reduced across XOR bits 4|2 = 0x6 (missing bit 0!) -> REAL write race!
+    # pc=0xa0: R0 = tid.x (not reduced at all) -> REAL write race!
+    assert len(k["sites"]) == 3
+    assert k["sites"][0]["pc"] == 0x80 and k["sites"][0]["write_race"] is False
+    assert k["sites"][1]["pc"] == 0x90 and k["sites"][1]["write_race"] is True
+    assert k["sites"][2]["pc"] == 0xa0 and k["sites"][2]["write_race"] is True
+    assert k["error_sites"] == 2
