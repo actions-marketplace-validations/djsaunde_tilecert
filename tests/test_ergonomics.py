@@ -252,7 +252,7 @@ def _run_action_audit_step(tmp_path: Path, env_overrides: dict) -> tuple[subproc
         "INPUT_ARCH": "auto",
         "INPUT_BASELINE": "",
         "INPUT_SARIF_OUTPUT": str(tmp_path / "action.sarif"),
-        "INPUT_VERSION": "v0.4.1",
+        "INPUT_VERSION": "v0.4.3",
         "INPUT_SUGGEST_FIX": "true",
         "INPUT_STRICT": "false",
         "INPUT_HOT_ONLY": "false",
@@ -471,11 +471,18 @@ def test_compile_error_formatting_and_darwin_llvm_priority(monkeypatch) -> None:
     )
     assert "AMDGPU backend" in hip_msg and "brew install llvm" in hip_msg
 
-    nv_msg = tc_cli._format_compile_error(
+    for sample in (
+        "error: unable to create target: 'No available targets are compatible with triple \"nvptx64-nvidia-cuda\"'",
         "error: unable to create target: 'No available targets are compatible with triple 'nvptx64-nvidia-cuda''",
-        "cuda",
+    ):
+        nv_msg = tc_cli._format_compile_error(sample, "cuda")
+        assert "NVPTX backend" in nv_msg and "brew install llvm" in nv_msg
+
+    hip_triple_msg = tc_cli._format_compile_error(
+        'error: unable to create target: \'No available targets are compatible with triple "amdgcn-amd-amdhsa"\'',
+        "hip",
     )
-    assert "NVPTX backend" in nv_msg and "brew install llvm" in nv_msg
+    assert "AMDGPU backend" in hip_triple_msg and "brew install llvm" in hip_triple_msg
 
     hdr_msg = tc_cli._format_compile_error(
         "allreduce.cu:1:10: fatal error: 'kittens.cuh' file not found",
@@ -490,6 +497,14 @@ def test_compile_error_formatting_and_darwin_llvm_priority(monkeypatch) -> None:
     assert cands.index("/opt/homebrew/opt/llvm/bin/clang++") < cands.index("clang++")
     obj_cands = tc_cli._llvm_objdump_candidates()
     assert obj_cands[0] == "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+
+    # On macOS, _darwin_sdk_flags() passes -isysroot <SDK> (+ -idirafter <SDK>/usr/include)
+    # so Homebrew LLVM finds macOS C SDK headers during HIP/AMDGPU device compiles.
+    monkeypatch.setattr(tc_cli, "_DARWIN_SDK_FLAGS_CACHE", None)
+    monkeypatch.setenv("SDKROOT", "/usr")
+    sdk_flags = tc_cli._darwin_sdk_flags()
+    assert sdk_flags[:2] == ["-isysroot", "/usr"]
+    monkeypatch.setattr(tc_cli, "_DARWIN_SDK_FLAGS_CACHE", None)
 
 
 def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> None:
@@ -512,17 +527,22 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
     ):
         assert sym in shim, f"Missing {sym} in _MINIMAL_CUDA_SHIM"
 
-    # End-to-end compile test via clang++ shim when a CUDA-capable clang++ is available
+    # End-to-end compile test via clang++ shim when a CUDA-capable clang++ is available.
+    # Includes <cmath>, <cstdlib>, and <vector> to guard against __host__/__device__
+    # overload collisions with system headers (e.g. macOS SDK <math.h> / <_stdlib.h>).
     cu = tmp_path / "standalone_video.cu"
     cu.write_text(
+        "#include <cmath>\n"
+        "#include <cstdlib>\n"
+        "#include <vector>\n"
         "#include <cuda_runtime.h>\n"
         "__constant__ float mat[4];\n"
         "__global__ void conv_k(uint8_t* dst, const uint8_t* src, int n) {\n"
         "  int x = blockIdx.x * blockDim.x + threadIdx.x;\n"
         "  if (x < n) {\n"
         "    uchar2 p{0, src[x]};\n"
-        "    float v = fminf(fmaxf((float)p.y, 0.0f), 255.0f);\n"
-        "    dst[x] = (uint8_t)v;\n"
+        "    float v = fminf(fmaxf(fabsf((float)p.y), 0.0f), 255.0f);\n"
+        "    dst[x] = (uint8_t)(v + (float)abs(x & 1));\n"
         "  }\n"
         "}\n"
         "int ver() { return CUDART_VERSION; }\n"
@@ -540,3 +560,97 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
         pytest.skip(f"clang++ without NVPTX backend: {err}")
     assert ok, err
     assert ".entry" in out_ptx.read_text()
+
+    # Standalone HIP compile test with #include <hip/hip_runtime.h> + hipLaunchKernelGGL
+    hip = tmp_path / "standalone_hbm.hip"
+    hip.write_text(
+        "#include <hip/hip_runtime.h>\n"
+        "#include <vector>\n"
+        "__global__ void copy_k(const float* src, float* dst, size_t n) {\n"
+        "  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;\n"
+        "  size_t stride = (size_t)gridDim.x * blockDim.x;\n"
+        "  for (size_t i = idx; i < n; i += stride) dst[i] = src[i];\n"
+        "}\n"
+        "void launch_hip(size_t n) {\n"
+        "  hipDeviceProp_t p{};\n"
+        "  hipGetDeviceProperties(&p, 0);\n"
+        "  int cap = p.maxThreadsPerMultiProcessor / (p.warpSize ? p.warpSize : 64);\n"
+        "  (void)cap;\n"
+        "  float *a = nullptr, *b = nullptr;\n"
+        "  hipMalloc(&a, n * sizeof(float));\n"
+        "  hipMalloc(&b, n * sizeof(float));\n"
+        "  hipLaunchKernelGGL(copy_k, dim3(64), dim3(256), 0, 0, a, b, n);\n"
+        "  hipDeviceSynchronize();\n"
+        "}\n"
+    )
+    out_s = tmp_path / "standalone_hbm.s"
+    ok_h, _arch_h, err_h = tc_cli.compile_hip_to_asm(str(hip), str(out_s), arch="gfx942", compiler="clang")
+    if not ok_h and ("AMDGPU backend" in err_h or "not found" in err_h):
+        pytest.skip(f"clang++ without AMDGPU backend: {err_h}")
+    assert ok_h, err_h
+    assert "copy_k" in out_s.read_text()
+
+    # If a .hip file fails after including <hip/hip_runtime.h>, report the real error
+    # (never clobber it with a trailing no-shim retry saying 'hip/hip_runtime.h' not found).
+    bad_hip = tmp_path / "missing_sym.hip"
+    bad_hip.write_text(
+        "#include <hip/hip_runtime.h>\n"
+        "__global__ void bad_k() { __totally_unknown_hip_symbol__(); }\n"
+    )
+    ok_bad, _arch_bad, err_bad = tc_cli.compile_hip_to_asm(str(bad_hip), str(tmp_path / "bad.s"), arch="gfx942", compiler="clang")
+    assert not ok_bad
+    assert "__totally_unknown_hip_symbol__" in err_bad
+    assert "hip/hip_runtime.h" not in err_bad
+
+
+def test_compiler_lowered_ownership_tagging_and_user_only_filter(tmp_path: Path) -> None:
+    # 1. Create a fake autotuned Triton Python kernel with tl.sum() on line 5
+    py_src = tmp_path / "triton_reduce.py"
+    py_src.write_text(
+        "@triton.autotune(configs=[], key=['N'])\n"
+        "@triton.jit\n"
+        "def reduce_k(x_ptr):\n"
+        "    x = tl.load(x_ptr)\n"
+        "    y = tl.sum(x, axis=0)\n"
+    )
+    triton_ptx = tmp_path / "triton_lowered.ptx"
+    triton_ptx.write_text(
+        CONFLICT_PTX.replace('demo_kernel.cu', str(py_src)).replace('.loc 1 42 5', '.loc 1 5 5')
+    )
+    user_ptx = tmp_path / "user_cuda.ptx"
+    user_ptx.write_text(CONFLICT_PTX)
+
+    # Default audit tags Triton .py site as compiler-lowered and .cu site as user-layout
+    j_triton = tmp_path / "triton.json"
+    r1 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(triton_ptx), "--arch", "sm_90a", "--json", str(j_triton)],
+        text=True, capture_output=True, check=True,
+    )
+    assert "[compiler-lowered: triton-reduce-lowering+autotuned]" in r1.stdout
+    assert "compiler_lowered=2" in r1.stdout
+    doc = json.loads(j_triton.read_text())
+    k0 = doc["files"][0]["kernels"][0]
+    assert k0["compiler_lowered_conflicts"] == 2
+    assert k0["user_layout_conflicts"] == 0
+    bad_sites = [s for s in k0["smem_site_reports"] if not s.get("bank_conflict_free", True)]
+    assert all(s["ownership"] == "compiler-lowered" for s in bad_sites)
+    assert all(s["ownership_reason"] == "triton-reduce-lowering+autotuned" for s in bad_sites)
+
+    # --user-only omits compiler-lowered conflicts so --fail-on-conflict passes on Triton lowering
+    r2 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(triton_ptx), "--arch", "sm_90a", "--user-only", "--fail-on-conflict"],
+        text=True, capture_output=True,
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert "conflicts=0" in r2.stdout
+
+    # --user-only still catches and fails on explicit user CUDA (.cu) conflicts
+    j_user = tmp_path / "user.json"
+    r3 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(user_ptx), "--arch", "sm_90a", "--user-only", "--fail-on-conflict", "--json", str(j_user)],
+        text=True, capture_output=True,
+    )
+    assert r3.returncode == 1, r3.stdout + r3.stderr
+    uk0 = json.loads(j_user.read_text())["files"][0]["kernels"][0]
+    assert uk0["user_layout_conflicts"] == 2
+    assert uk0["compiler_lowered_conflicts"] == 0

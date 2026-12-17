@@ -20,6 +20,7 @@ import io
 import json
 import mmap
 import os
+import platform
 import re
 import shutil
 import struct
@@ -97,9 +98,29 @@ __device__ __host__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned in
 template <typename T> __device__ __forceinline__ T __ldg(const T* p) { return *p; }
 """
 
+_AARCH64_LINUX_SVE_SHIM = r"""
+#if defined(__clang_major__) && __clang_major__ < 20
+typedef float __SVFloat32_t;
+typedef double __SVFloat64_t;
+typedef bool __SVBool_t;
+#endif
+"""
+
+
+def _device_arch_compat_preamble(guard_macro: str) -> str:
+    sve = _AARCH64_LINUX_SVE_SHIM if (sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")) else ""
+    return (
+        f"#pragma once\n"
+        f"#if defined({guard_macro})\n"
+        f"#undef __FLOAT128__\n"
+        f"#undef __SIZEOF_FLOAT128__\n"
+        f"{sve}"
+        f"#endif\n"
+    )
+
+
 _MINIMAL_CUDA_SHIM = (
     r"""
-#pragma once
 #include <cstddef>
 #include <cstdint>
 #define CUDART_VERSION 12060
@@ -128,24 +149,47 @@ enum cudaMemcpyKind {
 };
 struct cudaResourceDesc { int resType; };
 struct cudaTextureDesc { int addressMode[3]; int filterMode; int readMode; int normalizedCoords; };
+struct cudaDeviceProp {
+  char name[256];
+  size_t totalGlobalMem;
+  size_t sharedMemPerBlock;
+  size_t sharedMemPerMultiprocessor;
+  int warpSize;
+  int maxThreadsPerBlock;
+  int multiProcessorCount;
+  int maxThreadsPerMultiProcessor;
+  int clockRate;
+  int memoryClockRate;
+  int memoryBusWidth;
+  int major;
+  int minor;
+};
 extern "C" {
+  unsigned __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
   int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
   cudaError_t cudaMalloc(void**, size_t);
   cudaError_t cudaFree(void*);
   cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
   cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t = nullptr);
+  cudaError_t cudaMemset(void*, int, size_t);
   cudaError_t cudaDeviceSynchronize(void);
+  cudaError_t cudaGetLastError(void);
+  const char* cudaGetErrorString(cudaError_t);
+  cudaError_t cudaGetDeviceProperties(cudaDeviceProp*, int);
+  cudaError_t cudaSetDevice(int);
   cudaError_t cudaCreateTextureObject(cudaTextureObject_t*, const cudaResourceDesc*, const cudaTextureDesc*, const void* = nullptr);
   cudaError_t cudaDestroyTextureObject(cudaTextureObject_t);
 }
 template <typename T>
+__host__ inline cudaError_t cudaMalloc(T** devPtr, size_t size) { return cudaMalloc(reinterpret_cast<void**>(devPtr), size); }
+template <typename T>
 __host__ inline cudaError_t cudaMemcpyToSymbol(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice) { return cudaSuccess; }
 template <typename T>
 __host__ inline cudaError_t cudaMemcpyToSymbolAsync(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice, cudaStream_t = nullptr) { return cudaSuccess; }
-__device__ __host__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
-__device__ __host__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
-__device__ __host__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
-__device__ __host__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
+__device__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
+__device__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
+__device__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
+__device__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
 __device__ __forceinline__ unsigned int __tc_tidx() { unsigned int r; asm("mov.u32 %0, %%tid.x;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidy() { unsigned int r; asm("mov.u32 %0, %%tid.y;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidz() { unsigned int r; asm("mov.u32 %0, %%tid.z;" : "=r"(r)); return r; }
@@ -170,19 +214,90 @@ __device__ __forceinline__ void __syncwarp(unsigned int mask = 0xffffffffu) { as
 
 _MINIMAL_HIP_SHIM = (
     r"""
-#pragma once
+#include <cstddef>
+#include <cstdint>
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __constant__ __attribute__((constant))
 #define __forceinline__ __attribute__((always_inline)) inline
+struct dim3 {
+  unsigned int x, y, z;
+  __host__ __device__ constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1) : x(vx), y(vy), z(vz) {}
+};
 struct __tc_dim3 { unsigned int x, y, z; };
+typedef struct ihipStream_t* hipStream_t;
+typedef struct ihipEvent_t* hipEvent_t;
+enum hipError_t { hipSuccess = 0 };
+enum hipMemcpyKind {
+  hipMemcpyHostToHost = 0,
+  hipMemcpyHostToDevice = 1,
+  hipMemcpyDeviceToHost = 2,
+  hipMemcpyDeviceToDevice = 3,
+  hipMemcpyDefault = 4
+};
+struct hipDeviceProp_t {
+  char name[256];
+  char gcnArchName[256];
+  size_t totalGlobalMem;
+  size_t sharedMemPerBlock;
+  size_t sharedMemPerMultiprocessor;
+  int warpSize;
+  int maxThreadsPerBlock;
+  int multiProcessorCount;
+  int maxThreadsPerMultiProcessor;
+  int clockRate;
+  int memoryClockRate;
+  int memoryBusWidth;
+  int major;
+  int minor;
+};
+extern "C" {
+  unsigned __hipPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, hipStream_t stream = nullptr);
+  int hipConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, hipStream_t stream = nullptr);
+  hipError_t hipMalloc(void**, size_t);
+  hipError_t hipFree(void*);
+  hipError_t hipMemcpy(void*, const void*, size_t, hipMemcpyKind);
+  hipError_t hipMemcpyAsync(void*, const void*, size_t, hipMemcpyKind, hipStream_t = nullptr);
+  hipError_t hipMemset(void*, int, size_t);
+  hipError_t hipDeviceSynchronize(void);
+  hipError_t hipGetLastError(void);
+  const char* hipGetErrorString(hipError_t);
+  hipError_t hipEventCreate(hipEvent_t*);
+  hipError_t hipEventDestroy(hipEvent_t);
+  hipError_t hipEventRecord(hipEvent_t, hipStream_t = nullptr);
+  hipError_t hipEventSynchronize(hipEvent_t);
+  hipError_t hipEventElapsedTime(float*, hipEvent_t, hipEvent_t);
+  hipError_t hipGetDeviceProperties(hipDeviceProp_t*, int);
+  hipError_t hipSetDevice(int);
+}
+template <typename T>
+__host__ inline hipError_t hipMalloc(T** devPtr, size_t size) { return hipMalloc(reinterpret_cast<void**>(devPtr), size); }
+#define hipLaunchKernelGGL(kernelName, numblocks, numthreads, memperblock, streamId, ...) \
+  kernelName<<<numblocks, numthreads, memperblock, streamId>>>(__VA_ARGS__)
+__device__ __forceinline__ unsigned int __tc_hip_bdx() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 4)) : 64u; }
+__device__ __forceinline__ unsigned int __tc_hip_bdy() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 6)) : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_bdz() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 8)) : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdx() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 12)) / __tc_hip_bdx() : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdy() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 16)) / __tc_hip_bdy() : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdz() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 20)) / __tc_hip_bdz() : 1u; }
 #define threadIdx (__tc_dim3{__builtin_amdgcn_workitem_id_x(), __builtin_amdgcn_workitem_id_y(), __builtin_amdgcn_workitem_id_z()})
 #define blockIdx (__tc_dim3{__builtin_amdgcn_workgroup_id_x(), __builtin_amdgcn_workgroup_id_y(), __builtin_amdgcn_workgroup_id_z()})
+#define blockDim (__tc_dim3{__tc_hip_bdx(), __tc_hip_bdy(), __tc_hip_bdz()})
+#define gridDim (__tc_dim3{__tc_hip_gdx(), __tc_hip_gdy(), __tc_hip_gdz()})
+static constexpr int warpSize = 64;
 __device__ __forceinline__ void __syncthreads() { __builtin_amdgcn_s_barrier(); }
 """
     + _COMMON_VEC_SHIM
+)
+
+_HIP_STUB_HEADERS = (
+    "hip/hip_runtime.h",
+    "hip/hip_runtime_api.h",
+    "hip/hip_fp16.h",
+    "hip/hip_bf16.h",
+    "hip/hip_bfloat16.h",
 )
 
 _CUDA_STUB_HEADERS = (
@@ -556,7 +671,44 @@ def _clang_candidates() -> Tuple[str, ...]:
             "clang++-18",
             "clang++-17",
         )
-    return ("clang++", "clang++-19", "clang++-18", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+    return (
+        "clang++-20",
+        "clang++-19",
+        "clang++-18",
+        "clang++-17",
+        "clang++-16",
+        "clang++",
+        "/opt/rocm/llvm/bin/clang++",
+    )
+
+
+_DARWIN_SDK_FLAGS_CACHE: Optional[List[str]] = None
+
+
+def _darwin_sdk_flags() -> List[str]:
+    """Return ['-isysroot', sdk_path] on macOS so Homebrew LLVM finds C SDK headers during HIP/CUDA device compiles."""
+    global _DARWIN_SDK_FLAGS_CACHE
+    if _DARWIN_SDK_FLAGS_CACHE is not None:
+        return list(_DARWIN_SDK_FLAGS_CACHE)
+    if sys.platform != "darwin":
+        _DARWIN_SDK_FLAGS_CACHE = []
+        return []
+    sdk = os.environ.get("SDKROOT", "").strip()
+    if not sdk or not os.path.isdir(sdk):
+        try:
+            r = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and os.path.isdir(r.stdout.strip()):
+                sdk = r.stdout.strip()
+        except Exception:
+            sdk = ""
+    flags: List[str] = []
+    if sdk:
+        flags.extend(["-isysroot", sdk])
+        usr_inc = os.path.join(sdk, "usr", "include")
+        if os.path.isdir(usr_inc):
+            flags.extend(["-idirafter", usr_inc])
+    _DARWIN_SDK_FLAGS_CACHE = flags
+    return list(_DARWIN_SDK_FLAGS_CACHE)
 
 
 _AUTO_TORCH_INC_CACHE: Optional[List[str]] = None
@@ -587,16 +739,18 @@ def _format_compile_error(err: str, target_kind: str) -> str:
     """Turn opaque Apple-Clang / missing-header diagnostics into concise actionable guidance."""
     if target_kind == "hip" and (
         "-amdgpu-internalize-symbols" in err
-        or "No available targets are compatible with triple 'amdgcn" in err
-        or "unknown target triple 'amdgcn" in err
+        or re.search(
+            r"(?:No available targets are compatible with triple|unknown target triple)\s+['\"]amdgcn",
+            err,
+        )
     ):
         return (
             "clang++ does not include the AMDGPU backend (Apple Clang omits GPU targets); "
             "install Homebrew LLVM (`brew install llvm`) or ROCm `hipcc` to compile .hip files."
         )
-    if target_kind == "cuda" and (
-        "No available targets are compatible with triple 'nvptx" in err
-        or "unknown target triple 'nvptx" in err
+    if target_kind == "cuda" and re.search(
+        r"(?:No available targets are compatible with triple|unknown target triple)\s+['\"]nvptx",
+        err,
     ):
         return (
             "clang++ does not include the NVPTX backend (Apple Clang omits GPU targets); "
@@ -660,23 +814,32 @@ def compile_cu_to_ptx(
     clang_arch = eff_arch if eff_arch.startswith("sm_") else "sm_90"
     shim_dir = tempfile.mkdtemp(prefix="tilecert_cuda_shim_")
     shim_path = os.path.join(shim_dir, "__tc_cuda_shim.h")
-    Path(shim_path).write_text(_MINIMAL_CUDA_SHIM)
+    Path(shim_path).write_text(_device_arch_compat_preamble("__CUDA_ARCH__") + _MINIMAL_CUDA_SHIM)
     for hdr in _CUDA_STUB_HEADERS:
         Path(os.path.join(shim_dir, hdr)).write_text("#pragma once\n")
     arch_cands = [clang_arch] + ([clang_arch[:-1]] if clang_arch.endswith("a") else [])
+    if clang_arch not in ("sm_80", "sm_75", "sm_70"):
+        arch_cands.append("sm_80")
     clang_x_flags = [f for f in x_flags if not f.startswith("--expt-")]
+    sdk_flags = [] if "-isysroot" in clang_x_flags else _darwin_sdk_flags()
     last_err = ""
     try:
         for ca in arch_cands:
             base_cmd = [
                 clang_bin, "-x", "cuda", "--cuda-device-only", "-S", "-O2",
                 "-gline-tables-only", f"-std={std}", f"--cuda-gpu-arch={ca}",
-            ] + inc_flags + def_flags + clang_x_flags
+            ] + sdk_flags + inc_flags + def_flags + clang_x_flags
+            unsupported_arch = False
             for extra in ([], ["-nocudalib", "-nocudainc", "-I", shim_dir, "-include", shim_path]):
                 res = subprocess.run(base_cmd + extra + [cu_path, "-o", out_ptx], text=True, capture_output=True)
                 if res.returncode == 0 and os.path.isfile(out_ptx):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
+                if ("unsupported" in last_err and "gpu architecture" in last_err) or "invalid target ID" in last_err:
+                    unsupported_arch = True
+                    break
+            if not unsupported_arch:
+                break
     finally:
         shutil.rmtree(shim_dir, ignore_errors=True)
     if nvcc_err:
@@ -819,22 +982,35 @@ def compile_hip_to_asm(
     if not clang_bin:
         return False, eff_arch, "neither hipcc nor clang++ found to compile .hip to AMDGPU assembly"
 
-    shim_path = out_s + ".hip_shim.h"
-    Path(shim_path).write_text(_MINIMAL_HIP_SHIM)
+    shim_dir = tempfile.mkdtemp(prefix="tilecert_hip_shim_")
+    shim_path = os.path.join(shim_dir, "__tc_hip_shim.h")
+    Path(shim_path).write_text(_device_arch_compat_preamble("__HIP_DEVICE_COMPILE__") + _MINIMAL_HIP_SHIM)
+    for hdr in _HIP_STUB_HEADERS:
+        hdr_path = Path(os.path.join(shim_dir, hdr))
+        hdr_path.parent.mkdir(parents=True, exist_ok=True)
+        hdr_path.write_text("#pragma once\n")
+    sdk_flags = [] if "-isysroot" in x_flags else _darwin_sdk_flags()
+    hip_arch_cands = [eff_arch] + (["gfx90a"] if eff_arch not in ("gfx90a", "gfx908") else [])
     last_err = ""
     try:
-        base_cmd = [
-            clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
-            "-gline-tables-only", f"-std={std}", f"--offload-arch={eff_arch}",
-        ] + inc_flags + def_flags + x_flags
-        for extra in ([], ["-nogpulib", "-nogpuinc", "-include", shim_path], ["-nogpulib", "-nogpuinc"]):
-            res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
-            if res.returncode == 0 and os.path.isfile(out_s):
-                return True, eff_arch, ""
-            last_err = (res.stderr or res.stdout).strip()
+        for ha in hip_arch_cands:
+            base_cmd = [
+                clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
+                "-gline-tables-only", f"-std={std}", f"--offload-arch={ha}",
+            ] + sdk_flags + inc_flags + def_flags + x_flags
+            unsupported_arch = False
+            for extra in ([], ["-nogpulib", "-nogpuinc"], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path]):
+                res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
+                if res.returncode == 0 and os.path.isfile(out_s):
+                    return True, eff_arch, ""
+                last_err = (res.stderr or res.stdout).strip()
+                if ("unsupported" in last_err and "gpu architecture" in last_err) or "invalid target ID" in last_err:
+                    unsupported_arch = True
+                    break
+            if not unsupported_arch:
+                break
     finally:
-        if os.path.exists(shim_path):
-            os.unlink(shim_path)
+        shutil.rmtree(shim_dir, ignore_errors=True)
     if hipcc_err:
         return False, eff_arch, _format_compile_error(f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}", "hip")
     return False, eff_arch, _format_compile_error(last_err, "hip")
@@ -959,8 +1135,106 @@ def _run_lean_audit(
     return r_json.returncode, j_obj, s_obj, r_json.stderr.strip()
 
 
+_TRITON_REDUCE_TOKENS = ("tl.sum(", "tl.max(", "tl.min(", "tl.reduce(", "tl.cumsum(", "tl.associative_scan(")
+_TRITON_LAYOUT_TOKENS = ("tl.trans(", "tl.dot(", "tl.reshape(", "tl.view(", "tl.permute(")
+
+
+def _read_py_source_cached(path: str, cache: Dict[str, Optional[List[str]]]) -> Optional[List[str]]:
+    if path in cache:
+        return cache[path]
+    try:
+        if os.path.isfile(path):
+            lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+            cache[path] = lines
+            return lines
+    except OSError:
+        pass
+    cache[path] = None
+    return None
+
+
+def _classify_site_ownership(
+    subcmd: str,
+    site: Dict[str, Any],
+    py_cache: Dict[str, Optional[List[str]]],
+) -> Tuple[str, Optional[str]]:
+    """Classify a bank-conflict site as `user-layout` vs `compiler-lowered`.
+
+    CUDA/HIP/C++ shared-memory layouts are owned by the kernel author (`user-layout`).
+    Conflicts attributed to `.ttgir` shared allocs or lowered PTX/AMDGPU/SASS with a `.py`
+    DWARF source file come from compiler-synthesized shared/LDS layouts (Triton/TorchInductor)
+    where the user cannot directly pad or swizzle the scratch buffer (`compiler-lowered`).
+    """
+    if subcmd == "audit-ttgir":
+        return ("compiler-lowered", "triton-ttgir-alloc")
+    sf = site.get("source_file")
+    if isinstance(sf, str) and sf.lower().endswith(".py"):
+        reason = "triton-dsl-lowering"
+        lines = _read_py_source_cached(sf, py_cache)
+        sl = site.get("source_line")
+        if lines is not None:
+            if isinstance(sl, int) and 1 <= sl <= len(lines):
+                src_line = lines[sl - 1]
+                if any(tok in src_line for tok in _TRITON_REDUCE_TOKENS):
+                    reason = "triton-reduce-lowering"
+                elif any(tok in src_line for tok in _TRITON_LAYOUT_TOKENS):
+                    reason = "triton-layout-lowering"
+            if any("@triton.autotune" in ln or "triton.autotune(" in ln for ln in lines):
+                reason = f"{reason}+autotuned"
+        return ("compiler-lowered", reason)
+    return ("user-layout", None)
+
+
+def _annotate_ownership(subcmd: str, json_obj: Dict[str, Any]) -> None:
+    """Stamp `ownership` (`user-layout` | `compiler-lowered`) onto conflicting sites and counts."""
+    py_cache: Dict[str, Optional[List[str]]] = {}
+    if subcmd == "audit-ttgir":
+        sites = json_obj.get("shared_allocs") or json_obj.get("sites") or []
+        u_cnt = c_cnt = 0
+        for s in sites:
+            if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)):
+                own, reason = _classify_site_ownership(subcmd, s, py_cache)
+                s["ownership"] = own
+                if reason:
+                    s["ownership_reason"] = reason
+                if own == "compiler-lowered":
+                    c_cnt += 1
+                else:
+                    u_cnt += 1
+        json_obj["user_layout_conflicts"] = u_cnt
+        json_obj["compiler_lowered_conflicts"] = c_cnt
+        return
+
+    for k in json_obj.get("kernels") or []:
+        if not isinstance(k, dict):
+            continue
+        sites = (
+            k.get("smem_site_reports") or k.get("sites") or []
+            if subcmd in ("audit-ptx", "audit-sass")
+            else k.get("lds_site_reports") or []
+        )
+        u_cnt = c_cnt = 0
+        for s in sites:
+            if isinstance(s, dict) and not s.get("bank_conflict_free", True) and s.get("impact_tier") != "likely-ptxas-fused":
+                own, reason = _classify_site_ownership(subcmd, s, py_cache)
+                s["ownership"] = own
+                if reason:
+                    s["ownership_reason"] = reason
+                if own == "compiler-lowered":
+                    c_cnt += 1
+                else:
+                    u_cnt += 1
+        k["user_layout_conflicts"] = u_cnt
+        k["compiler_lowered_conflicts"] = c_cnt
+
+
 def _print_lean_summary(
-    source: str, subcmd: str, json_obj: Dict[str, Any], stream=None, check_global: bool = False
+    source: str,
+    subcmd: str,
+    json_obj: Dict[str, Any],
+    stream: Any = None,
+    check_global: bool = False,
+    user_only: bool = False,
 ) -> Tuple[int, int, int]:
     if stream is None:
         stream = sys.stdout
@@ -975,35 +1249,49 @@ def _print_lean_summary(
         sites = json_obj.get("shared_allocs") or json_obj.get("sites") or []
         errs = json_obj.get("errors") or []
         n_err += len(errs)
+        u_conf = c_conf = 0
         for s in sites:
             if not s.get("bank_conflict_free", s.get("bcf", True)):
-                n_conf += 1
+                if s.get("ownership") == "compiler-lowered":
+                    c_conf += 1
+                else:
+                    u_conf += 1
+        n_conf += u_conf if user_only else (u_conf + c_conf)
         tag = "FAIL" if n_err > 0 else ("WARN" if n_conf > 0 else "PASS")
         arch = json_obj.get("arch", "ttgir")
-        print(f"[{tag}] {source} (ttgir/{arch}): shared_allocs={len(sites)} conflicts={n_conf} errors={n_err}", file=stream)
-        grouped_ttg: Dict[Tuple[str, str, Optional[str]], Dict[str, Any]] = {}
+        own_sfx = f" (user={u_conf}, compiler_lowered={c_conf})" if c_conf > 0 else ""
+        print(f"[{tag}] {source} (ttgir/{arch}): shared_allocs={len(sites)} conflicts={n_conf}{own_sfx} errors={n_err}", file=stream)
+        grouped_ttg: Dict[Tuple[str, str, Optional[str], Optional[str]], Dict[str, Any]] = {}
         n_fix = 0
         for s in sites:
             if not s.get("bank_conflict_free", s.get("bcf", True)):
+                if user_only and s.get("ownership") == "compiler-lowered":
+                    continue
                 kn = str(s.get("kernel", ""))
                 ln = int(s.get("line", -1))
                 enc = str(s.get("encoding_name", s.get("name", "site")))
                 fx = s.get("suggested_fix") or fix_by_kpc.get((kn, ln))
+                own_lbl = (
+                    f"compiler-lowered: {s['ownership_reason']}"
+                    if s.get("ownership") == "compiler-lowered" and s.get("ownership_reason")
+                    else ("compiler-lowered" if s.get("ownership") == "compiler-lowered" else None)
+                )
                 if fx:
                     n_fix += 1
-                gkey = (kn, enc, fx)
+                gkey = (kn, enc, fx, own_lbl)
                 entry = grouped_ttg.get(gkey)
                 stall = s.get("stall_metric", s.get("max_way", "?"))
                 if entry is None:
                     grouped_ttg[gkey] = {"count": 1, "line": ln, "stall": stall, "shape": s.get("shape_per_cta")}
                 else:
                     entry["count"] += 1
-        for (kn, enc, fx), info in grouped_ttg.items():
+        for (kn, enc, fx, own_lbl), info in grouped_ttg.items():
             cnt = info["count"]
             cnt_s = f" (x{cnt} allocs)" if cnt > 1 else ""
             loc_s = f" line {info['line']}" if info["line"] >= 0 else ""
+            own_s = f" [{own_lbl}]" if own_lbl else ""
             print(
-                f"  CONFLICT {kn}{loc_s} {enc}{cnt_s} stall={info['stall']}"
+                f"  CONFLICT {kn}{loc_s} {enc}{cnt_s} stall={info['stall']}{own_s}"
                 + (f" -> FIX: {fx}" if fx else ""),
                 file=stream,
             )
@@ -1029,6 +1317,10 @@ def _print_lean_summary(
             unmodeled = int(k.get("unmodeled_lds_ops", 0))
         psites = k.get("parametric_sites") or []
         param_always_conf = sum(1 for ps in psites if _is_parametric_always_conflict(ps))
+        c_conf = int(k.get("compiler_lowered_conflicts", 0))
+        u_conf = int(k.get("user_layout_conflicts", max(0, kc - c_conf)))
+        if user_only and c_conf > 0:
+            kc = max(0, kc - c_conf)
         kc += param_always_conf
         n_err += len(k_errs)
         n_conf += kc
@@ -1045,7 +1337,8 @@ def _print_lean_summary(
         else:
             tag = "PASS"
         param_sfx = f" param={len(psites)}" if psites else ""
-        print(f"[{tag}] {source} :: {kname} ({arch}) sites={tot_s}/{tot_all}{param_sfx} conflicts={kc} errors={len(k_errs)}", file=stream)
+        own_sfx = f" (user={u_conf + param_always_conf}, compiler_lowered={c_conf})" if c_conf > 0 else ""
+        print(f"[{tag}] {source} :: {kname} ({arch}) sites={tot_s}/{tot_all}{param_sfx} conflicts={kc}{own_sfx} errors={len(k_errs)}", file=stream)
         sass = k.get("sass_smem_ops")
         if isinstance(sass, dict) and sass.get("total", 0) > 0:
             extra_m = ""
@@ -1056,16 +1349,23 @@ def _print_lean_summary(
                 f"STS.32={sass.get('sts_32', 0)} STS.64={sass.get('sts_64', 0)} STS.128={sass.get('sts_128', 0)}{extra_m}",
                 file=stream,
             )
-        # Group repeated conflict/fix lines by (source_file, source_line, fix) (or opcode when no fix)
-        grouped: Dict[Tuple[Optional[str], Optional[int], Optional[str], Optional[str]], Dict[str, Any]] = {}
+        # Group repeated conflict/fix lines by (source_file, source_line, fix, op, ownership)
+        grouped: Dict[Tuple[Optional[str], Optional[int], Optional[str], Optional[str], Optional[str]], Dict[str, Any]] = {}
         for s in sites:
             if not s.get("bank_conflict_free", True) and s.get("impact_tier") != "likely-ptxas-fused":
+                if user_only and s.get("ownership") == "compiler-lowered":
+                    continue
                 pc = int(s.get("pc", -1))
                 op = str(s.get("opcode", "mem"))
                 mw = s.get("max_way", "?")
                 sf, sl = s.get("source_file"), s.get("source_line")
                 fx = fix_by_kpc.get((kname, pc))
-                gkey = (sf, sl, fx, None if fx else op)
+                own_lbl = (
+                    f"compiler-lowered: {s['ownership_reason']}"
+                    if s.get("ownership") == "compiler-lowered" and s.get("ownership_reason")
+                    else ("compiler-lowered" if s.get("ownership") == "compiler-lowered" else None)
+                )
+                gkey = (sf, sl, fx, None if fx else op, own_lbl)
                 entry = grouped.get(gkey)
                 if entry is None:
                     grouped[gkey] = {"count": 1, "first_pc": pc, "first_op": op, "max_way": mw}
@@ -1073,18 +1373,19 @@ def _print_lean_summary(
                     entry["count"] += 1
                     if isinstance(mw, int) and isinstance(entry["max_way"], int):
                         entry["max_way"] = max(entry["max_way"], mw)
-        for (sf, sl, fx, _), info in grouped.items():
+        for (sf, sl, fx, _, own_lbl), info in grouped.items():
             loc = f" ({os.path.basename(sf)}:{sl})" if sf and sl else (f" (line {sl})" if sl else "")
+            own_s = f" [{own_lbl}]" if own_lbl else ""
             cnt = info["count"]
             if cnt == 1:
                 print(
-                    f"  CONFLICT pc={info['first_pc']} {info['first_op']}{loc} maxWay={info['max_way']}"
+                    f"  CONFLICT pc={info['first_pc']} {info['first_op']}{loc} maxWay={info['max_way']}{own_s}"
                     + (f" -> FIX: {fx}" if fx else ""),
                     file=stream,
                 )
             else:
                 print(
-                    f"  CONFLICT{loc} (x{cnt} sites, e.g. pc={info['first_pc']} {info['first_op']}, maxWay={info['max_way']})"
+                    f"  CONFLICT{loc} (x{cnt} sites, e.g. pc={info['first_pc']} {info['first_op']}, maxWay={info['max_way']}){own_s}"
                     + (f" -> FIX: {fx}" if fx else ""),
                     file=stream,
                 )
@@ -1602,6 +1903,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
     p.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false", help="Disable fix synthesis")
     p.add_argument("--hot-only", action="store_true", help="Report only loop-hot bank conflicts")
     p.add_argument("--first-party-only", action="store_true", help="Omit vendor CUB/Thrust/rocPRIM template kernels")
+    p.add_argument("--user-only", action="store_true", help="Omit compiler-lowered Triton/Inductor scratch conflicts from counts and reports")
     p.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
     p.add_argument("--sass", action="store_true", help="Audit compiled NVIDIA SASS (compile .cu/.ptx via nvcc/ptxas or force SASS on .cubin/.so)")
     p.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
@@ -1759,6 +2061,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                     for k in j_obj.get("kernels") or []:
                         if isinstance(k, dict) and k.get("name") in sass_ops:
                             k["sass_smem_ops"] = sass_ops[k["name"]]
+                _annotate_ownership(subcmd, j_obj)
                 all_json.append(j_obj)
                 for k in j_obj.get("kernels") or []:
                     if isinstance(k, dict):
@@ -1766,19 +2069,25 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                 if s_obj is not None:
                     sarif_docs.append((s_obj, fpath))
                 if not args.quiet:
-                    ec, cc, fc = _print_lean_summary(fpath, subcmd, j_obj, check_global=args.check_global)
+                    ec, cc, fc = _print_lean_summary(
+                        fpath, subcmd, j_obj, check_global=args.check_global, user_only=args.user_only
+                    )
                 else:
                     ec = sum(len(k.get("errors") or []) for k in (j_obj.get("kernels") or []) if isinstance(k, dict)) + len(j_obj.get("errors") or [])
                     if subcmd == "audit-ttgir":
-                        ttg_sites = j_obj.get("shared_allocs") or j_obj.get("sites") or []
-                        cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
+                        if args.user_only:
+                            cc = int(j_obj.get("user_layout_conflicts", 0))
+                        else:
+                            ttg_sites = j_obj.get("shared_allocs") or j_obj.get("sites") or []
+                            cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
                     else:
-                        cc = sum(
-                            int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
-                            + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
-                            for k in (j_obj.get("kernels") or [])
-                            if isinstance(k, dict)
-                        )
+                        cc = 0
+                        for k in (j_obj.get("kernels") or []):
+                            if isinstance(k, dict):
+                                kc_q = int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
+                                if args.user_only:
+                                    kc_q = max(0, kc_q - int(k.get("compiler_lowered_conflicts", 0)))
+                                cc += kc_q + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
                     fc = len(j_obj.get("suggested_fixes") or [])
                 total_err += ec
                 total_conf += cc
@@ -1878,9 +2187,12 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
 
     if not args.quiet:
         p_bcf = p_cond = p_conf = 0
+        total_compiler_conf = 0
         for doc in all_json:
+            total_compiler_conf += int(doc.get("compiler_lowered_conflicts", 0))
             for k in doc.get("kernels") or []:
                 if isinstance(k, dict):
+                    total_compiler_conf += int(k.get("compiler_lowered_conflicts", 0))
                     for ps in k.get("parametric_sites") or []:
                         v = ps.get("verdict")
                         if v == "ALWAYS_BCF":
@@ -1890,9 +2202,10 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                         elif v == "ALWAYS_CONFLICT":
                             p_conf += 1
         param_sfx = f" param_bcf={p_bcf} param_cond={p_cond} param_conf={p_conf}" if (p_bcf + p_cond + p_conf) > 0 else ""
+        comp_sfx = f" compiler_lowered={total_compiler_conf}" if total_compiler_conf > 0 else ""
         print(
             f"SUMMARY: files={len(files)} compile_errors={compile_errors} "
-            f"errors={total_err} conflicts={total_conf} verified_fixes={total_fixes}{param_sfx}"
+            f"errors={total_err} conflicts={total_conf}{comp_sfx} verified_fixes={total_fixes}{param_sfx}"
         )
     if compile_errors > 0 or total_err > 0:
         return 1
@@ -2153,6 +2466,7 @@ def cmd_audit_triton(argv: List[str]) -> int:
     p.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false")
     p.add_argument("--strict", action="store_true")
     p.add_argument("--hot-only", action="store_true")
+    p.add_argument("--user-only", action="store_true")
     p.add_argument("--emit-cert", default=None)
     p.add_argument("--json", default=None)
     p.add_argument("--sarif", default=None)
@@ -2232,6 +2546,8 @@ def cmd_audit_triton(argv: List[str]) -> int:
             fwd.append("--strict")
         if args.hot_only:
             fwd.append("--hot-only")
+        if args.user_only:
+            fwd.append("--user-only")
         if args.emit_cert:
             fwd += ["--emit-cert", args.emit_cert]
         if args.json:
