@@ -49,7 +49,7 @@ Run TileCert as a CPU CI gate across PTX, SASS, AMDGPU, TTGIR, CUDA/HIP sources,
 `arch` defaults to `auto`, skips vendor library kernels, and posts inline PR annotations. Pass `sass: 'true'` to force compiled SASS, `baseline` / `save-baseline` to fail only on new findings, and `upload-sarif: 'true'` for GitHub Code Scanning.
 
 <details>
-<summary><strong>Build from source &amp; advanced CLI</strong> (<code>compare</code>, standalone layout checks, parametric synthesis)</summary>
+<summary><strong>Build from source &amp; advanced CLI</strong> (<code>diff</code>, standalone layout checks, parametric synthesis)</summary>
 
 ```bash
 LEAN_NUM_THREADS=2 lake build  # keeps peak RAM bounded on 16 GiB machines
@@ -60,24 +60,27 @@ python3 -m venv .venv && .venv/bin/pip install --no-deps -e .
 # Audit sources or binaries with SARIF output and Lean proof certificates
 tilecert audit kernels/*.cu kernels/*.hip --sarif report.sarif --emit-cert certs/
 tilecert audit --sass kernels/*.cu libfoo.so --sarif sass.sarif
-tilecert audit-triton -- python my_triton_kernel.py
+tilecert triton -- python my_triton_kernel.py
 
 # Compare before/after PTX, SASS, AMDGPU, or TTGIR for regressions
-tilecert compare before.ptx after.ptx --arch sm_90a
+tilecert diff before.ptx after.ptx --arch sm_90a --markdown
 
 # Independently typecheck emitted proof certificates
 lake env lean Cert.lean
 
-# Standalone layout checks and rewrite synthesis
-tilecert check --layout "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)" --arch sm90 --width b128
-tilecert optimize --layout "Layout<(8,128),(128,1)>" --arch sm90 --width b128 --out-hpp opt.hpp
+# Standalone layout, descriptor & parametric checks
+tilecert layout --layout "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)" --arch sm90 --width b128
+tilecert layout --parametric --grid-file .tilecert-grid.json --emit-cert GridCert.lean
+tilecert layout --parametric --stride-param stride --arch sm90 --width b128
 
-# Parametric swizzle grids, symbolic strides, and universal rewrite synthesis
-tilecert check-parametric --grid-file .tilecert-grid.json --emit-cert GridCert.lean
-tilecert check-parametric --stride-param stride --arch sm90 --width b128
-tilecert optimize-parametric --kind pad --arch sm90 --width b128 --elem-bytes 4 --emit-cert PadCert.lean --out-hpp pad.hpp
-tilecert optimize-parametric --kind swizzle --arch sm90 --width b128 --min-log-row 7 --max-log-row 10 --out-hpp sw.hpp
-tilecert optimize-parametric --kind gf2 --arch cdna3And4 --width b128 --min-log-row 8 --max-log-row 10 --out-hpp gf2.hpp
+# Verified rewrite synthesis (Lean certificates + C++20 headers)
+tilecert optimize --layout "Layout<(8,128),(128,1)>" --arch sm90 --width b128 --out-hpp opt.hpp
+tilecert optimize --parametric --kind pad --arch sm90 --width b128 --elem-bytes 4 --emit-cert PadCert.lean --out-hpp pad.hpp
+tilecert optimize --parametric --kind swizzle --arch sm90 --width b128 --min-log-row 7 --max-log-row 10 --out-hpp sw.hpp
+tilecert optimize --parametric --kind gf2 --arch cdna3And4 --width b128 --min-log-row 8 --max-log-row 10 --out-hpp gf2.hpp
+
+# Drop-in compiler wrapper for CMake/Ninja/Make builds
+tilecert wrap nvcc --sass -- -O3 -arch=sm_90a -c kernel.cu -o kernel.o
 ```
 
 Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*` in AMDGPU) are analyzed automatically; pass `--assume name=val` or `--assume name%mod=0` to supply runtime constraints. Any `.tilecert-grid.json` (or `tilecert-grid.json`) in an audited directory is also verified automatically.
@@ -99,7 +102,7 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 Every `--json` report includes a `verification_boundary` object separating kernel-checked proofs from static guardrails:
 
 - **Proved in Lean 4** (standard axioms `{propext, Classical.choice, Quot.sound}` only; zero `sorry`, `admit`, or `native_decide`): layout algebra, swizzle validity, NVIDIA/AMD bank-conflict freedom on resolved traces, alignment, write-race / idempotent broadcast safety, 3-valued `KnownBits32` predicate pruning, TMA/WGMMA/UMMA descriptors, Blackwell TMEM bounds, Triton `.ttgir` encodings, and parametric periodicity ([Soundness.lean](TileCert/Isa/Soundness.lean)). Emitted `.lean` certificates typecheck independently via `lake env lean` (32-bit parametric certificates additionally use `bv_decide`, trusting Lean's LRAT checker).
-- **Static ISA guardrails** (warnings and regression gates, not proofs): hot-loop register spills (`LDL`/`STL`, `scratch_*`), contiguous narrow global de-vectorization bursts (`GLOBAL-DEVEC`), `LDS.64` split loads, `ptxas` fusion heuristics, and `tilecert compare` vectorization diffs.
+- **Static ISA guardrails** (warnings and regression gates, not proofs): hot-loop register spills (`LDL`/`STL`, `scratch_*`), contiguous narrow global de-vectorization bursts (`GLOBAL-DEVEC`), `LDS.64` split loads, hot-loop numeric lowering traps (`NUMERIC-SLOWPATH`, `ACCIDENTAL-FP64`, `HOT-INT-DIV`, `FP16-DEVEC`), `ptxas` fusion heuristics, and `tilecert diff` vectorization diffs.
 
 The unproved TCB comprises the text parsers/slicers, C++ exporter, Python wrapper, and (for PTX audits) `ptxas` lowering to SASS. Pass `--strict` to fail closed on unresolved or bounded-sample sites. TileCert does not prove functional correctness, multi-warp memory-model races, or `mbarrier` protocols — see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
 
@@ -135,7 +138,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
   author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
-  version = {0.4.3},
+  version = {0.4.4},
   url     = {https://github.com/djsaunde/tilecert}
 }
 ```
