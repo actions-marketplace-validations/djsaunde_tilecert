@@ -2,7 +2,7 @@
 
 Static analyzer and Lean 4 verifier for GPU memory layouts, swizzles, bank conflicts, and hardware descriptors.
 
-`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only — no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, and Triton `.ttgir`, synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
+`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only, with no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, and Triton `.ttgir`, synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
 
 Read the write-up: [Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde.github.io/tilecert.html).
 
@@ -13,10 +13,13 @@ Install the self-contained wheel from PyPI (Linux `x86_64`/`aarch64` and macOS A
 ```bash
 pip install tilecert
 
-tilecert audit kernel.ptx --suggest-fix --emit-cert Cert.lean
-tilecert audit --sass kernel.sass --suggest-fix
-tilecert audit kernel.s --arch gfx950 --suggest-fix
-tilecert audit kernel.ttgir --suggest-fix
+# Audit a kernel directory (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco)
+tilecert audit kernels/ --suggest-fix --emit-cert certs/
+
+# Force compiled SASS, target AMD CDNA4 (gfx950), or audit Triton kernels directly
+tilecert audit --sass kernels/ --suggest-fix
+tilecert audit kernels/ --arch gfx950 --suggest-fix
+tilecert triton -- python my_triton_kernel.py
 ```
 
 Example output:
@@ -99,16 +102,11 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 
 ## Trust Boundary
 
-Every `--json` report includes a `verification_boundary` object separating kernel-checked proofs from static guardrails:
-
-- **Proved in Lean 4** (standard axioms `{propext, Classical.choice, Quot.sound}` only; zero `sorry`, `admit`, or `native_decide`): layout algebra, swizzle validity, NVIDIA/AMD bank-conflict freedom on resolved traces, alignment, write-race / idempotent broadcast safety, 3-valued `KnownBits32` predicate pruning, end-to-end address-slice `IntRange` ISA soundness & exact 32-bit truncation equivalence ([OverflowSoundness.lean](TileCert/Isa/OverflowSoundness.lean), `--emit-cert`), multi-warp SMEM initialization & CTA barrier visibility ([BarrierSoundness.lean](TileCert/Isa/BarrierSoundness.lean), `--emit-cert`), TMA/WGMMA/UMMA descriptors, Blackwell TMEM bounds, Triton `.ttgir` encodings, and parametric periodicity ([Soundness.lean](TileCert/Isa/Soundness.lean)). Emitted `.lean` certificates typecheck independently via `lake env lean` (32-bit parametric certificates additionally use `bv_decide`, trusting Lean's LRAT checker).
-- **Static ISA guardrails** (warnings and regression gates, not proofs): parametric address-sink 32-bit offset overflow / shift-UB / div-by-zero checks (on by default; disable with `--no-check-overflow`), hot-loop register spills (`LDL`/`STL`, `scratch_*`), contiguous narrow global de-vectorization bursts (`GLOBAL-DEVEC`), `LDS.64` split loads, hot-loop numeric lowering traps (`NUMERIC-SLOWPATH`, `ACCIDENTAL-FP64`, `HOT-INT-DIV`, `FP16-DEVEC`), `ptxas` fusion heuristics, and `tilecert diff` vectorization diffs.
-
-The unproved TCB comprises the text parsers/slicers, C++ exporter, Python wrapper, and (for PTX audits) `ptxas` lowering to SASS. Pass `--strict` to fail closed on unresolved or bounded-sample sites. TileCert does not prove functional correctness, multi-warp memory-model races, or `mbarrier` protocols — see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
+Lean 4 checks layout algebra, bank/LDS conflict freedom, parametric preconditions, descriptors/TMEM, and extracted address/barrier certificates (standard axioms only; zero `sorry`, `admit`, or `native_decide`). Static ISA lints (spills, FP64, hot int-div, de-vectorization, parametric overflow warnings) are heuristic guardrails, and the parsers/slicers/extractors sit in the unproved TCB. See [docs/TRUST_BOUNDARY.md](docs/TRUST_BOUNDARY.md) for the exact breakdown.
 
 ## Validation
 
-Hardware models match **170 / 170** measured `ncu` and `rocprofv3` counter values across 11 physical GPUs — A100, A10G, L40S, H100, B200, B300, RTX PRO 6000, RTX 5090, GB10, MI300X, and MI350X ([docs/HARDWARE_MODELS.md](docs/HARDWARE_MODELS.md)) — and are differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and PRs are tracked in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
+Hardware models match **170 / 170** measured `ncu` and `rocprofv3` counter values across 11 physical GPUs (A100, A10G, L40S, H100, B200, B300, RTX PRO 6000, RTX 5090, GB10, MI300X, and MI350X; see [docs/HARDWARE_MODELS.md](docs/HARDWARE_MODELS.md)) and are differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and PRs are tracked in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
 
 ## Build and Test
 

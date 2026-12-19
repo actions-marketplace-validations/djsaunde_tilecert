@@ -294,8 +294,25 @@ def parsePtxLocDirective? (ln : String) : Option (Nat × Nat × List (Nat × Nat
         some (fid, lineNo, inlined)
     | _, _ => none
 
+/-- True only for genuine CTA-wide synchronizing barrier opcodes (`bar.sync`, `barrier.sync`,
+    `barrier.cta.sync`). Explicitly excludes non-blocking `bar.arrive` and per-thread/warp
+    `cp.async.wait_group`/`wait_all`, which do NOT synchronize other warps in the CTA. -/
+def isCtaBarrierOpcode (op : String) : Bool :=
+  op.startsWith "bar.sync" || op.startsWith "barrier.sync" || op.startsWith "barrier.cta.sync"
+
+/-- True iff `ins` is an unconditional, whole-CTA barrier (`bar.sync 0` / `barrier.cta.sync 0` /
+    `bar.sync.aligned 0`) with NO thread-count operand (`bar.sync a, b`), NO non-zero named
+    barrier ID, and NO predicate guard (`@%p bar.sync`). Partial-CTA or predicated barriers
+    must fail closed rather than receive a full-CTA initialization certificate. -/
+def isFullCtaBarrierInst (ins : RawPtxInst) : Bool :=
+  isCtaBarrierOpcode ins.opcode &&
+  ins.pred.isNone &&
+  ins.dst.isNone &&
+  (ins.srcs.isEmpty || (ins.srcs.size == 1 && trimS ins.srcs[0]! == "0"))
+
+/-- Any barrier or async-wait opcode that inhibits compiler instruction fusion across it. -/
 def isBarrierOpcode (op : String) : Bool :=
-  op.startsWith "bar.sync" || op.startsWith "barrier.sync" ||
+  isCtaBarrierOpcode op ||
   op.startsWith "bar.arrive" || op.startsWith "barrier.arrive" ||
   op.startsWith "cp.async.wait_all" || op.startsWith "cp.async.wait_group"
 
@@ -313,6 +330,7 @@ def parseEntryName? (ln : String) : Option String :=
 
 def isNoDstOpcode (op : String) : Bool :=
   op.startsWith "st." || op.startsWith "red." || op.startsWith "cp.async" || op.startsWith "bra" ||
+  op.startsWith "brx" ||
   op.startsWith "bar." || op.startsWith "barrier." || op.startsWith "fence." ||
   op.startsWith "membar." || op.startsWith "griddepcontrol." || op == "ret" ||
   op.startsWith "ret." || op == "exit" || op.startsWith "exit." || op == "trap" ||
@@ -342,11 +360,14 @@ structure ParsedPtxKernel where
   smemDecls    : Std.HashMap String PtxSmemDecl
   staticSmem   : Nat
   minLargeAlign : Option Nat
-  ntidX?       : Option Nat := none
-  ntidY?       : Option Nat := none
+  ntidX?            : Option Nat := none
+  ntidY?            : Option Nat := none
+  maxThreadsPerCta? : Option Nat := none
 
-/-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y)`. -/
-def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat) := Id.run do
+/-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
+    Note: per NVIDIA PTX ISA, `.reqntid` fixes exact per-dimension CTA extents `(x, y, z)`,
+    whereas `.maxntid` only bounds the *total* CTA thread count `ntid.x * ntid.y * ntid.z ≤ x * y * z`. -/
+def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat × Nat) := Id.run do
   let s := trimS stmt
   let (isReq, rest?) : (Bool × Option String) :=
     if s.startsWith ".reqntid" then (true, some (trimS (fastSlice s 8 s.utf8ByteSize)))
@@ -359,13 +380,17 @@ def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat) := Id.r
     let (tok, _) := splitFirstWsPtx t
     tok.toNat?
   match parts with
-  | xStr :: yStr :: _ =>
+  | xStr :: yStr :: zStr :: _ =>
       if let some x := parseDim xStr then
-        return some (isReq, x, (parseDim yStr).getD 1)
+        return some (isReq, x, (parseDim yStr).getD 1, (parseDim zStr).getD 1)
+      return none
+  | xStr :: yStr :: [] =>
+      if let some x := parseDim xStr then
+        return some (isReq, x, (parseDim yStr).getD 1, 1)
       return none
   | xStr :: [] =>
       if let some x := parseDim xStr then
-        return some (isReq, x, 1)
+        return some (isReq, x, 1, 1)
       return none
   | [] => return none
 
@@ -400,7 +425,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut minLargeAlign : Option Nat := none
   let mut ntidX? : Option Nat := none
   let mut ntidY? : Option Nat := none
-  let mut hasReqNtid : Bool := false
+  let mut maxThreadsPerCta? : Option Nat := none
   let mut fileTable := fileTable0
   let mut isLibCache : Std.HashMap Nat Bool := {}
   for (fid, fpath) in fileTable0.toList do
@@ -458,11 +483,12 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           if stmt.isEmpty then continue
         if fastByteAt stmt 0 == 46 then
           if stmt.startsWith ".reqntid" || stmt.startsWith ".maxntid" then
-            if let some (isReq, nx, ny) := parsePtxNtidDirective? stmt then
-              if isReq || !hasReqNtid then
+            if let some (isReq, nx, ny, nz) := parsePtxNtidDirective? stmt then
+              let total := min 1024 (max 1 (nx * max 1 ny * max 1 nz))
+              maxThreadsPerCta? := some total
+              if isReq then
                 ntidX? := some nx
                 ntidY? := some ny
-                if isReq then hasReqNtid := true
             continue
           if stmt.startsWith ".file" then
             if let some (fid, fpath) := parsePtxFileDirective? stmt then
@@ -549,7 +575,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     name := name, rawLines := rawLines, insts := insts, labels := labels,
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
-    ntidX? := ntidX?, ntidY? := ntidY?
+    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?
   }
 
 /-- Fast single-pass scan extracting raw `(kernelName, bodyLines)` spans plus module-level

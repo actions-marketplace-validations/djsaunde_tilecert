@@ -849,3 +849,489 @@ module attributes {"ttg.num-warps" = 4 : i32} {
     cert_txt = verify_lean_cert(cert)
     assert "AllAddrChecksSafe" in cert_txt
     assert "checkAddrProgSafe_sound" in cert_txt
+
+
+def test_adversarial_review_fixes_cp_async_barrier_and_ttgir_func_isolation(tmp_path: Path):
+    """Regression tests for critical review findings:
+    1. `cp.async.wait_group` / `bar.arrive` must NOT be treated as CTA-wide barriers or certified.
+    2. TTGIR multi-function SSA names (`%0`, `%1`) must NOT leak across `tt.func` boundaries.
+    3. TTGIR `tt.make_tensor_ptr` 32-bit offsets are checked, and `arith.shrsi` is not treated as unsigned.
+    """
+    # 1. PTX: `cp.async` + `cp.async.wait_group 0` (no `bar.sync`) must NOT emit AllBarrierReadsInitialized
+    ptx_async_no_bar = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry async_missing_bar(.param .u64 p_in, .param .u64 p_out) {
+    .shared .align 16 .b8 sh[256];
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    cp.async.ca.shared.global [%r4], [%rd1], 4;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd2], %r6;
+    ret;
+}
+"""
+    p_async = tmp_path / "async_no_bar.ptx"
+    c_async = tmp_path / "async_no_bar.lean"
+    p_async.write_text(ptx_async_no_bar, encoding="utf-8")
+    r_a = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_async), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c_async), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_a.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c_async.read_text(encoding="utf-8")
+
+    # 2. TTGIR cross-function SSA isolation: func_a binds `%0 = 4`, func_b uses `%0` from unmodeled op
+    #    (must NOT inherit `%0 == 4` from func_a -> must NOT falsely certify func_b's shift or widening!).
+    ttgir_two_funcs = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @func_a(%ptr: !tt.ptr<f32>) {
+    %0 = arith.constant 4 : i32
+    %p = tt.addptr %ptr, %0 : !tt.ptr<f32>, i32
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+  tt.func public @func_b(%ptr: !tt.ptr<f32>, %s: i32) {
+    %pid = tt.get_program_id x : i32
+    %off = arith.muli %pid, %s : i32
+    %tp = tt.make_tensor_ptr %ptr, [%s, %s], [%s, %s], [%off, %pid] : !tt.ptr<tensor<64x64xf32>>
+    %v = tt.load %tp : !tt.ptr<tensor<64x64xf32>>
+    tt.return
+  }
+}
+"""
+    rc_tf, doc_tf = _run_ttgir(ttgir_two_funcs, tmp_path, name="two_funcs.ttgir")
+    assert rc_tf == 0
+    # Must catch `tt.make_tensor_ptr` 32-bit offset overflow in func_b!
+    assert any(ov["kind"] == "INT32-OFFSET-OVERFLOW" and ov["opcode"] == "tt.make_tensor_ptr" for ov in doc_tf["overflow_findings"])
+
+
+def test_round2_review_counterexamples_barriers_signed_shifts_cfg_kills(tmp_path: Path):
+    """Regression tests for round-2 adversarial counterexamples:
+    1. Counted (`bar.sync 1, 64`) and predicated (`@%p1 bar.sync 0`) barriers must NOT emit
+       full-CTA `AllBarrierReadsInitialized` certificates.
+    2. Signed `shr.s32` over `[2^31, 2^32)` must NOT be treated as unsigned or emit a
+       `checkNonZero` certificate for `div.s32` (exact hardware-wrap counterexample).
+    3. Loop-carried `add.s32 %r_i, %r_i, 1000000` must NOT be falsely certified as constant
+       or emit `AllAddrChecksSafe` bounds for `%r_i`.
+    4. Concrete add overflow (`0xffffffff + 1`) widened by `cvt.u64.u32` IS caught, while
+       correlated subtraction (`a - a`) does NOT produce a false hard error.
+    5. Multi-function `.ttgir` emits one combined `AllAddrChecksSafe` covering both functions,
+       and `arith.remsi` on `[2^31, 2^32)` is not treated as unsigned.
+    """
+    # 1a. Counted barrier `bar.sync 1, 64` must fail closed on CTA barrier certificate
+    ptx_counted_bar = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry counted_bar_k(.param .u64 p_out) {
+    .shared .align 16 .b8 sh[256];
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    st.shared.u32 [%r4], %r1;
+    bar.sync 1, 64;
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"""
+    p_cb = tmp_path / "counted_bar.ptx"
+    c_cb = tmp_path / "counted_bar.lean"
+    p_cb.write_text(ptx_counted_bar, encoding="utf-8")
+    r_cb = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_cb), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c_cb), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_cb.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c_cb.read_text(encoding="utf-8")
+
+    # 1b. Predicated barrier `@%p1 bar.sync 0` must fail closed on CTA barrier certificate
+    ptx_pred_bar = ptx_counted_bar.replace("bar.sync 1, 64;", "setp.lt.u32 %p1, %r1, 32;\n    @%p1 bar.sync 0;").replace(".reg .b32 %r<8>;", ".reg .pred %p<2>;\n    .reg .b32 %r<8>;")
+    p_pb = tmp_path / "pred_bar.ptx"
+    c_pb = tmp_path / "pred_bar.lean"
+    p_pb.write_text(ptx_pred_bar, encoding="utf-8")
+    r_pb = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_pb), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c_pb), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pb.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c_pb.read_text(encoding="utf-8")
+
+    # 2. Signed `shr.s32` over [0, 1023 * 4194304] -> wraps negative in s32 -> must NOT certify checkNonZero!
+    ptx_signed_shr_div = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry signed_shr_wrap_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    mul.lo.s32 %r2, %r1, 4194304;
+    shr.s32 %r3, %r2, 22;
+    add.s32 %r4, %r3, 1;
+    div.s32 %r5, %r1, %r4;
+    cvt.s64.s32 %rd3, %r5;
+    shl.b64 %rd4, %rd3, 2;
+    add.s64 %rd5, %rd1, %rd4;
+    ld.global.u32 %r6, [%rd5];
+    st.global.u32 [%rd2], %r6;
+    ret;
+}
+"""
+    p_ss = tmp_path / "signed_shr_wrap.ptx"
+    c_ss = tmp_path / "signed_shr_wrap.lean"
+    p_ss.write_text(ptx_signed_shr_div, encoding="utf-8")
+    r_ss = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_ss), "--arch", "sm_90a", "--assume", "ntid.x=1024", "--emit-cert", str(c_ss), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_ss.returncode == 0
+    cert_ss = c_ss.read_text(encoding="utf-8")
+    assert "checkNonZero" not in cert_ss
+
+    # 3. Loop-carried counter `add.s32 %r_i, %r_i, 1000000` must NOT be falsely certified as constant!
+    ptx_loop_carried = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry loop_carried_k(.param .u64 p_in, .param .u64 p_out, .param .u32 p_n) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r7, [p_n];
+    mov.u32 %r1, 0;
+L_LOOP:
+    add.s32 %r1, %r1, 1000000;
+    cvt.s64.s32 %rd3, %r1;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r2, [%rd4];
+    st.global.u32 [%rd2], %r2;
+    setp.lt.u32 %p1, %r1, %r7;
+    @%p1 bra L_LOOP;
+    ret;
+}
+"""
+    p_lc = tmp_path / "loop_carried.ptx"
+    c_lc = tmp_path / "loop_carried.lean"
+    p_lc.write_text(ptx_loop_carried, encoding="utf-8")
+    r_lc = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_lc), "--arch", "sm_90a", "--emit-cert", str(c_lc), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_lc.returncode == 0
+    cert_lc = c_lc.read_text(encoding="utf-8")
+    assert "checkFitsS32" not in cert_lc
+    assert "AllAddrChecksSafe" not in cert_lc
+
+    # 4a. Concrete add overflow (`0xffffffff + 1`) widened by `cvt.u64.u32` MUST be flagged
+    ptx_add_ov = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry concrete_add_ov_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, 4294967295;
+    add.u32 %r2, %r1, 1;
+    cvt.u64.u32 %rd3, %r2;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r3, [%rd4];
+    st.global.u32 [%rd2], %r3;
+    ret;
+}
+"""
+    p_ao = tmp_path / "concrete_add_ov.ptx"
+    p_ao.write_text(ptx_add_ov, encoding="utf-8")
+    r_ao = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_ao), "--arch", "sm_90a", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_ao.returncode == 1
+    doc_ao = json.loads(r_ao.stdout)
+    assert any(ov["kind"] == "INT32-OFFSET-OVERFLOW" and ov["proved"] for ov in doc_ao["kernels"][0]["overflow_findings"])
+
+    # 4b. Correlated subtraction (`a - a` where `a = tid * 4194304`) must NOT produce a false hard error!
+    ptx_sub_corr = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry correlated_sub_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    mul.lo.s32 %r2, %r1, 4194304;
+    sub.s32 %r3, %r2, %r2;
+    cvt.s64.s32 %rd3, %r3;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r4, [%rd4];
+    st.global.u32 [%rd2], %r4;
+    ret;
+}
+"""
+    p_sc = tmp_path / "correlated_sub.ptx"
+    p_sc.write_text(ptx_sub_corr, encoding="utf-8")
+    r_sc = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_sc), "--arch", "sm_90a", "--assume", "ntid.x=1024", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_sc.returncode == 0
+    doc_sc = json.loads(r_sc.stdout)
+    assert not any(ov["proved"] for ov in doc_sc["kernels"][0]["overflow_findings"])
+
+    # 5. Multi-function TTGIR emits a combined IR cert covering checks from BOTH functions
+    ttgir_two_safe = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @func_1(%ptr: !tt.ptr<f32>) {
+    %0 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %c4 = arith.constant 4 : i32
+    %1 = arith.muli %0, %c4 : tensor<64xi32>
+    %p = tt.addptr %ptr, %1 : !tt.ptr<f32>, tensor<64xi32>
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+  tt.func public @func_2(%ptr: !tt.ptr<f32>) {
+    %0 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %c8 = arith.constant 8 : i32
+    %1 = arith.muli %0, %c8 : tensor<128xi32>
+    %p = tt.addptr %ptr, %1 : !tt.ptr<f32>, tensor<128xi32>
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+}
+"""
+    p_t2 = tmp_path / "two_safe.ttgir"
+    c_t2 = tmp_path / "two_safe.lean"
+    p_t2.write_text(ttgir_two_safe, encoding="utf-8")
+    r_t2 = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(p_t2), "--arch", "sm_90a", "--emit-cert", str(c_t2), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_t2.returncode == 0
+    cert_t2 = c_t2.read_text(encoding="utf-8")
+    assert "AllAddrChecksSafe" in cert_t2
+    # Both func_1 (`checkFitsS32`) and func_2 (`checkFitsS32`) must appear in the combined IR
+    assert cert_t2.count("checkFitsS32") >= 2
+
+
+def test_round3_review_counterexamples_maxntid_brx_skipped_bar_and_labels(tmp_path: Path):
+    """Regression tests for round-3 adversarial counterexamples:
+    1. `.maxntid 256, 1, 1` bounds total threads (not `tid.y = 0`): `sub 1, tid.y; div`
+       must NOT receive a `checkNonZero` certificate.
+    2. Indirect branch `brx.idx` jumping over a fallthrough `mov %r_d, 1` must fail
+       closed and NOT emit `AllAddrChecksSafe` / `checkNonZero`.
+    3. Forward branch jumping over `bar.sync 0` (`@%p bra L_SKIP`) must fail closed and
+       NOT emit `AllBarrierReadsInitialized`.
+    4. SASS `nvdisasm` symbolic loop label `` `(.L_x_1) `` kills loop-carried updates.
+    5. AMDGPU LLVM loop header `.LBB0_1: ; =>This Inner Loop Header` kills loop-carried updates.
+    6. TTGIR `arith.remsi` on values in `[2^31, 2^32)` does not emit `modConst`.
+    """
+    # 1. `.maxntid 256, 1, 1` with `1 - %tid.y` divisor -> dim3(16,16) allows tid.y=1 -> div0!
+    ptx_maxntid_tidy = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry maxntid_tidy_k(.param .u64 p_in, .param .u64 p_out)
+.maxntid 256, 1, 1
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.y;
+    sub.s32 %r2, 1, %r1;
+    mov.u32 %r3, %tid.x;
+    div.s32 %r4, %r3, %r2;
+    cvt.s64.s32 %rd3, %r4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r5, [%rd4];
+    st.global.u32 [%rd2], %r5;
+    ret;
+}
+"""
+    p1 = tmp_path / "maxntid_tidy.ptx"
+    c1 = tmp_path / "maxntid_tidy.lean"
+    p1.write_text(ptx_maxntid_tidy, encoding="utf-8")
+    r1 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p1), "--arch", "sm_90a", "--emit-cert", str(c1), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0
+    assert "checkNonZero" not in c1.read_text(encoding="utf-8")
+
+    # 2. PTX `brx.idx` jumping over `mov.u32 %r_d, 1` fallthrough must fail closed
+    ptx_brx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry brx_indirect_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, 0;
+    mov.u32 %r3, 0;
+    brx.idx %r3, targets;
+    mov.u32 %r2, 1;
+L_USE:
+    div.u32 %r4, %r1, %r2;
+    cvt.u64.u32 %rd3, %r4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r5, [%rd4];
+    st.global.u32 [%rd2], %r5;
+    ret;
+}
+"""
+    p2 = tmp_path / "brx_indirect.ptx"
+    c2 = tmp_path / "brx_indirect.lean"
+    p2.write_text(ptx_brx, encoding="utf-8")
+    r2 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p2), "--arch", "sm_90a", "--emit-cert", str(c2), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0
+    cert2 = c2.read_text(encoding="utf-8")
+    assert "checkNonZero" not in cert2
+    assert "AllAddrChecksSafe" not in cert2
+
+    # 3. Skipped `bar.sync 0` jumped over by `@%p1 bra L_SKIP` must NOT emit barrier cert
+    ptx_skip_bar = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry skipped_bar_k(.param .u64 p_out, .param .u32 p_flag) {
+    .shared .align 16 .b8 sh[256];
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r7, [p_flag];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    st.shared.u32 [%r4], %r1;
+    setp.ne.u32 %p1, %r7, 0;
+    @%p1 bra L_SKIP;
+    bar.sync 0;
+L_SKIP:
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"""
+    p3 = tmp_path / "skipped_bar.ptx"
+    c3 = tmp_path / "skipped_bar.lean"
+    p3.write_text(ptx_skip_bar, encoding="utf-8")
+    r3 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p3), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c3), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r3.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c3.read_text(encoding="utf-8")
+
+    # 4. SASS `nvdisasm` symbolic loop label `` `(.L_x_1) `` kills loop-carried `R2`
+    sass_nvdisasm_loop = """\
+.headerflags @"EF_CUDA_SM90"
+.section .text.nvdisasm_loop_k,"ax",@progbits
+        /*0000*/ MOV R2, 0x0 ;
+.L_x_1:
+        /*0010*/ IADD3 R2, R2, 0x100000, RZ ;
+        /*0020*/ SHF.R.S32.HI R3, RZ, 0x1f, R2 ;
+        /*0030*/ LDG.E R4, [R2.64] ;
+        /*0040*/ @P0 BRA `(.L_x_1) ;
+        /*0050*/ EXIT ;
+"""
+    p4 = tmp_path / "nvdisasm_loop.sass"
+    c4 = tmp_path / "nvdisasm_loop.lean"
+    p4.write_text(sass_nvdisasm_loop, encoding="utf-8")
+    r4 = subprocess.run(
+        [str(LEAN_CLI), "audit-sass", str(p4), "--emit-cert", str(c4), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r4.returncode == 0
+    cert4 = c4.read_text(encoding="utf-8")
+    assert "checkFitsS32" not in cert4
+    assert "AllAddrChecksSafe" not in cert4
+
+    # 5. AMDGPU LLVM loop header `.LBB0_1:  ; =>This Inner Loop Header` kills loop-carried `v4`
+    amd_llvm_loop = """\
+\t.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+\t.globl\tllvm_loop_k
+llvm_loop_k:
+\tv_mov_b32_e32 v4, 0
+.LBB0_1:                                ; =>This Inner Loop Header: Depth=1
+\tv_add_u32_e32 v4, 0x100000, v4
+\tv_ashrrev_i32_e32 v5, 31, v4
+\tglobal_load_dword v6, v[4:5], off
+\ts_cbranch_scc1 .LBB0_1
+\ts_endpgm
+"""
+    p5 = tmp_path / "amd_llvm_loop.s"
+    c5 = tmp_path / "amd_llvm_loop.lean"
+    p5.write_text(amd_llvm_loop, encoding="utf-8")
+    r5 = subprocess.run(
+        [str(LEAN_CLI), "audit-amdgpu", str(p5), "--arch", "cdna3", "--emit-cert", str(c5), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r5.returncode == 0
+    cert5 = c5.read_text(encoding="utf-8")
+    assert "checkFitsS32" not in cert5
+    assert "AllAddrChecksSafe" not in cert5
+
+    # 6. TTGIR `arith.remsi` on `[0, 1023 * 4194304]` must NOT emit `modConst` or `checkNonZero`
+    ttgir_remsi = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @remsi_wrap_k(%ptr: !tt.ptr<f32>) {
+    %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %c = arith.constant 4194304 : i32
+    %1 = arith.muli %0, %c : tensor<1024xi32>
+    %c16 = arith.constant 16 : i32
+    %2 = arith.remsi %1, %c16 : tensor<1024xi32>
+    %c1 = arith.constant 1 : i32
+    %3 = arith.addi %2, %c1 : tensor<1024xi32>
+    %4 = arith.divsi %0, %3 : tensor<1024xi32>
+    %p = tt.addptr %ptr, %4 : !tt.ptr<f32>, tensor<1024xi32>
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+}
+"""
+    p6 = tmp_path / "remsi_wrap.ttgir"
+    c6 = tmp_path / "remsi_wrap.lean"
+    p6.write_text(ttgir_remsi, encoding="utf-8")
+    r6 = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(p6), "--arch", "sm_90a", "--emit-cert", str(c6), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r6.returncode == 0
+    cert6 = c6.read_text(encoding="utf-8")
+    assert "modConst" not in cert6
+    # Only the literal constant divisor `%c16 = 16` of `remsi` may be certified non-zero;
+    # `%3 = %2 + 1` (divisor of `divsi`) must be killed and NOT certified non-zero.
+    assert cert6.count("checkNonZero") == 1

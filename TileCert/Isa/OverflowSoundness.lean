@@ -114,11 +114,13 @@ def ConcreteCheckHolds (ins : AddrIrInstr) (env : ConcreteAddrEnv) : Prop :=
   match ins with
   | .checkFitsS32 src      => S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) = env src
   | .checkFitsU32 src      => 0 ≤ env src ∧ env src ≤ U32_MAX ∧ NoOverflowU32 (env src).toNat ∧ truncU32 (env src) = env src
-  | .checkShiftSafe src w  => 0 ≤ env src ∧ env src < (w : Int)
-  | .checkNonZero src      => env src ≠ 0
-  | .shrNatConst _ a _     => 0 ≤ env a
-  | .andMask _ a _         => 0 ≤ env a
-  | .modConst _ a m        => 0 ≤ env a ∧ 0 < m
+  | .checkShiftSafe src w  => 0 ≤ env src ∧ env src < (w : Int) ∧ (w ≤ 32 → truncU32 (env src) = env src)
+  | .checkNonZero src      => env src ≠ 0 ∧
+      ((0 ≤ env src ∧ env src ≤ U32_MAX ∧ truncU32 (env src) ≠ 0) ∨
+       (S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) ≠ 0))
+  | .shrNatConst _ a _     => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a
+  | .andMask _ a _         => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a
+  | .modConst _ a m        => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a ∧ 0 < m
   | _                      => True
 
 /-- Non-deterministic single-step concrete operational semantics for `AddrIrInstr`.
@@ -356,19 +358,19 @@ def stepAbsAddr (aenv : AbsAddrEnv) (ins : AddrIrInstr) : Bool × AbsAddrEnv :=
   | .shrNatConst dst a k =>
       match absLookup aenv a with
       | some ra =>
-          if decide (0 ≤ ra.lo) then (true, absSet aenv dst (IntRange.shrNatConst ra k))
+          if ra.fitsU32 then (true, absSet aenv dst (IntRange.shrNatConst ra k))
           else (false, absErase aenv dst)
       | none => (false, absErase aenv dst)
   | .andMask dst a mask =>
       match absLookup aenv a with
       | some ra =>
-          if decide (0 ≤ ra.lo) then (true, absSet aenv dst (IntRange.andMaskNonneg ra mask))
+          if ra.fitsU32 then (true, absSet aenv dst (IntRange.andMaskNonneg ra mask))
           else (false, absErase aenv dst)
       | none => (false, absErase aenv dst)
   | .modConst dst a m =>
       match absLookup aenv a with
       | some ra =>
-          if decide (0 ≤ ra.lo ∧ 0 < m) then (true, absSet aenv dst (IntRange.modConstNonneg ra m))
+          if ra.fitsU32 && decide (0 < m) then (true, absSet aenv dst (IntRange.modConstNonneg ra m))
           else (false, absErase aenv dst)
       | none => (false, absErase aenv dst)
   | .kill dst =>
@@ -387,7 +389,7 @@ def stepAbsAddr (aenv : AbsAddrEnv) (ins : AddrIrInstr) : Bool × AbsAddrEnv :=
       | none   => (false, aenv)
   | .checkNonZero src =>
       match absLookup aenv src with
-      | some r => (!r.mayBeZero, aenv)
+      | some r => (!r.mayBeZero && (r.fitsU32 || r.fitsS32), aenv)
       | none   => (false, aenv)
 
 /-- Run the abstract interpreter over an entire address-slice instruction list. -/
@@ -499,57 +501,58 @@ theorem stepAbsAddr_sound (aenv : AbsAddrEnv) (ins : AddrIrInstr) (env : Concret
     | none => simp [hla] at hok
     | some ra =>
       simp only [hla] at hok ⊢
-      by_cases hlo : 0 ≤ ra.lo
-      · have hdec : decide (0 ≤ ra.lo) = true := decide_eq_true hlo
-        simp only [hdec, ↓reduceIte]
+      cases hfit : ra.fitsU32 with
+      | false => simp [hfit] at hok
+      | true =>
+        simp only [↓reduceIte]
         have hma := hs a ra hla
-        have hnn : 0 ≤ env a := by unfold IntRange.Mem at hma; omega
-        refine ⟨hnn, fun env' hstep => ?_⟩
+        have hex := fitsU32_exact ra (env a) hfit hma
+        refine ⟨⟨hex.1, hex.2.1, hex.2.2.2⟩, fun env' hstep => ?_⟩
         cases hstep with
         | shrNatConst _ =>
           have hma' : ra.Mem ((env a).toNat : Int) := by
-            rw [int_toNat_cast_of_nonneg hnn]; exact hma
+            rw [int_toNat_cast_of_nonneg hex.1]; exact hma
           exact absEnvSound_set hs dst _ _ (IntRange.shrNatConst_sound ra k (env a).toNat hma')
-      · have hdec : decide (0 ≤ ra.lo) = false := decide_eq_false hlo
-        simp [hdec] at hok
   | andMask dst a mask =>
     dsimp only [stepAbsAddr] at hok ⊢
     cases hla : absLookup aenv a with
     | none => simp [hla] at hok
     | some ra =>
       simp only [hla] at hok ⊢
-      by_cases hlo : 0 ≤ ra.lo
-      · have hdec : decide (0 ≤ ra.lo) = true := decide_eq_true hlo
-        simp only [hdec, ↓reduceIte]
+      cases hfit : ra.fitsU32 with
+      | false => simp [hfit] at hok
+      | true =>
+        simp only [↓reduceIte]
         have hma := hs a ra hla
-        have hnn : 0 ≤ env a := by unfold IntRange.Mem at hma; omega
-        refine ⟨hnn, fun env' hstep => ?_⟩
+        have hex := fitsU32_exact ra (env a) hfit hma
+        refine ⟨⟨hex.1, hex.2.1, hex.2.2.2⟩, fun env' hstep => ?_⟩
         cases hstep with
         | andMask _ =>
           have hma' : ra.Mem ((env a).toNat : Int) := by
-            rw [int_toNat_cast_of_nonneg hnn]; exact hma
+            rw [int_toNat_cast_of_nonneg hex.1]; exact hma
           exact absEnvSound_set hs dst _ _ (IntRange.andMaskNonneg_sound ra mask (env a).toNat hma')
-      · have hdec : decide (0 ≤ ra.lo) = false := decide_eq_false hlo
-        simp [hdec] at hok
   | modConst dst a m =>
     dsimp only [stepAbsAddr] at hok ⊢
     cases hla : absLookup aenv a with
     | none => simp [hla] at hok
     | some ra =>
       simp only [hla] at hok ⊢
-      by_cases hcond : 0 ≤ ra.lo ∧ 0 < m
-      · have hdec : decide (0 ≤ ra.lo ∧ 0 < m) = true := decide_eq_true hcond
-        simp only [hdec, ↓reduceIte]
-        have hma := hs a ra hla
-        have hnn : 0 ≤ env a := by unfold IntRange.Mem at hma; omega
-        refine ⟨⟨hnn, hcond.2⟩, fun env' hstep => ?_⟩
-        cases hstep with
-        | modConst _ _ =>
-          have hma' : ra.Mem ((env a).toNat : Int) := by
-            rw [int_toNat_cast_of_nonneg hnn]; exact hma
-          exact absEnvSound_set hs dst _ _ (IntRange.modConstNonneg_sound ra m (env a).toNat hcond.2 hma')
-      · have hdec : decide (0 ≤ ra.lo ∧ 0 < m) = false := decide_eq_false hcond
-        simp [hdec] at hok
+      cases hfit : ra.fitsU32 with
+      | false => simp [hfit] at hok
+      | true =>
+        by_cases hm : 0 < m
+        · have hdec : decide (0 < m) = true := decide_eq_true hm
+          simp only [hdec, Bool.and_self, ↓reduceIte]
+          have hma := hs a ra hla
+          have hex := fitsU32_exact ra (env a) hfit hma
+          refine ⟨⟨hex.1, hex.2.1, hex.2.2.2, hm⟩, fun env' hstep => ?_⟩
+          cases hstep with
+          | modConst _ _ =>
+            have hma' : ra.Mem ((env a).toNat : Int) := by
+              rw [int_toNat_cast_of_nonneg hex.1]; exact hma
+            exact absEnvSound_set hs dst _ _ (IntRange.modConstNonneg_sound ra m (env a).toNat hm hma')
+        · have hdec : decide (0 < m) = false := decide_eq_false hm
+          simp [hfit, hdec] at hok
   | kill dst =>
     refine ⟨trivial, fun env' hstep => ?_⟩
     cases hstep with
@@ -576,16 +579,31 @@ theorem stepAbsAddr_sound (aenv : AbsAddrEnv) (ins : AddrIrInstr) (env : Concret
     | none => simp [hl] at hok
     | some r =>
       simp only [hl] at hok ⊢
-      refine ⟨IntRange.shiftSafe_sound w r (env src) hok (hs src r hl), fun env' hstep => ?_⟩
-      cases hstep; exact hs
+      have hs0 := IntRange.shiftSafe_sound w r (env src) hok (hs src r hl)
+      refine ⟨⟨hs0.1, hs0.2, fun hw => ?_⟩, fun env' hstep => ?_⟩
+      · unfold truncU32
+        exact Int.emod_eq_of_lt hs0.1 (by omega)
+      · cases hstep; exact hs
   | checkNonZero src =>
     dsimp only [stepAbsAddr] at hok ⊢
     cases hl : absLookup aenv src with
     | none => simp [hl] at hok
     | some r =>
       simp only [hl] at hok ⊢
-      have hnz : r.mayBeZero = false := by cases hm : r.mayBeZero <;> simp [hm] at hok ⊢
-      refine ⟨IntRange.not_mayBeZero_sound r (env src) hnz (hs src r hl), fun env' hstep => ?_⟩
+      have hparts : (!r.mayBeZero) = true ∧ (r.fitsU32 || r.fitsS32) = true := Bool.and_eq_true_iff.mp hok
+      have hnz : r.mayBeZero = false := by cases hm : r.mayBeZero <;> simp [hm] at hparts ⊢
+      have hne : env src ≠ 0 := IntRange.not_mayBeZero_sound r (env src) hnz (hs src r hl)
+      have htrunc :
+          (0 ≤ env src ∧ env src ≤ U32_MAX ∧ truncU32 (env src) ≠ 0) ∨
+          (S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) ≠ 0) := by
+        cases hfit : Bool.or_eq_true_iff.mp hparts.2 with
+        | inl hu =>
+            have hex := fitsU32_exact r (env src) hu (hs src r hl)
+            exact Or.inl ⟨hex.1, hex.2.1, by rw [hex.2.2.2]; exact hne⟩
+        | inr hs32 =>
+            have hex := fitsS32_exact r (env src) hs32 (hs src r hl)
+            exact Or.inr ⟨hex.1, hex.2.1, by rw [hex.2.2]; exact hne⟩
+      refine ⟨⟨hne, htrunc⟩, fun env' hstep => ?_⟩
       cases hstep; exact hs
 
 /-- Inductive program-level soundness from any sound starting abstract environment. -/
@@ -630,6 +648,7 @@ structure AddrIrBuilder where
   nextId    : Nat := 0
   instrs    : Array AddrIrInstr := #[]
   hasCheck  : Bool := false
+  truncated : Bool := false
   maxInstrs : Nat := 128
 
 def AddrIrBuilder.intern (b : AddrIrBuilder) (name : String) : Nat × AddrIrBuilder :=
@@ -643,13 +662,14 @@ def AddrIrBuilder.fresh (b : AddrIrBuilder) : Nat × AddrIrBuilder :=
   (b.nextId, { b with nextId := b.nextId + 1 })
 
 def AddrIrBuilder.push (b : AddrIrBuilder) (ins : AddrIrInstr) : AddrIrBuilder :=
-  if b.instrs.size ≥ b.maxInstrs then b
+  if b.truncated || b.instrs.size ≥ b.maxInstrs then { b with truncated := true }
   else { b with instrs := b.instrs.push ins, hasCheck := b.hasCheck || ins.isCheck }
 
-/-- Trim trailing non-check instructions and validate via `checkAddrProgSafe` so emitted
-    certificates are guaranteed to kernel-check with `by decide`. -/
+/-- Trim trailing non-check instructions and validate via `checkAddrProgSafe`.
+    Refuses to emit a certificate (`[]`) if the builder was truncated, so certificates
+    never silently certify only a prefix of an extracted slice. -/
 def AddrIrBuilder.finalize (b : AddrIrBuilder) : List AddrIrInstr :=
-  if !b.hasCheck then []
+  if b.truncated || !b.hasCheck then []
   else
     let arr := b.instrs
     let lastChk := Id.run do
@@ -695,12 +715,12 @@ def emitAddrIrCertLines (kIdx : Nat) (kTag isaLabel : String)
     let items := prog.map (fun ins => "  " ++ fmtAddrIrInstr ins)
     let body := String.intercalate ",\n" items
     #[
-      s!"/-- Extracted {isaLabel} address-slice integer program ({prog.length} instructions) for end-to-end overflow/shift-UB/div0 certification. -/",
+      s!"/-- Extracted {isaLabel} address-slice model ({prog.length} IR ops; parser/extractor are in the TCB). -/",
       s!"def {defNm} : List AddrIrInstr := [",
       body,
       "]",
       "",
-      s!"/-- End-to-end {isaLabel} address-slice soundness: for every initial register file, thread ID, bounded parameter, and unmodeled write, every 32-bit widening check (exact `truncS32`/`truncU32` equivalence), shift-safety check, and non-zero divisor check holds. -/",
+      s!"/-- Mechanized soundness for the extracted {isaLabel} address-slice model `{defNm}`: every widening, shift, intermediate unsigned bitwise/mod, and non-zero divisor check in `{defNm}` holds under exact 32-bit truncation equivalence. -/",
       s!"theorem {thmNm} (env0 : ConcreteAddrEnv) :",
       s!"    AllAddrChecksSafe {defNm} env0 :=",
       s!"  checkAddrProgSafe_sound {defNm} env0 (by decide)",
