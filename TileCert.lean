@@ -2,6 +2,7 @@ import TileCert.Core
 import TileCert.Swizzle
 import TileCert.F2
 import TileCert.F2Algebra
+import TileCert.FastDivmod
 import TileCert.Hardware.BankModel
 import TileCert.Hardware.CoalesceModel
 import TileCert.Hardware.DescriptorModel
@@ -12,6 +13,7 @@ import TileCert.Hardware.Parametric
 import TileCert.Hardware.AmdLdsModel
 import TileCert.Hardware.LinearLayout
 import TileCert.Hardware.BoundsModel
+import TileCert.Hardware.IntRangeModel
 import TileCert.Hardware.ConsistencyModel
 import TileCert.Tactics.BankConflict
 import TileCert.Tactics.HardwareTactics
@@ -23,6 +25,7 @@ import TileCert.Bridge.Ast
 import TileCert.Bridge.Parser
 import TileCert.Bridge.CppExporter
 import TileCert.Isa.Common
+import TileCert.Isa.NumericLint
 import TileCert.Isa.AmdIsa
 import TileCert.Isa.PtxIsa
 import TileCert.Isa.SassIsa

@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Std.Data.HashSet
 
 /-!
@@ -461,5 +462,245 @@ def parallelMapBalanced {α β : Type} (xs : Array α) (weight : α → Nat)
     for opt in slots do
       if let some v := opt then out := out.push v
     return out
+
+/-- Return `true` iff basic block `a` dominates reachable basic block `b` under immediate
+    dominator array `bbIdom` (`-1` = unreachable, `0` = entry). -/
+def bbDominates (bbIdom : Array Int) (a b : Nat) : Bool := Id.run do
+  let n := bbIdom.size
+  if a ≥ n || b ≥ n then return false
+  if bbIdom[b]! < 0 then return false
+  let mut cur := b
+  let mut guard := 0
+  while cur != a && guard < n + 2 do
+    guard := guard + 1
+    let p := bbIdom[cur]!
+    if p < 0 || p.toNat == cur then return false
+    cur := p.toNat
+  return cur == a
+
+/-- Exact Cooper-Harvey-Kennedy dominator tree and CFG natural-loop detection over a basic-block
+    successor graph rooted at entry block `0`.
+    Returns `(bbIdom, loopHeaders, bbLoopDepth)` where:
+    - `bbIdom[b]` is the immediate dominator of `b` (`-1` if unreachable from entry `0`);
+    - `loopHeaders[h]` lists all back-edge latch blocks `u` with edge `u → h` where `h` dominates `u`;
+    - `bbLoopDepth[b]` is the number of natural loops containing `b` (0 for straight-line / preheader /
+      cold merge blocks even if a cold upward jump skips over them in linear PC order). -/
+def computeNaturalLoops (succs : Array (Array Nat)) :
+    Array Int × Std.HashMap Nat (Array Nat) × Array Nat := Id.run do
+  let numBbs := succs.size
+  if numBbs == 0 then return (#[], {}, #[])
+  let mut preds : Array (Array Nat) := Array.replicate numBbs #[]
+  for u in [0:numBbs] do
+    for v in succs[u]! do
+      if v < numBbs && !(preds[v]!.contains u) then
+        preds := preds.set! v (preds[v]!.push u)
+  -- Reverse-postorder DFS from entry block 0
+  let mut visitedRpo := Array.replicate numBbs false
+  let mut postorder : Array Nat := Array.mkEmpty numBbs
+  let mut dfsStack : Array (Nat × Nat) := #[(0, 0)]
+  visitedRpo := visitedRpo.set! 0 true
+  while !dfsStack.isEmpty do
+    let (u, sIdx) := dfsStack[dfsStack.size - 1]!
+    let uSuccs := succs[u]!
+    if sIdx < uSuccs.size then
+      dfsStack := dfsStack.set! (dfsStack.size - 1) (u, sIdx + 1)
+      let v := uSuccs[sIdx]!
+      if v < numBbs && !visitedRpo[v]! then
+        visitedRpo := visitedRpo.set! v true
+        dfsStack := dfsStack.push (v, 0)
+    else
+      dfsStack := dfsStack.pop
+      postorder := postorder.push u
+  let rpo := postorder.reverse
+  let mut rpoRank := Array.replicate numBbs numBbs
+  for idx in [0:rpo.size] do
+    rpoRank := rpoRank.set! rpo[idx]! idx
+  let mut bbIdom : Array Int := Array.replicate numBbs (-1)
+  bbIdom := bbIdom.set! 0 0
+  let intersect (idom : Array Int) (b1 b2 : Nat) : Nat := Id.run do
+    let mut f1 := b1
+    let mut f2 := b2
+    let mut guard := 0
+    while f1 != f2 && guard < numBbs + 2 do
+      guard := guard + 1
+      while rpoRank[f1]! > rpoRank[f2]! && guard < numBbs + 2 do
+        guard := guard + 1
+        let d1 := idom[f1]!
+        if d1 < 0 then break
+        f1 := d1.toNat
+      while rpoRank[f2]! > rpoRank[f1]! && guard < numBbs + 2 do
+        guard := guard + 1
+        let d2 := idom[f2]!
+        if d2 < 0 then break
+        f2 := d2.toNat
+    return f1
+  let mut changed := true
+  let mut domIter := 0
+  while changed && domIter < 64 do
+    changed := false
+    domIter := domIter + 1
+    for idx in [1:rpo.size] do
+      let b := rpo[idx]!
+      let mut newIdom : Int := -1
+      for p in preds[b]! do
+        if p < numBbs && bbIdom[p]! ≥ 0 then
+          if newIdom < 0 then
+            newIdom := Int.ofNat p
+          else
+            newIdom := Int.ofNat (intersect bbIdom p newIdom.toNat)
+      if newIdom ≥ 0 && bbIdom[b]! != newIdom then
+        bbIdom := bbIdom.set! b newIdom
+        changed := true
+  -- Identify true dominator back-edges `u → h` (where `h` dominates reachable `u`)
+  let mut loopHdrs : Std.HashMap Nat (Array Nat) := {}
+  for u in [0:numBbs] do
+    if bbIdom[u]! < 0 then continue
+    for h in succs[u]! do
+      if h < numBbs && bbDominates bbIdom h u then
+        let cur := loopHdrs.getD h #[]
+        if !cur.contains u then
+          loopHdrs := loopHdrs.insert h (cur.push u)
+  -- Exact natural loop body for each header via reverse BFS from latches stopping at header
+  let mut bbLoopDepth : Array Nat := Array.replicate numBbs 0
+  for (hdrBb, backBbs) in loopHdrs.toList do
+    let mut inLoop : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
+    let mut bodyBbs : Array Nat := #[hdrBb]
+    let mut work : Array Nat := #[]
+    for b in backBbs do
+      if !inLoop.contains b then
+        inLoop := inLoop.insert b
+        bodyBbs := bodyBbs.push b
+        work := work.push b
+    while !work.isEmpty do
+      let cur := work[work.size - 1]!
+      work := work.pop
+      if cur < numBbs then
+        for p in preds[cur]! do
+          if p < numBbs && bbIdom[p]! ≥ 0 && !inLoop.contains p then
+            inLoop := inLoop.insert p
+            bodyBbs := bodyBbs.push p
+            work := work.push p
+    for b in bodyBbs do
+      bbLoopDepth := bbLoopDepth.set! b (bbLoopDepth[b]! + 1)
+  return (bbIdom, loopHdrs, bbLoopDepth)
+
+/-! ### Shared Address-Sink Integer Overflow / Shift-UB / Div-by-Zero Types & Cert Helpers -/
+
+/-- Category of address-sink integer safety finding (shared across PTX, SASS, and AMDGPU). -/
+inductive OverflowFindingKind where
+  | int32OffsetOverflow
+  | shiftUb
+  | divByZero
+  deriving Repr, BEq, DecidableEq
+
+def OverflowFindingKind.tag : OverflowFindingKind → String
+  | .int32OffsetOverflow => "INT32-OFFSET-OVERFLOW"
+  | .shiftUb             => "SHIFT-UB"
+  | .divByZero           => "DIV-BY-ZERO"
+
+def OverflowFindingKind.sarifRuleId : OverflowFindingKind → String
+  | .int32OffsetOverflow => "tilecert/int32-offset-overflow"
+  | .shiftUb             => "tilecert/shift-ub"
+  | .divByZero           => "tilecert/div-by-zero"
+
+/-- Single address-sink integer overflow / shift-UB / div-by-zero finding (PTX, SASS, AMDGPU). -/
+structure IsaOverflowFinding where
+  pc         : Nat
+  opcode     : String
+  kind       : OverflowFindingKind
+  proved     : Bool
+  detail     : String
+  sourceFile : Option String := none
+  sourceLine : Option Nat := none
+  deriving Repr, BEq
+
+/-- Shared JSON serializer for address-sink overflow / shift-UB / div-by-zero findings. -/
+def jsonOverflowFinding (ov : IsaOverflowFinding) : String :=
+  "{" ++ String.intercalate "," [
+    s!"\"pc\":{ov.pc}",
+    s!"\"opcode\":{jsonStr ov.opcode}",
+    s!"\"kind\":{jsonStr ov.kind.tag}",
+    s!"\"rule_id\":{jsonStr ov.kind.sarifRuleId}",
+    s!"\"proved\":{ov.proved}",
+    s!"\"detail\":{jsonStr ov.detail}",
+    s!"\"source_file\":{jsonOptStr ov.sourceFile}",
+    s!"\"source_line\":{jsonOptNat ov.sourceLine}"
+  ] ++ "}"
+
+/-- Kind of proved safe address-sink integer bound eligible for `--emit-cert`. -/
+inductive VerifiedBoundKind where
+  | fitsS32
+  | fitsU32
+  | shiftSafe (width : Nat)
+  | nonZero
+  deriving Repr, BEq, DecidableEq
+
+/-- A verified safe address-sink bound proved by `TileCert.Hardware.IntRangeModel`. -/
+structure VerifiedAddressBound where
+  pc     : Nat
+  opcode : String
+  kind   : VerifiedBoundKind
+  lo     : Int
+  hi     : Int
+  deriving Repr, BEq
+
+private def fmtIntLean (v : Int) : String :=
+  if v < 0 then s!"({v})" else s!"{v}"
+
+/-- Emit kernel-checkable Lean 4 theorems (backed by `TileCert.Hardware.IntRangeModel`)
+    certifying verified safe address-sink bounds (zero `sorry`, zero `native_decide`,
+    standard Lean axioms only). -/
+def emitVerifiedBoundsCertLines (kIdx : Nat) (kTag isaLabel : String)
+    (bounds : Array VerifiedAddressBound) (maxSites : Nat := 16) : Array String := Id.run do
+  let mut lines : Array String := #[]
+  let mut emitted := 0
+  let mut bIdx := 0
+  for b in bounds do
+    if emitted ≥ maxSites then break
+    let opDoc := sanitizeCommentStr b.opcode
+    let loS := fmtIntLean b.lo
+    let hiS := fmtIntLean b.hi
+    match b.kind with
+    | .fitsS32 =>
+        if (-2147483648 : Int) ≤ b.lo && b.hi ≤ 2147483647 then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_s32_bound"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink signed 32-bit overflow-freedom for `{opDoc}` at pc={b.pc} (range [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (x : Nat) (hx : (⟨{loS}, {hiS}⟩ : IntRange).Mem (x : Int)) :"
+          lines := lines.push "    NoOverflowI32 x :="
+          lines := lines.push s!"  IntRange.fitsS32_sound ⟨{loS}, {hiS}⟩ x (by decide) hx"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .fitsU32 =>
+        if 0 ≤ b.lo && b.hi ≤ 4294967295 then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_u32_bound"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink unsigned 32-bit overflow-freedom for `{opDoc}` at pc={b.pc} (range [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (x : Nat) (hx : (⟨{loS}, {hiS}⟩ : IntRange).Mem (x : Int)) :"
+          lines := lines.push "    NoOverflowU32 x :="
+          lines := lines.push s!"  IntRange.fitsU32_sound ⟨{loS}, {hiS}⟩ x (by decide) hx"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .shiftSafe w =>
+        if 0 ≤ b.lo && b.hi < (w : Int) then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_shift_safe"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink {w}-bit shift safety for `{opDoc}` at pc={b.pc} (shift in [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (s : Int) (hs : (⟨{loS}, {hiS}⟩ : IntRange).Mem s) :"
+          lines := lines.push s!"    0 ≤ s ∧ s < ({w} : Int) :="
+          lines := lines.push s!"  IntRange.shiftSafe_sound {w} ⟨{loS}, {hiS}⟩ s (by decide) hs"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .nonZero =>
+        if !(b.lo ≤ 0 && 0 ≤ b.hi) then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_nonzero"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink non-zero divisor for `{opDoc}` at pc={b.pc} (divisor in [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (d : Int) (hd : (⟨{loS}, {hiS}⟩ : IntRange).Mem d) :"
+          lines := lines.push "    d ≠ 0 :="
+          lines := lines.push s!"  IntRange.not_mayBeZero_sound ⟨{loS}, {hiS}⟩ d (by decide) hd"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+  return lines
 
 end TileCert.Isa

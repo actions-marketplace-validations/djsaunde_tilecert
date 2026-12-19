@@ -1,0 +1,570 @@
+"""Tests for Phase 1: Address-sink 32-bit integer overflow, shift UB, and address div-by-zero."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LEAN_CLI = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+
+
+def _run_ptx_overflow(ptx_text: str, tmp_path: Path, extra_args: list[str] | None = None, name: str = "test.ptx"):
+    p = tmp_path / name
+    p.write_text(ptx_text, encoding="utf-8")
+    cmd = [str(LEAN_CLI), "audit-ptx", str(p), "--arch", "sm_90a", "--check-overflow", "--json"]
+    if extra_args:
+        cmd += extra_args
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert r.stdout.strip().startswith("{"), f"non-JSON stdout (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+    return r.returncode, json.loads(r.stdout)
+
+
+def test_sglang_style_int32_offset_overflow_parametric_and_proved(tmp_path: Path):
+    """32-bit mul.lo.s32 over two runtime params widened via cvt.s64.s32 -> global ptr."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry merge_states_bug(
+    .param .u64 p_out,
+    .param .u32 p_batch,
+    .param .u32 p_stride
+) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_batch];
+    ld.param.u32 %r2, [p_stride];
+    mov.u32 %r3, %tid.x;
+    mul.lo.s32 %r4, %r1, %r2;
+    add.s32 %r5, %r4, %r3;
+    cvt.s64.s32 %rd2, %r5;
+    shl.b64 %rd3, %rd2, 2;
+    add.s64 %rd4, %rd1, %rd3;
+    st.global.u32 [%rd4], %r3;
+    ret;
+}
+"""
+    # 1. Without --assume: emits parametric INT32-OFFSET-OVERFLOW warning (not error)
+    rc, doc = _run_ptx_overflow(ptx, tmp_path)
+    assert rc == 0
+    k = doc["kernels"][0]
+    ovs = k["overflow_findings"]
+    assert len(ovs) == 1
+    assert ovs[0]["kind"] == "INT32-OFFSET-OVERFLOW"
+    assert ovs[0]["rule_id"] == "tilecert/int32-offset-overflow"
+    assert ovs[0]["proved"] is False
+    assert any("INT32-OFFSET-OVERFLOW" in w for w in k["warnings"])
+
+    # 2. With concrete overflowing --assume bounds: PROVED error (rc=1)
+    rc2, doc2 = _run_ptx_overflow(
+        ptx, tmp_path, extra_args=["--assume", "p_batch=100000", "--assume", "p_stride=30000"], name="proved.ptx"
+    )
+    assert rc2 == 1
+    k2 = doc2["kernels"][0]
+    assert k2["overflow_findings"][0]["proved"] is True
+    assert any("INT32-OFFSET-OVERFLOW" in e for e in k2["errors"])
+
+    # 3. With safe bounded --assume: 0 findings!
+    rc3, doc3 = _run_ptx_overflow(
+        ptx, tmp_path, extra_args=["--assume", "p_batch=1024", "--assume", "p_stride=4096"], name="safe.ptx"
+    )
+    assert rc3 == 0
+    assert doc3["kernels"][0]["overflow_findings"] == []
+
+
+def test_cuvs_style_shift_ub_proved_and_sarif(tmp_path: Path):
+    """32-bit shl.b32 with shift >= 32 feeding a memory address sink -> PROVED SHIFT-UB."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shift_ub_k(.param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 32;
+    cvt.u64.u32 %rd2, %r2;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r1;
+    ret;
+}
+"""
+    rc, doc = _run_ptx_overflow(ptx, tmp_path)
+    assert rc == 1
+    k = doc["kernels"][0]
+    assert any(ov["kind"] == "SHIFT-UB" and ov["proved"] is True for ov in k["overflow_findings"])
+    assert any("SHIFT-UB" in e for e in k["errors"])
+
+    # Also verify SARIF rule ID emission
+    p = tmp_path / "test.ptx"
+    rs = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p), "--arch", "sm_90a", "--check-overflow", "--format", "sarif"],
+        capture_output=True, text=True, check=False,
+    )
+    sarif = json.loads(rs.stdout)
+    rids = [res["ruleId"] for res in sarif["runs"][0]["results"]]
+    assert "tilecert/shift-ub" in rids
+
+
+def test_vllm_style_div_by_zero_unguarded_vs_guarded(tmp_path: Path):
+    """Provable `--assume p_kv=0` and unguarded computed divisor flag DIV-BY-ZERO;
+    dominating guard and bare `ld.param` dimension pass without noise."""
+    ptx_param = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry div_param(.param .u64 p_out, .param .u32 p_kv) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_kv];
+    mov.u32 %r2, %tid.x;
+    div.u32 %r3, %r2, %r1;
+    mul.wide.u32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r2;
+    ret;
+}
+"""
+    # Bare ld.param dimension without --assume p_kv=0: no false-positive spam
+    rc_clean, doc_clean = _run_ptx_overflow(ptx_param, tmp_path, name="div_param_clean.ptx")
+    assert rc_clean == 0
+    assert doc_clean["kernels"][0]["overflow_findings"] == []
+
+    # With --assume p_kv=0: PROVED DIV-BY-ZERO error (rc=1)
+    rc_z, doc_z = _run_ptx_overflow(ptx_param, tmp_path, extra_args=["--assume", "p_kv=0"], name="div_zero.ptx")
+    assert rc_z == 1
+    assert any(ov["kind"] == "DIV-BY-ZERO" and ov["proved"] is True for ov in doc_z["kernels"][0]["overflow_findings"])
+
+    # Computed divisor containing 0 (`tid.x & 3`) without guard -> WARN DIV-BY-ZERO
+    ptx_comp_bad = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry div_comp_bad(.param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r2, %tid.x;
+    and.b32 %r1, %r2, 3;
+    div.u32 %r3, %r2, %r1;
+    mul.wide.u32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r2;
+    ret;
+}
+"""
+    rc_cb, doc_cb = _run_ptx_overflow(ptx_comp_bad, tmp_path, name="div_comp_bad.ptx")
+    assert rc_cb == 0
+    assert any(ov["kind"] == "DIV-BY-ZERO" and ov["proved"] is False for ov in doc_cb["kernels"][0]["overflow_findings"])
+
+    # Same computed divisor WITH dominating `setp.eq` zero-guard -> 0 findings!
+    ptx_guarded = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry div_ok(.param .u64 p_out) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r2, %tid.x;
+    and.b32 %r1, %r2, 3;
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 bra EXIT;
+    div.u32 %r3, %r2, %r1;
+    mul.wide.u32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r2;
+EXIT:
+    ret;
+}
+"""
+    rc2, doc2 = _run_ptx_overflow(ptx_guarded, tmp_path, name="div_ok.ptx")
+    assert rc2 == 0
+    assert doc2["kernels"][0]["overflow_findings"] == []
+
+
+def test_anti_fp_safe_widening_masked_1d_grid_and_non_address_hash(tmp_path: Path):
+    """Negative anti-FP suite: 64-bit mul.wide, masked index, bare 1D grid, and non-address hash."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry safe_patterns(
+    .param .u64 p_out,
+    .param .u32 p_batch,
+    .param .u32 p_stride
+) {
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<12>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_batch];
+    ld.param.u32 %r2, [p_stride];
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+
+    // 1. Safe 64-bit mul.wide.s32
+    mul.wide.s32 %rd2, %r1, %r2;
+    shl.b64 %rd3, %rd2, 2;
+    add.s64 %rd4, %rd1, %rd3;
+
+    // 2. Masked 32-bit offset (& 0x3ff)
+    mul.lo.u32 %r6, %r1, %r2;
+    and.b32 %r7, %r6, 1023;
+    cvt.u64.u32 %rd5, %r7;
+    add.s64 %rd6, %rd4, %rd5;
+
+    // 3. Bare 1D grid index (ctaid.x * ntid.x + tid.x)
+    mad.lo.s32 %r8, %r4, %r5, %r3;
+    mul.wide.s32 %rd7, %r8, 4;
+    add.s64 %rd8, %rd6, %rd7;
+
+    // 4. Non-address payload hash with 32-bit wrap & wide shift (NOT feeding any address!)
+    mul.lo.u32 %r9, %r1, %r2;
+    shl.b32 %r10, %r9, 33;
+    xor.b32 %r11, %r10, %r3;
+
+    st.global.u32 [%rd8], %r11;
+    ret;
+}
+"""
+    rc, doc = _run_ptx_overflow(ptx, tmp_path)
+    assert rc == 0
+    k = doc["kernels"][0]
+    assert k["overflow_findings"] == [], f"false positives: {k['overflow_findings']}"
+    assert k["errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# Slice 3A: NVIDIA SASS address-sink overflow & shift-UB tests
+# ---------------------------------------------------------------------------
+
+
+def _run_sass_overflow(sass_text: str, tmp_path: Path, extra_args: list[str] | None = None, name: str = "test.sass"):
+    p = tmp_path / name
+    p.write_text(sass_text, encoding="utf-8")
+    cmd = [str(LEAN_CLI), "audit-sass", str(p), "--arch", "sm_90a", "--check-overflow", "--json"]
+    if extra_args:
+        cmd += extra_args
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert r.stdout.strip().startswith("{"), f"non-JSON stdout (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+    return r.returncode, json.loads(r.stdout)
+
+
+def test_sass_int32_offset_overflow_vs_imad_wide_and_shift_ub(tmp_path: Path):
+    """SASS 32-bit IMAD + LEA.HI.X.SX32 flags INT32-OFFSET-OVERFLOW; IMAD.WIDE is safe;
+    SHF.L.U32 with shift>=32 flags PROVED SHIFT-UB; non-address hash & LOP3 mask stay silent."""
+    sass_bad = """\
+\tcode for sm_90a
+\tFunction : sass_overflow_bug
+/*0000*/                   S2R R0, SR_CTAID.X ;
+/*0010*/                   IMAD R2, R0, c[0x0][0x170], RZ ;
+/*0020*/                   LEA R4, P0, R2, c[0x0][0x160], 0x2 ;
+/*0030*/                   LEA.HI.X.SX32 R5, R2, c[0x0][0x164], RZ, 0x2, P0 ;
+/*0040*/                   LDG.E R6, [R4.64] ;
+/*0050*/                   EXIT ;
+"""
+    rc, doc = _run_sass_overflow(sass_bad, tmp_path, name="sass_bad.sass")
+    assert rc == 0
+    k = doc["kernels"][0]
+    assert len(k["overflow_findings"]) == 1
+    assert k["overflow_findings"][0]["kind"] == "INT32-OFFSET-OVERFLOW"
+    assert k["overflow_findings"][0]["proved"] is False
+    assert any("INT32-OFFSET-OVERFLOW" in w for w in k["warnings"])
+
+    # Concrete provable 32-bit overflow in SASS -> PROVED error (rc=1)
+    sass_proved = """\
+\tcode for sm_90a
+\tFunction : sass_proved_overflow
+/*0000*/                   MOV R0, 0x10000 ;
+/*0010*/                   MOV R1, 0x10000 ;
+/*0020*/                   IMAD R2, R0, R1, RZ ;
+/*0030*/                   LEA R4, P0, R2, c[0x0][0x160], 0x2 ;
+/*0040*/                   LEA.HI.X.SX32 R5, R2, c[0x0][0x164], RZ, 0x2, P0 ;
+/*0050*/                   LDG.E R6, [R4.64] ;
+/*0060*/                   EXIT ;
+"""
+    rc_p, doc_p = _run_sass_overflow(sass_proved, tmp_path, name="sass_proved.sass")
+    assert rc_p == 1
+    kp = doc_p["kernels"][0]
+    assert any(ov["kind"] == "INT32-OFFSET-OVERFLOW" and ov["proved"] is True for ov in kp["overflow_findings"])
+    assert any("INT32-OFFSET-OVERFLOW" in e for e in kp["errors"])
+
+    # Provable shift UB in SASS + SARIF check
+    sass_shift = """\
+\tcode for sm_90a
+\tFunction : sass_shift_ub
+/*0000*/                   S2R R0, SR_TID.X ;
+/*0010*/                   SHF.L.U32 R2, R0, 0x20, RZ ;
+/*0020*/                   LDS R3, [R2] ;
+/*0030*/                   EXIT ;
+"""
+    rc_s, doc_s = _run_sass_overflow(sass_shift, tmp_path, name="sass_shift.sass")
+    assert rc_s == 1
+    assert any(ov["kind"] == "SHIFT-UB" and ov["proved"] is True for ov in doc_s["kernels"][0]["overflow_findings"])
+
+    rs = subprocess.run(
+        [str(LEAN_CLI), "audit-sass", str(tmp_path / "sass_shift.sass"), "--arch", "sm_90a", "--check-overflow", "--format", "sarif"],
+        capture_output=True, text=True, check=False,
+    )
+    sarif = json.loads(rs.stdout)
+    assert "tilecert/shift-ub" in [res["ruleId"] for res in sarif["runs"][0]["results"]]
+
+    # Safe SASS: IMAD.WIDE + LOP3 mask clamp + bare 1D grid + non-address hash -> 0 findings!
+    sass_safe = """\
+\tcode for sm_90a
+\tFunction : sass_safe_patterns
+/*0000*/                   S2R R0, SR_CTAID.X ;
+/*0010*/                   S2R R1, SR_TID.X ;
+/*0020*/                   IMAD.WIDE R4, R0, c[0x0][0x170], c[0x0][0x160] ;
+/*0030*/                   IMAD R2, R0, c[0x0][0x170], RZ ;
+/*0040*/                   LOP3.LUT R3, R2, 0x3f, RZ, 0xc0, !PT ;
+/*0050*/                   LEA R6, P0, R3, R4, 0x2 ;
+/*0060*/                   LEA.HI.X.SX32 R7, R3, R5, RZ, 0x2, P0 ;
+/*0070*/                   IMAD R9, R0, c[0x0][0x170], RZ ;
+/*0080*/                   SHF.L.U32 R10, R9, 0x21, RZ ;
+/*0090*/                   STG.E [R6.64], R10 ;
+/*00a0*/                   EXIT ;
+"""
+    rc_ok, doc_ok = _run_sass_overflow(sass_safe, tmp_path, name="sass_safe.sass")
+    assert rc_ok == 0
+    assert doc_ok["kernels"][0]["overflow_findings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Slice 3B: AMDGPU CDNA3/CDNA4 address-sink overflow & shift-UB tests
+# ---------------------------------------------------------------------------
+
+
+def _run_amd_overflow(asm_text: str, tmp_path: Path, extra_args: list[str] | None = None, name: str = "test.s"):
+    p = tmp_path / name
+    p.write_text(asm_text, encoding="utf-8")
+    cmd = [str(LEAN_CLI), "audit-amdgpu", str(p), "--arch", "gfx942", "--check-overflow", "--json"]
+    if extra_args:
+        cmd += extra_args
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert r.stdout.strip().startswith("{"), f"non-JSON stdout (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+    return r.returncode, json.loads(r.stdout)
+
+
+def test_amdgpu_int32_offset_overflow_vs_mul_hi_and_shift_ub(tmp_path: Path):
+    """AMDGPU 32-bit v_mul_lo_u32 + v_ashrrev_i32 sign-ext flags INT32-OFFSET-OVERFLOW;
+    true 64-bit v_mul_lo_u32 + v_mul_hi_u32 is safe; v_lshlrev_b32 shift>=32 flags SHIFT-UB."""
+    amd_bad = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.amdhsa_kernel amd_overflow_bug
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+amd_overflow_bug:
+  s_load_dwordx2 s[4:5], s[0:1], 0x0
+  s_load_dword s6, s[0:1], 0x10
+  s_load_dword s7, s[0:1], 0x14
+  v_mov_b32 v2, s6
+  v_mul_lo_u32 v3, v2, s7
+  v_ashrrev_i32 v4, 31, v3
+  v_lshlrev_b64 v[3:4], 2, v[3:4]
+  v_add_co_u32 v3, vcc, s4, v3
+  v_addc_co_u32 v4, vcc, s5, v4, vcc
+  global_load_dword v5, v[3:4], off
+  s_endpgm
+"""
+    rc, doc = _run_amd_overflow(amd_bad, tmp_path, name="amd_bad.s")
+    assert rc == 0
+    k = doc["kernels"][0]
+    assert len(k["overflow_findings"]) == 1
+    assert k["overflow_findings"][0]["kind"] == "INT32-OFFSET-OVERFLOW"
+    assert k["overflow_findings"][0]["proved"] is False
+
+    # Concrete provable 32-bit overflow -> PROVED error (rc=1)
+    amd_proved = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.amdhsa_kernel amd_proved_overflow
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+amd_proved_overflow:
+  s_load_dwordx2 s[4:5], s[0:1], 0x0
+  v_mov_b32 v1, 65536
+  v_mov_b32 v2, 65536
+  v_mul_lo_u32 v3, v1, v2
+  v_ashrrev_i32 v4, 31, v3
+  v_add_co_u32 v3, vcc, s4, v3
+  v_addc_co_u32 v4, vcc, s5, v4, vcc
+  global_load_dword v5, v[3:4], off
+  s_endpgm
+"""
+    rc_p, doc_p = _run_amd_overflow(amd_proved, tmp_path, name="amd_proved.s")
+    assert rc_p == 1
+    assert any(ov["kind"] == "INT32-OFFSET-OVERFLOW" and ov["proved"] is True for ov in doc_p["kernels"][0]["overflow_findings"])
+
+    # Provable shift UB on AMDGPU (`v_lshlrev_b32 dst, 32, src`) + SARIF check
+    amd_shift = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.amdhsa_kernel amd_shift_ub
+  .amdhsa_group_segment_fixed_size 256
+.end_amdhsa_kernel
+amd_shift_ub:
+  v_lshlrev_b32 v2, 32, v0
+  ds_read_b32 v3, v2
+  s_endpgm
+"""
+    rc_s, doc_s = _run_amd_overflow(amd_shift, tmp_path, name="amd_shift.s")
+    assert rc_s == 1
+    assert any(ov["kind"] == "SHIFT-UB" and ov["proved"] is True for ov in doc_s["kernels"][0]["overflow_findings"])
+
+    rs = subprocess.run(
+        [str(LEAN_CLI), "audit-amdgpu", str(tmp_path / "amd_shift.s"), "--arch", "gfx942", "--check-overflow", "--format", "sarif"],
+        capture_output=True, text=True, check=False,
+    )
+    sarif = json.loads(rs.stdout)
+    assert "tilecert/shift-ub" in [res["ruleId"] for res in sarif["runs"][0]["results"]]
+
+    # Safe AMDGPU: true 64-bit mul_lo + mul_hi, masked v_and_b32, and non-address hash -> 0 findings!
+    amd_safe = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.amdhsa_kernel amd_safe_patterns
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+amd_safe_patterns:
+  s_load_dwordx2 s[4:5], s[0:1], 0x0
+  s_load_dword s6, s[0:1], 0x10
+  s_load_dword s7, s[0:1], 0x14
+  v_mov_b32 v2, s6
+  v_mul_lo_u32 v3, v2, s7
+  v_mul_hi_u32 v4, v2, s7
+  v_add_co_u32 v3, vcc, s4, v3
+  v_addc_co_u32 v4, vcc, s5, v4, vcc
+  v_mul_lo_u32 v8, v2, s7
+  v_and_b32 v8, v8, 63
+  v_mov_b32 v9, 0
+  v_add_co_u32 v3, vcc, v3, v8
+  v_addc_co_u32 v4, vcc, v4, v9, vcc
+  v_lshlrev_b32 v10, 33, v0
+  global_store_dword v[3:4], v10, off
+  s_endpgm
+"""
+    rc_ok, doc_ok = _run_amd_overflow(amd_safe, tmp_path, name="amd_safe.s")
+    assert rc_ok == 0
+    assert doc_ok["kernels"][0]["overflow_findings"] == []
+
+    # Safe LLVM 64x64 multiply lowering (HipKittens pattern):
+    # `s_mul_i32 s17, s28, s4` + `s_mul_hi_i32 s16, s28, s4` -> true 64-bit pair (s17, s16),
+    # then cross-term `s_mul_hi_u32 s21, s17, s30` + `s_mul_i32 s17, s17, s30` -> 0 findings!
+    amd_safe_64x64 = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+.amdhsa_kernel amd_safe_64x64
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+amd_safe_64x64:
+  s_load_dwordx2 s[12:13], s[0:1], 0x30
+  s_load_dwordx4 s[28:31], s[0:1], 0x40
+  s_mul_i32 s17, s28, s4
+  s_mul_hi_i32 s16, s28, s4
+  s_mul_i32 s20, s17, s31
+  s_mul_hi_u32 s21, s17, s30
+  s_add_i32 s20, s21, s20
+  s_mul_i32 s16, s16, s30
+  s_add_i32 s20, s20, s16
+  s_mul_i32 s17, s17, s30
+  s_add_u32 s16, s17, 0
+  s_addc_u32 s17, s20, 0
+  s_lshl_b64 s[16:17], s[16:17], 1
+  s_add_u32 s12, s12, s16
+  s_addc_u32 s13, s13, s17
+  v_mov_b32 v2, s12
+  v_mov_b32 v3, s13
+  global_load_dword v4, v[2:3], off
+  s_endpgm
+"""
+    rc_64, doc_64 = _run_amd_overflow(amd_safe_64x64, tmp_path, name="amd_safe_64x64.s")
+    assert rc_64 == 0
+    assert doc_64["kernels"][0]["overflow_findings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Slice 4: --emit-cert Lean 4 kernel-checked certificates (PTX, SASS, AMDGPU)
+# ---------------------------------------------------------------------------
+
+
+def test_emit_cert_verified_address_bounds_ptx_sass_amd(tmp_path: Path, verify_lean_cert):
+    """--check-overflow --emit-cert emits kernel-checkable IntRangeModel theorems for PTX, SASS, and AMDGPU."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cert_ptx_bounds(.param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    cvt.u64.u32 %rd2, %r2;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r1;
+    ret;
+}
+"""
+    ptx_f = tmp_path / "cert.ptx"
+    ptx_cert = tmp_path / "cert_ptx.lean"
+    ptx_f.write_text(ptx, encoding="utf-8")
+    r1 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(ptx_f), "--arch", "sm_90a", "--check-overflow", "--emit-cert", str(ptx_cert)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+    ptx_txt = verify_lean_cert(ptx_cert)
+    assert "IntRange.shiftSafe_sound" in ptx_txt
+    assert "IntRange.fitsU32_sound" in ptx_txt
+
+    sass = """\
+\tcode for sm_90a
+\tFunction : cert_sass_bounds
+/*0000*/                   S2R R0, SR_TID.X ;
+/*0010*/                   SHF.L.U32 R2, R0, 0x2, RZ ;
+/*0020*/                   LEA R4, P0, R2, c[0x0][0x160], 0x2 ;
+/*0030*/                   LEA.HI.X.SX32 R5, R2, c[0x0][0x164], RZ, 0x2, P0 ;
+/*0040*/                   LDG.E R6, [R4.64] ;
+/*0050*/                   EXIT ;
+"""
+    sass_f = tmp_path / "cert.sass"
+    sass_cert = tmp_path / "cert_sass.lean"
+    sass_f.write_text(sass, encoding="utf-8")
+    r2 = subprocess.run(
+        [str(LEAN_CLI), "audit-sass", str(sass_f), "--arch", "sm_90a", "--check-overflow", "--emit-cert", str(sass_cert)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    sass_txt = verify_lean_cert(sass_cert)
+    assert "IntRange.shiftSafe_sound" in sass_txt
+    assert "IntRange.fitsS32_sound" in sass_txt
+
+    amd = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.amdhsa_kernel cert_amd_bounds
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+cert_amd_bounds:
+  s_load_dwordx2 s[4:5], s[0:1], 0x0
+  v_lshlrev_b32 v2, 2, v0
+  v_ashrrev_i32 v3, 31, v2
+  v_add_co_u32 v2, vcc, s4, v2
+  v_addc_co_u32 v3, vcc, s5, v3, vcc
+  global_load_dword v4, v[2:3], off
+  s_endpgm
+"""
+    amd_f = tmp_path / "cert.s"
+    amd_cert = tmp_path / "cert_amd.lean"
+    amd_f.write_text(amd, encoding="utf-8")
+    r3 = subprocess.run(
+        [str(LEAN_CLI), "audit-amdgpu", str(amd_f), "--arch", "gfx942", "--check-overflow", "--emit-cert", str(amd_cert)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r3.returncode == 0, r3.stderr
+    amd_txt = verify_lean_cert(amd_cert)
+    assert "IntRange.shiftSafe_sound" in amd_txt
+    assert "IntRange.fitsS32_sound" in amd_txt
