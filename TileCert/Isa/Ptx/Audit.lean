@@ -2,6 +2,7 @@
   TileCert/Isa/Ptx/Audit.lean — Whole-kernel and whole-module NVPTX auditor.
 -/
 import TileCert.Isa.NumericLint
+import TileCert.Isa.BarrierSoundness
 import TileCert.Isa.Ptx.Descriptors
 import TileCert.Isa.Ptx.Overflow
 
@@ -95,7 +96,25 @@ structure PtxKernelResult where
   parametricSites      : Array PtxParamSiteResult := #[]
   overflowFindings     : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
+  verifiedAddrIr       : List AddrIrInstr := []
+  verifiedBarrierNumWarps : Nat := 1
+  verifiedBarrierOps   : List BarrierOp := []
   deriving Repr
+
+private def extractContiguousRanges (loBound hiBound : Nat) (touched : Array Bool)
+    (maxRanges : Nat := 4) : Array (Nat × Nat) := Id.run do
+  let n := min hiBound touched.size
+  let mut out : Array (Nat × Nat) := #[]
+  let mut i := loBound
+  while i < n && out.size < maxRanges do
+    if touched[i]! then
+      let start := i
+      while i < n && touched[i]! do
+        i := i + 1
+      out := out.push (start, i)
+    else
+      i := i + 1
+  return out
 
 def smemLimitForArch (arch : String) : Nat :=
   let a := arch.toLower
@@ -106,7 +125,7 @@ def smemLimitForArch (arch : String) : Nat :=
 /-- Audit one parsed NVPTX `.entry` kernel natively in Lean 4 (zero Python). -/
 def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     (maxSmemSites : Nat := 512) (alignedArgs : List (String × Nat) := [])
-    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := false) : PtxKernelResult := Id.run do
+    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := true) : PtxKernelResult := Id.run do
   let smemLimit := smemLimitForArch arch
   let aLow := arch.toLower
   let isSm100 := hasSub aLow "100" || hasSub aLow "103"
@@ -588,6 +607,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   let mut unknownStoreSeen := false
   let mut seenStore := false
   let mut seenBarrierAfterStore := false
+  let mut barrierOps : Array BarrierOp := #[]
 
   let mmaOps := wgmmaOps + tc05MmaOps + mmaSyncOps
   let mut sitesTotal := 0
@@ -617,7 +637,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     if ins.isLabel then continue
     let op := ins.opcode
     if isBarrierOpcode op then
-      if seenStore then seenBarrierAfterStore := true
+      if seenStore then
+        seenBarrierAfterStore := true
+        if barrierOps.size < 64 && barrierOps.back? != some .barrier then
+          barrierOps := barrierOps.push .barrier
       continue
     let mut siteKind? : Option AccessKind := none
     let mut isCpAsync := false
@@ -873,6 +896,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             | some tk, some tk2 =>
                 let tkLim := min tk 256
                 let tk2Lim := min tk2 64
+                let mut siteTouched : Array Bool :=
+                  if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
                 for kv in [0:tkLim] do
                   for k2v in [0:tk2Lim] do
                     for stv in [0:nStage] do
@@ -886,6 +911,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                               for bi in [a:hi] do
                                 if siteWarpIdx < writtenMinWarp[bi]! then
                                   writtenMinWarp := writtenMinWarp.set! bi siteWarpIdx
+                                if bi < siteTouched.size then
+                                  siteTouched := siteTouched.set! bi true
+                if !siteTouched.isEmpty then
+                  for (rLo, rHi) in extractContiguousRanges 0 siteTouched.size siteTouched 4 do
+                    if barrierOps.size < 64 then
+                      barrierOps := barrierOps.push (.writeRange siteWarpIdx rLo rHi)
                 -- Multi-warp SMEM write union across warps `wi ∈ [0, maxLegalWarps)`:
                 -- when `st.shared` indexes by unmasked `%tid.x`, warps 1..N-1 also populate
                 -- `writtenMinWarp` before `bar.sync`, stopping at the declared buffer boundary.
@@ -925,6 +956,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                           stopWarps := true
                           break
                       inBoundsWarps := max inBoundsWarps (wi + 1)
+                      let mut wTouched : Array Bool :=
+                        if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
                       for kv in [0:tkLim] do
                         for k2v in [0:tk2Lim] do
                           for stv in [0:nStage] do
@@ -938,6 +971,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                                     for bi in [a:hi] do
                                       if wi < writtenMinWarp[bi]! then
                                         writtenMinWarp := writtenMinWarp.set! bi wi
+                                      if bi < wTouched.size then
+                                        wTouched := wTouched.set! bi true
+                      if !wTouched.isEmpty then
+                        for (rLo, rHi) in extractContiguousRanges 0 wTouched.size wTouched 4 do
+                          if barrierOps.size < 64 then
+                            barrierOps := barrierOps.push (.writeRange wi rLo rHi)
                     if stopWarps then break
                   if boundedByDecl then
                     maxLegalWarps := min maxLegalWarps inBoundsWarps
@@ -976,6 +1015,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 loadOkWarps := max loadOkWarps (wi + 1)
               maxLegalWarps := min maxLegalWarps loadOkWarps
             let mut firstUninit? : Option Nat := none
+            let mut readTouched : Array Bool :=
+              if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
             for stv in [0:nStage] do
               for li in [0:laneLimit] do
                 if hli : li < 32 then
@@ -984,6 +1025,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                     let a := exprNorm.eval li 0 0 stv
                     if a < writtenMinWarp.size && a + ab ≤ writtenMinWarp.size then
                       for bi in [a : a + ab] do
+                        if bi < readTouched.size then
+                          readTouched := readTouched.set! bi true
                         if writtenMinWarp[bi]! ≥ maxLegalWarps then
                           uninitRead := true
                           if firstUninit?.isNone then firstUninit? := some bi
@@ -991,6 +1034,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               smemUninitReads := smemUninitReads + 1
               let uOff := firstUninit?.getD 0
               errors := errors.push s!"Uninitialized SMEM read at pc={pcI} ({op}): byte offset {uOff} not written before load"
+            else if !readTouched.isEmpty then
+              for (rLo, rHi) in extractContiguousRanges 0 readTouched.size readTouched 4 do
+                if barrierOps.size < 64 then
+                  barrierOps := barrierOps.push (.readRange siteWarpIdx rLo rHi)
 
       let bcf := worstWay ≤ 1
       let addrs0 : Array Nat :=
@@ -1608,8 +1655,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     | .b64 => smemOpsB64 := smemOpsB64 + 1
     | .b128 | .b256 | .ldmatrix_x1 | .ldmatrix_x2 | .ldmatrix_x4 => smemOpsB128 := smemOpsB128 + 1
 
-  let (overflowFindings, verifiedAddressBounds) : Array IsaOverflowFinding × Array VerifiedAddressBound :=
-    if checkOverflow then auditPtxAddressOverflowWithBounds k constArgs else (#[], #[])
+  let (overflowFindings, verifiedAddressBounds, verifiedAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
+    if checkOverflow then auditPtxAddressOverflowFull k constArgs else (#[], #[], [])
   for ov in overflowFindings do
     let loc := match ov.sourceFile, ov.sourceLine with
       | some sf, some sl => s!" ({sf}:{sl})"
@@ -1623,6 +1670,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
      alignedArgs.map (fun p => s!"{p.1}%{p.2}=0")).toArray
+
+  let verifiedBarrierOps : List BarrierOp :=
+    let opsL := barrierOps.toList
+    let hasRead := opsL.any (fun o => match o with | .readRange _ _ _ => true | _ => false)
+    if !unknownStoreSeen && smemUninitReads == 0 && hasRead && checkBarrierProgSafe maxLegalWarps opsL then opsL else []
 
   return {
     name := k.name, arch := arch, ptxLines := k.rawLines.size,
@@ -1666,7 +1718,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     ptxasFusedGroups := ptxasFusedGroups,
     parametricSites := parametricSites,
     overflowFindings := overflowFindings,
-    verifiedAddressBounds := verifiedAddressBounds
+    verifiedAddressBounds := verifiedAddressBounds,
+    verifiedAddrIr := verifiedAddrIr,
+    verifiedBarrierNumWarps := maxLegalWarps,
+    verifiedBarrierOps := verifiedBarrierOps
   }
 
 /-- Audit an entire NVPTX module natively in Lean 4 (parallelized across kernels, with optional
@@ -1675,7 +1730,7 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
     (alignedArgs : List (String × Nat) := [])
     (constArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
-    (checkOverflow : Bool := false) :
+    (checkOverflow : Bool := true) :
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=

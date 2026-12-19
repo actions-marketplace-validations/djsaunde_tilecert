@@ -1717,13 +1717,13 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     (lines : Array String) (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (checkOverflow : Bool := false) : AmdKernelResult := Id.run do
+    (checkOverflow : Bool := true) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
   let (numSlow, accFp64, intDiv, fp16Devec, numWarns) := detectAmdNumericGuardrails name lines loopInfo.depths
-  let (ovFindings, ovBounds) : Array IsaOverflowFinding × Array VerifiedAddressBound :=
-    if checkOverflow then auditAmdAddressOverflowWithBounds lines fileTable constArgs else (#[], #[])
+  let (ovFindings, ovBounds, ovAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
+    if checkOverflow then auditAmdAddressOverflowFull lines fileTable constArgs else (#[], #[], [])
   let mut ovErrors : Array String := #[]
   let mut ovWarns : Array String := #[]
   for ov in ovFindings do
@@ -1743,6 +1743,7 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     hotFp16ScalarOps := fp16Devec,
     overflowFindings := ovFindings,
     verifiedAddressBounds := ovBounds,
+    verifiedAddrIr := ovAddrIr,
     errors := res0Raw.errors ++ ovErrors,
     warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }
@@ -2045,7 +2046,7 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
-    (checkOverflow : Bool := false) : Array AmdKernelResult × Nat :=
+    (checkOverflow : Bool := true) : Array AmdKernelResult × Nat :=
   let arch := archOpt.getD (detectAmdArch text)
   let lineArr := fastSplitLines text
   let fileTable := parseDwarfFileTable lineArr
@@ -2062,7 +2063,7 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
 def auditAmdAsmText (text : String) (archOpt : Option AmdGpuArch := none)
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (checkOverflow : Bool := false) : Array AmdKernelResult :=
+    (checkOverflow : Bool := true) : Array AmdKernelResult :=
   (auditAmdAsmTextFiltered text archOpt constArgs alignedArgs false checkOverflow).1
 
 
