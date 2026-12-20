@@ -223,10 +223,13 @@ structure AuditOpts where
   firstPartyOnly : Bool := false
   checkGlobal    : Bool := false
   checkOverflow  : Bool := true
+  lint           : Bool := false
   strictMode     : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
+  sarifOut       : Option String := none
   maxCertSites   : Nat := 32
+  threads        : Nat := 0
   baselinePath   : Option String := none
   constArgs      : List (String × Nat) := []
   alignedArgs    : List (String × Nat) := []
@@ -251,14 +254,21 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
     | "--check-global" :: tl => o := { o with checkGlobal := true }; rest := tl
     | "--check-overflow" :: tl => o := { o with checkOverflow := true }; rest := tl
     | "--no-check-overflow" :: tl => o := { o with checkOverflow := false }; rest := tl
+    | "--lint" :: tl => o := { o with lint := true }; rest := tl
+    | "--no-lint" :: tl => o := { o with lint := false }; rest := tl
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl
+    | "--sarif-out" :: v :: tl => o := { o with sarifOut := some v }; rest := tl
     | "--baseline" :: v :: tl => o := { o with baselinePath := some v }; rest := tl
     | "--max-cert-sites" :: v :: tl =>
         match v.toNat? with
         | some n => o := { o with maxCertSites := n }; rest := tl
         | none => return .error s!"invalid --max-cert-sites '{v}'"
+    | "--threads" :: v :: tl =>
+        match v.toNat? with
+        | some n => o := { o with threads := n }; rest := tl
+        | none => return .error s!"invalid --threads '{v}'"
     | "--max-sites" :: v :: tl =>
         if !allowPtxFlags then return .error "unknown flag '--max-sites'"
         match v.toNat? with
@@ -276,7 +286,8 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
         | _ => return .error s!"invalid --align-arg '{v}' (expected name:bytes)"
     | [tok] =>
         if tok == "--arch" || tok == "--assume" || tok == "--format" ||
-           tok == "--emit-cert" || tok == "--baseline" || tok == "--max-cert-sites" ||
+           tok == "--emit-cert" || tok == "--sarif-out" || tok == "--baseline" ||
+           tok == "--max-cert-sites" || tok == "--threads" ||
            (allowPtxFlags && (tok == "--max-sites" || tok == "--align-arg")) then
           return .error s!"missing argument for '{tok}'"
         else if tok != "-" && tok.startsWith "-" then

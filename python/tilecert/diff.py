@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
@@ -16,10 +17,11 @@ from tilecert.binaries import (
     _extract_sass_smem_ops,
     _unpack_binary,
 )
-from tilecert.lean_runner import _find_lean_cli, _lean_cli_missing_msg, _run_lean_audit
+from tilecert.lean_runner import _find_lean_cli, _lean_cli_missing_msg, _run_lean_audit, available_cpus
 from tilecert.render import _is_parametric_always_conflict
 from tilecert.toolchain import (
     _detect_ptx_arch,
+    _read_head,
     compile_cu_to_ptx,
     compile_hip_to_asm,
 )
@@ -480,6 +482,7 @@ def _audit_single_for_compare(
     first_party_only: bool = False,
     includes: Optional[List[str]] = None,
     defines: Optional[List[str]] = None,
+    threads: Optional[int] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not os.path.isfile(fpath):
         return None, f"file not found: {fpath}"
@@ -522,14 +525,14 @@ def _audit_single_for_compare(
         subcmd = "audit-ttgir"
     elif low.endswith(NVIDIA_BIN_EXTS) or ".so." in low or low.endswith(AMD_BIN_EXTS):
         jobs, err = _unpack_binary(fpath, tmpdir, 0 if tag == "before" else 1, arch)
-        if not low.endswith(AMD_BIN_EXTS):
-            sass_ops = _extract_sass_smem_ops(fpath)
         if err or not jobs:
             return None, err or f"no device IR found in binary {fpath}"
         subcmd, artifact, eff_arch = jobs[0]
+        if not low.endswith(AMD_BIN_EXTS) and subcmd != "audit-sass":
+            sass_ops = _extract_sass_smem_ops(fpath)
     elif low.endswith(".ptx"):
         if eff_arch == "auto":
-            eff_arch = _detect_ptx_arch(Path(fpath).read_text(errors="replace"))
+            eff_arch = _detect_ptx_arch(_read_head(fpath, 8192))
     else:
         return None, f"unsupported file type for diff: {fpath}"
 
@@ -539,6 +542,8 @@ def _audit_single_for_compare(
         suggest_fix=False, hot_only=False, strict=False,
         assumes=[], cert_path=None, want_sarif=False,
         first_party_only=first_party_only,
+        lint=True,
+        threads=threads,
     )
     if j_obj is None:
         return None, f"tilecert-lean exited {rc}: {stderr_txt}"
@@ -571,18 +576,26 @@ def cmd_diff(argv: List[str]) -> int:
         print(_lean_cli_missing_msg(), file=sys.stderr)
         return 2
 
+    diff_threads = max(1, available_cpus() // 2)
     with tempfile.TemporaryDirectory(prefix="tilecert_cmp_") as tmpdir:
-        b_doc, b_err = _audit_single_for_compare(
-            args.before, args.arch, lean_cli or "", tmpdir, "before",
-            first_party_only=args.first_party_only, includes=args.include, defines=args.define,
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fb = pool.submit(
+                _audit_single_for_compare,
+                args.before, args.arch, lean_cli or "", tmpdir, "before",
+                first_party_only=args.first_party_only, includes=args.include, defines=args.define,
+                threads=diff_threads,
+            )
+            fa = pool.submit(
+                _audit_single_for_compare,
+                args.after, args.arch, lean_cli or "", tmpdir, "after",
+                first_party_only=args.first_party_only, includes=args.include, defines=args.define,
+                threads=diff_threads,
+            )
+            b_doc, b_err = fb.result()
+            a_doc, a_err = fa.result()
         if b_doc is None:
             print(f"ERROR: {b_err}", file=sys.stderr)
             return 2
-        a_doc, a_err = _audit_single_for_compare(
-            args.after, args.arch, lean_cli or "", tmpdir, "after",
-            first_party_only=args.first_party_only, includes=args.include, defines=args.define,
-        )
         if a_doc is None:
             print(f"ERROR: {a_err}", file=sys.stderr)
             return 2

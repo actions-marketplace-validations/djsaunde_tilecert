@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +23,17 @@ def _resolve_repo_root() -> str:
 REPO_ROOT = _resolve_repo_root()
 BUNDLED_LEAN_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "tilecert-lean")
 LEAN_CLI = os.path.join(REPO_ROOT, ".lake", "build", "bin", "tilecert-lean")
+
+
+def available_cpus() -> int:
+    """Return usable CPU count respecting Linux affinity masks / cgroups (`taskset`, Docker, CI)."""
+    try:
+        aff = os.sched_getaffinity(0)
+        if aff:
+            return max(1, len(aff))
+    except (AttributeError, OSError):
+        pass
+    return max(1, os.cpu_count() or 4)
 
 
 def _is_executable_file(path: Optional[str]) -> bool:
@@ -102,6 +114,8 @@ def _run_lean_audit(
     first_party_only: bool = False,
     check_global: bool = False,
     check_overflow: bool = True,
+    lint: bool = False,
+    threads: Optional[int] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
     def build_flags(with_cert: bool) -> List[str]:
         fl: List[str] = [artifact_path]
@@ -117,29 +131,60 @@ def _run_lean_audit(
             fl.append("--check-global")
         if not check_overflow and subcmd in ("audit-ptx", "audit-sass", "audit-amdgpu", "audit-ttgir"):
             fl.append("--no-check-overflow")
+        if lint and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
+            fl.append("--lint")
         if strict and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--strict")
         if subcmd in ("audit-ptx", "audit-amdgpu"):
             for a in assumes:
                 fl += ["--assume", a]
+        if threads and threads > 0 and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
+            fl += ["--threads", str(threads)]
         if with_cert and cert_path:
             fl += ["--emit-cert", cert_path]
         return fl
 
-    r_json = subprocess.run([lean_cli, subcmd] + build_flags(True) + ["--json"], text=True, capture_output=True)
-    j_obj: Optional[Dict[str, Any]] = None
-    if r_json.stdout.strip().startswith("{"):
-        try:
-            j_obj = json.loads(r_json.stdout)
-        except json.JSONDecodeError:
-            j_obj = None
-
-    s_obj: Optional[Dict[str, Any]] = None
-    if want_sarif and j_obj is not None:
-        r_sarif = subprocess.run([lean_cli, subcmd] + build_flags(False) + ["--format", "sarif"], text=True, capture_output=True)
-        if r_sarif.stdout.strip().startswith("{"):
+    sarif_tmp: Optional[str] = None
+    if want_sarif:
+        fd, sarif_tmp = tempfile.mkstemp(prefix="tilecert_sarif_", suffix=".sarif")
+        os.close(fd)
+    try:
+        cmd = [lean_cli, subcmd] + build_flags(True) + ["--json"]
+        if sarif_tmp is not None:
+            cmd += ["--sarif-out", sarif_tmp]
+        r_json = subprocess.run(cmd, text=True, capture_output=True)
+        # Backward-compat fallback if an external older `tilecert-lean` rejects `--sarif-out`
+        used_single_pass = sarif_tmp is not None
+        if used_single_pass and r_json.returncode == 2 and "unknown flag '--sarif-out'" in r_json.stderr:
+            used_single_pass = False
+            r_json = subprocess.run([lean_cli, subcmd] + build_flags(True) + ["--json"], text=True, capture_output=True)
+        j_obj: Optional[Dict[str, Any]] = None
+        if r_json.stdout.strip().startswith("{"):
             try:
-                s_obj = json.loads(r_sarif.stdout)
+                j_obj = json.loads(r_json.stdout)
             except json.JSONDecodeError:
-                s_obj = None
-    return r_json.returncode, j_obj, s_obj, r_json.stderr.strip()
+                j_obj = None
+
+        s_obj: Optional[Dict[str, Any]] = None
+        if want_sarif and j_obj is not None:
+            if used_single_pass and sarif_tmp and os.path.isfile(sarif_tmp):
+                try:
+                    raw_s = Path(sarif_tmp).read_text(encoding="utf-8")
+                    if raw_s.strip().startswith("{"):
+                        s_obj = json.loads(raw_s)
+                except (OSError, json.JSONDecodeError):
+                    s_obj = None
+            else:
+                r_sarif = subprocess.run([lean_cli, subcmd] + build_flags(False) + ["--format", "sarif"], text=True, capture_output=True)
+                if r_sarif.stdout.strip().startswith("{"):
+                    try:
+                        s_obj = json.loads(r_sarif.stdout)
+                    except json.JSONDecodeError:
+                        s_obj = None
+        return r_json.returncode, j_obj, s_obj, r_json.stderr.strip()
+    finally:
+        if sarif_tmp:
+            try:
+                os.unlink(sarif_tmp)
+            except OSError:
+                pass
