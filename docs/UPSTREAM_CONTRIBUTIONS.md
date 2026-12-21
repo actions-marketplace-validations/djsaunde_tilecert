@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-18.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-21.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -13,10 +13,10 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Merged | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Merged | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
 | `triton-lang/triton` | [#13292](https://github.com/triton-lang/triton/pull/13292) | Merged | Use 32 effective LDS banks for `<=32-bit` ops on AMD CDNA4 (`gfx950`, `-80.0%` `SQ_LDS_BANK_CONFLICT` on `solve_tril`, 1.02x to 1.03x faster on MI350X) |
+| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Merged | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
-| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Approved | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `NVIDIA/TensorRT-LLM` | [#24178](https://github.com/NVIDIA/TensorRT-LLM/pull/24178) | Approved | Clamp SMEM swizzle width for `tileK=32`/`tileN=32` in Mamba2 `selectiveScan` (`bmmchunk.h`/`chunkscan.h`) to eliminate `ldmatrix` bank conflicts (1.02x to 1.19x faster on H100, bit-exact) |
 | `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Approved | Pad `ssm_conv_long_token_f32` SMEM row stride to odd with conflict-free store order (eliminates load & store bank conflicts, 1.18x faster on H100 at `d_conv=9`) |
 | `ROCm/rocm-libraries` | [#17951](https://github.com/ROCm/rocm-libraries/pull/17951) | Approved | Pad `BSRDIM == 32` row-major LDS stride (`ROW_STRIDE = 34`) in `rocsparse` `bsrxmvn_17_32` (`31-way -> 0` conflicts on `gfx950` FP64, `16-way -> 0` on `gfx942`/`gfx950` FP32, 0 extra VGPRs/instructions) |
@@ -37,6 +37,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `NVIDIA/nccl` | [#2715](https://github.com/NVIDIA/nccl/pull/2715) | Open | Decouple source 16B load alignment from destination store width in `reduceCopy` (when `!dstMultimem`) and enforce documented `UNROLL_PACKS <= 4` cap (9.64x faster on 2B-aligned BF16/FP16, 1.75x on 8B-aligned int64, 1.23x to 3.93x on non-16B-aligned 2D rows on 4x H100 NVLink) |
 | `NVIDIA/cutlass` | [#4054](https://github.com/NVIDIA/cutlass/pull/4054) | Open | Hoist blockwise scale out of `warp_mma_k` in `MmaMultistageBlockwise` and use 4-warp `WarpShape<32,64,128>` in `94_ada_fp8_blockwise` (3.81x to 5.01x faster on Ada L4, 25 -> 125.4 TFLOPS, 0 register spills vs 19.8M local sectors) |
 | `bitsandbytes-foundation/bitsandbytes` | [#2205](https://github.com/bitsandbytes-foundation/bitsandbytes/pull/2205) | Open | Replace `+8` SMEM padding with 16B-aligned XOR swizzle, vectorize B dequant stores to `uint4` (`STS.128`), and coalesce A loads in `gemm_4bit_sm80.cu` (1.15x to 1.40x faster on H100, -99.7% to -99.97% store bank conflicts, 6% to 11% less SMEM) |
+| `bitsandbytes-foundation/bitsandbytes` | [#2213](https://github.com/bitsandbytes-foundation/bitsandbytes/pull/2213) | Open | Use `int64_t` for `offset_B` and `absidx` in `kgemm_4bit_inference_naive` to prevent signed 32-bit index overflow on large quantized weights |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
