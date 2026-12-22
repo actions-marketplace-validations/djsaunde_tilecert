@@ -4,6 +4,7 @@
 import TileCert.Isa.NumericLint
 import TileCert.Isa.Sass.Cfg
 import TileCert.Isa.Sass.Overflow
+import TileCert.Isa.Sass.LoopWar
 
 namespace TileCert.Isa
 
@@ -134,11 +135,12 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       else if b == "MUFU" then stats := { stats with mufuOps := stats.mufuOps + 1 }
       else if b == "CALL" then stats := { stats with localCalls := stats.localCalls + 1 }
       else if b == "HMMA" || b == "QMMA" || b == "OMMA" || b == "IMMA" || b == "DMMA" ||
-              isSassWgmmaOp b || (isSassUmmaDescOp b && b != "UTCCP") then
+              b == "BMMA" || isSassWgmmaOp b || (isSassUmmaDescOp b && b != "UTCCP") then
         stats := { stats with mmaOps := stats.mmaOps + 1 }
       if (classifySassTmaOp op b).isSome then
         stats := { stats with tmaOps := stats.tmaOps + 1 }
-      if b == "LDTM" || b == "STTM" || b == "UTCCP" then
+      if b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" ||
+         b == "UTCCP" || b == "UTCSHIFT" then
         stats := { stats with tmemOps := stats.tmemOps + 1 }
 
       -- Audit TMA / bulk-copy SMEM alignment & architecture conformance
@@ -154,8 +156,9 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
           if !ds.ok then errorSites := errorSites + 1
           descSites := descSites.push ds
 
-      -- Audit Blackwell SM100 TMEM bounds (`LDTM`/`STTM`/`UTCCP`/`UTC*MMA`) & `STTM` -> `UTC*MMA` fence hazards
-      if b == "LDTM" || b == "STTM" || isSassUmmaDescOp b then
+      -- Audit Blackwell SM100 TMEM bounds (`LDTM`/`STTM`/`LDT`/`STT`/`UTCCP`/`UTC*MMA`) & `STTM` -> `UTC*MMA` fence hazards
+      if b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" ||
+         b == "UTCSHIFT" || isSassUmmaDescOp b then
         let tmss := auditSassTmemSites gpuArch? st ins
         for tms in tmss do
           if !tms.ok then errorSites := errorSites + 1
@@ -477,13 +480,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               let prev := gBursts.getD key #[]
               gBursts := gBursts.insert key (prev.push (off, bHot))
       -- Flush any burst whose base register (or 64-bit pair high register) is overwritten
-      if !isNonRegWriteOp b then
+      if !isNonRegWriteOp b && !isPredOnlyWriteOp b &&
+         b != "ISETP" && b != "UISETP" && b != "PLOP3" && b != "UPLOP3" then
         let offP := skipPredPrefix ins.operands 0
         if ins.operands.size > offP then
           if let some (.r dstIdx) := parseSassReg ins.operands[offP]! then
             let widthRegs : Nat :=
               if fastHasSub op ".128" then 4
-              else if fastHasSub op ".64" || fastHasSub op ".WIDE" || b == "CS2R" then 2
+              else if fastHasSub op ".64" || fastHasSub op ".WIDE" || b == "CS2R" || b == "MOV64IUR" then 2
               else 1
             let mut toFlush : Array (Bool × Nat × Nat × Array (Int × Bool)) := #[]
             let mut nextMap : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
@@ -592,13 +596,21 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     else
       warnings := warnings.push s!"{ov.kind.tag} pc=0x{toHexStr ov.pc}{loc}: {ov.detail}"
 
+  let loopWarFindings := auditSassLoopWarRaces blocks pcToBlk labelToPc hasTidY hasWarpId
+  for lw in loopWarFindings do
+    errorSites := errorSites + 1
+    let _ := lw
+  let barrierCertStatus :=
+    if loopWarFindings.isEmpty then "none" else "counterexample_proved"
+
   return {
     name, arch, totalInstrs := instrs.size,
     sites, parametricSites, globalSites,
     tmaSites, descSites, tmemSites, stats,
     conflictSites, unresolvedSites, errorSites, warnings,
     overflowFindings, verifiedAddressBounds, verifiedAddrIr,
-    addrIrCertStatus := ovRes.addrIrCertStatus
+    addrIrCertStatus := ovRes.addrIrCertStatus,
+    loopWarFindings, barrierCertStatus
   }
 
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump in parallel. -/

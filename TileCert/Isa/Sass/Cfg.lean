@@ -212,8 +212,8 @@ def analyzeTerminator (labelToPc : Std.HashMap String Nat) (ins : SassInstr) :
   if b == "EXIT" || b == "RET" then
     let cond? := ins.guard
     some (none, cond?.isSome, cond?, false)
-  else if b == "BRX" || b == "BRXU" then
-    -- Indirect switch jump table (`BRX R10 -0x6570` / `BRXU UR4 -0x1f0`).
+  else if b == "BRX" || b == "BRXU" || b == "JMX" || b == "JMXU" then
+    -- Indirect switch / uniform jump table (`BRX R10 ...` / `BRXU UR4 ...` / `JMX` / `JMXU`).
     let cond? := ins.guard
     some (none, cond?.isSome, cond?, true)
   else if b == "BRA" then
@@ -295,13 +295,14 @@ def buildSassBlocks (instrs : Array SassInstr) (labelToPc : Std.HashMap String N
     blocks := blocks.push cur
   return (blocks, pcToBlk)
 
-/-- Compute exact per-basic-block CFG natural-loop membership for SASS using dominator back-edges
-    (`h` dominates `u`), avoiding false positives from cold upward jumps to shared merge blocks. -/
-def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
-    (labelToPc : Std.HashMap String Nat := {}) : Array Bool := Id.run do
+/-- Compute CFG `(preds, succs, loopHdrs, bbDepth)` for SASS basic blocks using dominator back-edges. -/
+def computeSassLoopInfo (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
+    (labelToPc : Std.HashMap String Nat := {}) :
+    Array (Array Nat) × Array (Array Nat) × Std.HashMap Nat (Array Nat) × Array Nat := Id.run do
   let numBlks := blocks.size
-  if numBlks == 0 then return #[]
+  if numBlks == 0 then return (#[], #[], {}, #[])
   let mut succs : Array (Array Nat) := Array.replicate numBlks #[]
+  let mut preds : Array (Array Nat) := Array.replicate numBlks #[]
   for bi in [0:numBlks] do
     let blk := blocks[bi]!
     let mut s : Array Nat := #[]
@@ -316,8 +317,18 @@ def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.Hash
         if falls && bi + 1 < numBlks then
           if !s.contains (bi + 1) then s := s.push (bi + 1)
     succs := succs.set! bi s
-  let (_, _, bbDepth) := computeNaturalLoops succs
-  return bbDepth.map (· > 0)
+    for dst in s do
+      if dst < numBlks && !(preds[dst]!.contains bi) then
+        preds := preds.set! dst (preds[dst]!.push bi)
+  let (_, loopHdrs, bbDepth) := computeNaturalLoops succs
+  return (preds, succs, loopHdrs, bbDepth)
+
+/-- Compute exact per-basic-block CFG natural-loop membership for SASS using dominator back-edges
+    (`h` dominates `u`), avoiding false positives from cold upward jumps to shared merge blocks. -/
+def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
+    (labelToPc : Std.HashMap String Nat := {}) : Array Bool :=
+  let (_, _, _, bbDepth) := computeSassLoopInfo blocks pcToBlk labelToPc
+  bbDepth.map (· > 0)
 
 /-- Resolve a `SassVal` to concrete 32-lane addresses `(addrsU32, isUniformAddr)` when either
     concrete or uniform-coefficient affine (uniform constant-bank base offset). -/
@@ -504,6 +515,8 @@ def parseSassGpuArch (s : String) : Option GpuArch :=
   else if fastHasSub lo "sm_89" || lo == "sm89" then some .sm89
   else if fastHasSub lo "sm_90" || lo == "sm90" then some .sm90
   else if fastHasSub lo "sm_103" || lo == "sm103" then some .sm103
+  else if fastHasSub lo "sm_107" || lo == "sm107" then some .sm107
+  else if fastHasSub lo "sm_101" || fastHasSub lo "sm_110" || lo == "sm101" || lo == "sm110" then some .sm110
   else if fastHasSub lo "sm_100" || lo == "sm100" then some .sm100
   else if fastHasSub lo "sm_120" || fastHasSub lo "sm_121" || lo == "sm120" then some .sm120
   else none
@@ -540,17 +553,22 @@ def parseGdescUrIdx? (raw : String) : Option Nat := Id.run do
   | _ => none
 
 /-- Classify TMA / bulk-copy SASS ops into `(direction, smemOperandIdx)`.
-    Verified against CUTLASS SM90/SM100 & FlashMLA SASS:
+    Verified against CUTLASS SM90/SM100, FlashMLA, and `cudaexplorer/sass-isa` `rw_annotations.json`:
     - `UTMALDG.* [UR_smem], [UR_tmap], ...` -> `("load", 0)`
     - `UTMASTG.* [UR_smem], [UR_tmap]`      -> `("store", 0)`
+    - `UTMAREDG.* [UR_smem], [UR_tmap]`     -> `("store", 0)`
     - `UBLKCP.S.G [UR_smem], [UR_gmem], sz` -> `("load", 0)`
-    - `UBLKCP.G.S [UR_gmem], [UR_smem], sz` -> `("store", 1)` -/
+    - `UBLKCP.G.S [UR_gmem], [UR_smem], sz` -> `("store", 1)`
+    - `UBLKRED.G.S.* [UR_gmem], [UR_smem], sz` -> `("store", 1)` -/
 def classifySassTmaOp (opcode baseOp : String) : Option (String × Nat) :=
   if baseOp == "UTMALDG" then some ("load", 0)
-  else if baseOp == "UTMASTG" then some ("store", 0)
+  else if baseOp == "UTMASTG" || baseOp == "UTMAREDG" then some ("store", 0)
   else if baseOp == "UBLKCP" then
     if fastHasSub opcode ".S.G" then some ("load", 0)
     else if fastHasSub opcode ".G.S" then some ("store", 1)
+    else none
+  else if baseOp == "UBLKRED" then
+    if fastHasSub opcode ".G.S" then some ("store", 1)
     else none
   else none
 
@@ -604,8 +622,9 @@ def isSassWgmmaOp (baseOp : String) : Bool :=
 
 /-- Whether `baseOp` is a Blackwell `tcgen05` UMMA / `UTCCP` op consuming 64-bit `UMMA::SmemDescriptor`. -/
 def isSassUmmaDescOp (baseOp : String) : Bool :=
-  baseOp == "UTCHMMA" || baseOp == "UTCQMMA" || baseOp == "UTCOMMA" ||
-  baseOp == "UTCIMMA" || baseOp == "UTCDMMA" || baseOp == "UTCMMA" || baseOp == "UTCCP"
+  baseOp == "UTCHMMA" || baseOp == "UTCQMMA" || baseOp == "UTCMXQMMA" ||
+  baseOp == "UTCOMMA" || baseOp == "UTCIMMA" || baseOp == "UTCDMMA" ||
+  baseOp == "UTCMMA" || baseOp == "UTCCP"
 
 /-- Audit all `gdesc[UR<n>]` 64-bit matrix descriptors referenced by a Hopper WGMMA or Blackwell UMMA/UTCCP SASS op. -/
 def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
@@ -637,7 +656,7 @@ def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassI
       if isWgmma && !g.supportsWgmma then
         errs := errs.push s!"{ins.opcode} wgmma descriptor unsupported on {repr g} (requires Hopper sm_90a)"
       if isUmma && !g.supportsTcgen05 then
-        errs := errs.push s!"{ins.opcode} tcgen05 UMMA descriptor unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+        errs := errs.push s!"{ins.opcode} tcgen05 UMMA descriptor unsupported on {repr g} (requires Blackwell sm_100a/sm_103a/sm_110a)"
     let resMask := if isWgmma then wgmmaReservedMask64 else ummaReservedMask64
     let certMask := if isWgmma then wgmmaCertMask64 else ummaCertMask64
     let hiFull := hiKb.mask == 0xffffffff
@@ -737,9 +756,9 @@ def parseSassTmemSpec (opcode : String) : TmemShape × Nat × TmemPacking :=
 def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
     Array SassTmemSiteResult := Id.run do
   let b := ins.baseOp
-  let isLdtm := b == "LDTM"
-  let isSttm := b == "STTM"
-  let isUtccp := b == "UTCCP"
+  let isLdtm := b == "LDTM" || b == "LDT"
+  let isSttm := b == "STTM" || b == "STT"
+  let isUtccp := b == "UTCCP" || b == "UTCSHIFT"
   let isUtcMma := isSassUmmaDescOp b && !isUtccp
   if !isLdtm && !isSttm && !isUtccp && !isUtcMma then return #[]
   let kind :=
@@ -770,7 +789,7 @@ def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassI
     let mut errs : Array String := #[]
     if let some g := gpuArch? then
       if !g.supportsTcgen05 then
-        errs := errs.push s!"{ins.opcode} TMEM op unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+        errs := errs.push s!"{ins.opcode} TMEM op unsupported on {repr g} (requires Blackwell sm_100a/sm_103a/sm_110a)"
     let hazHere := waitHaz && !reportedHazard
     if hazHere then
       reportedHazard := true
