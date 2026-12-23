@@ -767,6 +767,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       if isCpAsync then cpAsyncAccessInfo op ins.srcs
       else (ptxAccessBytes op, ptxAccessWidth op)
     let activeLanes := popcount32 activeMask
+    let unresolvedGuard :=
+      hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs siteWarpIdx
+    let useCompacted :=
+      w.loadCompacts kind activeMask || (unresolvedGuard && w.canCompact kind)
     let laneLimit := min 32 (w.numPhases * w.lanesPerPhase)
     let inLp := if pcI < cfg.loopPcs.size then cfg.loopPcs[pcI]! else false
     let bbId := if pcI < cfg.pcToBb.size then cfg.pcToBb[pcI]! else 0
@@ -803,6 +807,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let mut ivStrides : List Nat := []
       let mut worstWay := 1
       let mut worstExcess := 0
+      let mut worstUncompWay := 1
       let mut misaligned := false
       let mut writeRace := false
 
@@ -836,9 +841,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   addrs := addrs.set! li a
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
-              let (_, mw, ex) := fastMaskedBankStatsArr kind w activeMask addrs
+              let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
+              if useCompacted && mw > 1 then
+                let (_, mwU, _) := fastMaskedBankStatsArrC kind w false activeMask addrs
+                if mwU > worstUncompWay then worstUncompWay := mwU
               if isSt && !writeRace then
                 if !fastCheckMaskedWarpByteWriteRaceFreeArr w activeMask addrs then
                   writeRace := true
@@ -876,9 +884,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 addrs := addrs.set! li a
                 if ab > 1 && !misaligned && (a % ab != 0) then
                   misaligned := true
-            let (_, mw, ex) := fastMaskedBankStatsArr kind w activeMask addrs
+            let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
             if mw > worstWay then worstWay := mw
             if ex > worstExcess then worstExcess := ex
+            if useCompacted && mw > 1 then
+              let (_, mwU, _) := fastMaskedBankStatsArrC kind w false activeMask addrs
+              if mwU > worstUncompWay then worstUncompWay := mwU
             if isSt && !writeRace then
               if !fastCheckMaskedWarpByteWriteRaceFreeArr w activeMask addrs then
                 writeRace := true
@@ -1115,6 +1126,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                     barrierTruncated := true
 
       let bcf := worstWay ≤ 1
+      let compTrig := useCompacted && !bcf && worstUncompWay ≤ 1
+      if compTrig then
+        if unresolvedGuard then
+          warnings := warnings.push s!"Sparse-mask LSU compaction hazard at pc={pcI} ({op}): unresolved predicate may trigger allQuadsLe2 phase merging (0 uncompacted conflicts, {worstWay}-way compacted)"
+        else
+          warnings := warnings.push s!"Sparse-mask LSU compaction conflict at pc={pcI} ({op}): 0 conflicts under fixed phases, {worstWay}-way conflict under allQuadsLe2 phase merging (mask=0x{toHexStr activeMask})"
       let addrs0 : Array Nat :=
         if hasExtraIv then mapLanes32 (fun l => expr.evalMulti l #[] 0)
         else mapLanes32 (fun l => expr.eval l 0 0 0)
@@ -1167,7 +1184,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         priorityScore := priorityScore,
         hasAlignedBase := hadAlignedBase,
         certExpr? := some expr,
-        kind := kind
+        kind := kind,
+        hasUnresolvedGuard := unresolvedGuard,
+        compactionTriggered := compTrig
       }
       break
     if !didSlice && parametricSites.size < 64 then

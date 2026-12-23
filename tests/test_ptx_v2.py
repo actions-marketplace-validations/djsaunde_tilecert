@@ -485,3 +485,188 @@ def test_sm100_tmem_nvcc_tid_alignment_mask_not_row_oob(tmp_path: Path):
     assert k["ok"] is True
     assert k["tmem_max_row_end"] == 32
     assert k["errors"] == []
+
+
+def test_hopper_unknown_pred_compaction_soundness(tmp_path: Path):
+    """Unresolved runtime predicate @%p1 on contiguous ld.shared.v4.u32 [lane*16] can trigger
+    Hopper allQuadsLe2 compaction (e.g. mask=0x11111111 -> 2 conflicts); native audit-ptx must
+    conservatively flag it while keeping unpredicated loads and predicated stores clean."""
+    pred_ld = tmp_path / "pred_ld_b128.ptx"
+    pred_ld.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_pred_ld(.param .u32 p_flag) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<12>;
+    .shared .align 128 .b8 smem[1024];
+    ld.param.u32 %r0, [p_flag];
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, %r0;
+    setp.eq.u32 %p1, %r2, 0;
+    shl.b32 %r3, %r1, 4;
+    mov.u32 %r4, smem;
+    add.u32 %r5, %r4, %r3;
+    @%p1 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+    ret;
+}
+"""
+    )
+    r_ld = _run_lean(["audit-ptx", str(pred_ld), "--arch", "sm_90a", "--json"])
+    k_ld = json.loads(r_ld.stdout)["kernels"][0]
+    assert k_ld["smem_sites_sliced"] == 1, k_ld
+    assert k_ld["smem_sites_bank_conflicts"] == 1, k_ld
+    assert k_ld["smem_site_reports"][0]["compaction_triggered"] is True, k_ld["smem_site_reports"][0]
+    assert k_ld["smem_site_reports"][0]["has_unresolved_guard"] is True, k_ld["smem_site_reports"][0]
+    assert any("allQuadsLe2" in w for w in k_ld["warnings"]), k_ld["warnings"]
+
+    # Unpredicated contiguous ld.shared.v4.u32 [lane*16] stays 100% clean:
+    unpred_ld = tmp_path / "unpred_ld_b128.ptx"
+    unpred_ld.write_text(pred_ld.read_text().replace("@%p1 ld.shared.v4.u32", "ld.shared.v4.u32"))
+    r_unpred = _run_lean(["audit-ptx", str(unpred_ld), "--arch", "sm_90a", "--json"])
+    k_unpred = json.loads(r_unpred.stdout)["kernels"][0]
+    assert k_unpred["smem_sites_sliced"] == 1, k_unpred
+    assert k_unpred["smem_sites_bank_conflicts"] == 0, k_unpred
+
+    # Unresolved predicated st.shared.v4.u32 [lane*16] stays clean (stores never compact):
+    pred_st = tmp_path / "pred_st_b128.ptx"
+    pred_st.write_text(
+        pred_ld.read_text().replace(
+            "@%p1 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];",
+            "@%p1 st.shared.v4.u32 [%r5], {%r0, %r1, %r2, %r3};",
+        )
+    )
+    r_st = _run_lean(["audit-ptx", str(pred_st), "--arch", "sm_90a", "--json"])
+    k_st = json.loads(r_st.stdout)["kernels"][0]
+    assert k_st["smem_sites_sliced"] == 1, k_st
+    assert k_st["smem_sites_bank_conflicts"] == 0, k_st
+
+
+def test_ptx_whole_cfg_cert_and_certified_rewrite_emission(tmp_path: Path):
+    """audit-ptx --emit-cert emits a kernel-checkable ptx_cfg_cert_theorem whole-CFG certificate
+    and --suggest-fix --emit-cert emits certified_swizzle_rewrite_sound."""
+    cfg_ptx = tmp_path / "multiblock_clean.ptx"
+    cfg_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_cfg_clean() {
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .shared .align 128 .b8 smem[1024];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    st.shared.u32 [%r2], %r1;
+    st.shared.u32 [%r2+128], %r1;
+    bar.sync 0;
+    setp.lt.u32 %p1, %r1, 16;
+    @%p1 bra $L_ALT;
+    ld.shared.u32 %r3, [%r2];
+    bra $L_JOIN;
+$L_ALT:
+    st.shared.u32 [%r2], %r1;
+$L_JOIN:
+    ld.shared.u32 %r4, [%r2+128];
+    ret;
+}
+"""
+    )
+    cert_cfg = tmp_path / "cfg_cert.lean"
+    r1 = _run_lean(["audit-ptx", str(cfg_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_cfg)])
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    txt1 = cert_cfg.read_text()
+    assert "ptx_cfg_cert_theorem" in txt1, txt1
+    chk1 = subprocess.run(
+        ["lake", "env", "lean", str(cert_cfg)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert chk1.returncode == 0, chk1.stdout + chk1.stderr
+
+    # Conflicting b128 strided load -> --suggest-fix --emit-cert emits certified_swizzle_rewrite_sound
+    bad_ptx = tmp_path / "bad_swizzle.ptx"
+    bad_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_bad_sw() {
+    .reg .b32 %r<8>;
+    .shared .align 128 .b8 smem[4096];
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, 7;
+    shl.b32 %r3, %r2, 7;
+    ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
+    ret;
+}
+"""
+    )
+    cert_fix = tmp_path / "fix_cert.lean"
+    _run_lean(
+        ["audit-ptx", str(bad_ptx), "--arch", "sm_90a", "--suggest-fix", "--emit-cert", str(cert_fix)]
+    )
+    txt2 = cert_fix.read_text()
+    assert "certified_swizzle_rewrite_sound" in txt2, txt2
+    chk2 = subprocess.run(
+        ["lake", "env", "lean", str(cert_fix)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert chk2.returncode == 0, chk2.stdout + chk2.stderr
+
+    # Fail-closed CFG lowering regression: overwriting an address register via ld.shared must
+    # invalidate the register rather than emitting a stale ptx_cfg_cert_theorem.
+    stale_ptx = tmp_path / "stale_ld_overwrite.ptx"
+    stale_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_stale_ld() {
+    .reg .b32 %r<4>;
+    .shared .align 128 .b8 smem[1024];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    ld.shared.u32 %r2, [%r2];
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+"""
+    )
+    cert_stale = tmp_path / "stale_cert.lean"
+    r_stale = _run_lean(["audit-ptx", str(stale_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_stale)])
+    assert r_stale.returncode == 0, r_stale.stdout + r_stale.stderr
+    txt_stale = cert_stale.read_text() if cert_stale.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in txt_stale, txt_stale
+
+    # Explicitly predicated compactable load under a divergent branch must ALSO widen to
+    # CompactedBankConflictFree and refuse to emit a bogus ptx_cfg_cert_theorem on 16*l!
+    div_pred_ptx = tmp_path / "div_pred_b128.ptx"
+    div_pred_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_div_pred(.param .u32 p_flag) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<10>;
+    .shared .align 128 .b8 smem[1024];
+    ld.param.u32 %r0, [p_flag];
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, %r0;
+    setp.eq.u32 %p1, %r2, 0;
+    mov.pred %p2, 1;
+    shl.b32 %r5, %r1, 4;
+    @!%p1 bra $L_SKIP;
+    @%p2 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+$L_SKIP:
+    ret;
+}
+"""
+    )
+    cert_div = tmp_path / "div_pred_cert.lean"
+    r_div = _run_lean(["audit-ptx", str(div_pred_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_div)])
+    assert r_div.returncode == 0, r_div.stdout + r_div.stderr
+    txt_div = cert_div.read_text() if cert_div.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in txt_div, txt_div
