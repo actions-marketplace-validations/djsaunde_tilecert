@@ -294,8 +294,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   let smemSyms := collectUsedSmemSyms k
   let predDecls := k.predDecls
   let hasCondBranch := computeHasDivergentCondBranch k
-  let entryHasPreds := !cfg.blocks[0]!.preds.isEmpty
-  let mut nonEntryWrittenRegs : Std.HashSet Nat := {}
+  let mut defCounts : Std.HashMap Nat Nat := {}
   let mut regIds : Std.HashMap String Nat := {}
   let mut predIds : Std.HashMap String Nat := {}
   let mut unknownBranchPredId? : Option Nat := none
@@ -549,14 +548,22 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
               let (dstId, r1) := internId regIds r
               regIds := r1
               insOut := insOut.push (.invalidate dstId)
-    if bbIdx > 0 || entryHasPreds then
-      for ci in insOut do
-        match ci with
-        | .mov d _ | .binOp _ d _ _ | .mad d _ _ _ | .lop3 d _ _ _ _ | .invalidate d =>
-            nonEntryWrittenRegs := nonEntryWrittenRegs.insert d
-        | _ => pure ()
+    for ci in insOut do
+      match ci with
+      | .mov d _ | .binOp _ d _ _ | .mad d _ _ _ | .lop3 d _ _ _ _ | .invalidate d =>
+          defCounts := defCounts.insert d (defCounts.getD d 0 + 1)
+      | _ => pure ()
     certBlocks := certBlocks.push { instrs := insOut.toList, succs := bb.succs.toList }
   if smemCount == 0 then return none
+  -- Count entry live-in register bindings (`baseRegId?` and `uniformRegIds`) as an initial definition
+  -- so overwriting a live-in uniform register on one branch of a divergent join marks it multi-def.
+  if let some bid := baseRegId? then
+    defCounts := defCounts.insert bid (defCounts.getD bid 0 + 1)
+  for uid in uniformRegIds do
+    defCounts := defCounts.insert uid (defCounts.getD uid 0 + 1)
+  let mut multiDefRegs : Std.HashSet Nat := {}
+  for (r, cnt) in defCounts.toList do
+    if cnt ≥ 2 then multiDefRegs := multiDefRegs.insert r
   let (prunedBlocks, liveRegs, livePreds) := pruneDeadCertCfg certBlocks.toList
   let prunedInstCount := prunedBlocks.foldl (fun acc b => acc + b.instrs.length) 0
   if prunedInstCount > 512 then return none
@@ -564,7 +571,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
     | some bid => if liveRegs.contains bid then some bid else none
     | none => none
   let liveUniformRegs := uniformRegIds.toList.filter (liveRegs.contains ·)
-  return some (prunedBlocks, liveRegs, livePreds, baseRegId'?, liveUniformRegs, smemCount, launchNote, hasCondBranch, nonEntryWrittenRegs)
+  return some (prunedBlocks, liveRegs, livePreds, baseRegId'?, liveUniformRegs, smemCount, launchNote, hasCondBranch, multiDefRegs)
 
 /-- Finite lattice join of two `AbsLaneVal 32` values (exact equality, `.aligned`, `.uniform`, or `.top`).
     When `disallowDivergentUniform = true` (a register modified outside an acyclic entry block in a

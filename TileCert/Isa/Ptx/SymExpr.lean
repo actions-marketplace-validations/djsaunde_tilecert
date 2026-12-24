@@ -964,7 +964,11 @@ def SymPtxExpr.detectStageMod? : SymPtxExpr → Option Nat
     `phi_*`, `div_join_*`, and unresolved register symbols `p_*`, which may differ across lanes. -/
 def SymPtxExpr.isGuaranteedLaneUniform : SymPtxExpr → Bool
   | .const _ | .argAligned _ _ => true
-  | .var nm => nm.startsWith "param_"
+  | .var nm =>
+      nm.startsWith "param_" ||
+      nm == "p_%ctaid.x" || nm == "p_%ctaid.y" || nm == "p_%ctaid.z" ||
+      nm == "p_%ntid.x"  || nm == "p_%ntid.y"  || nm == "p_%ntid.z"  ||
+      nm == "p_%nctaid.x" || nm == "p_%nctaid.y" || nm == "p_%nctaid.z"
   | .k2 | .iv _ | .stage _ => false
   | .bin _ a b => a.isGuaranteedLaneUniform && b.isGuaranteedLaneUniform
   | .unOp _ a => a.isGuaranteedLaneUniform
