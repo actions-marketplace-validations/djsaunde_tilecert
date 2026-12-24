@@ -254,22 +254,24 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   if cfg.blocks.isEmpty || cfg.blocks.size > 128 || k.insts.size > 4096 then
     return none
   -- Sound multi-warp `%tid.x` lowering:
-  -- * `.reqntid 32, *, *` or single-warp `.reqntid X, 1, 1` (`1 ≤ X < 32`): `%tid.x = %laneid`.
+  -- * `.reqntid 32, *, *`: `%tid.x = %laneid` (full 32-lane warp).
   -- * `.reqntid X, *, *` with `32 ∣ X` (`X ≥ 64`): `%tid.x = lane + 32 * warpX` (`.tidX`),
   --   universally quantified over all warps `warpX : UInt32`.
+  -- * Partial-warp `.reqntid X, *, *` (`X < 32`): REFUSE CFG emission (`return none`), because
+  --   nonexistent lanes `[X..31]` are inactive at runtime and can trigger Hopper sparse compaction!
   -- * Missing `.reqntid`: lowered to `.tidX` under explicit `32 ∣ blockDim.x` launch assumption.
   -- * Non-multiple-of-32 multi-warp `.reqntid`: `%tid.x` wraps mid-warp, so fail closed (`.unknown`).
-  let (tidXOp, launchNote) : (PtxCertOperand × String) :=
+  let (tidXOp, launchNote) : (PtxCertOperand × String) ←
     match k.ntidX? with
-    | some 32 => (.laneId, "reqntid.x=32 (exact laneId)")
+    | some 32 => pure (.laneId, "reqntid.x=32 (exact laneId)")
     | some nx =>
-        if nx > 0 && nx < 32 && k.ntidY?.getD 1 == 1 && k.ntidZ?.getD 1 == 1 then
-          (.laneId, s!"single-warp reqntid=({nx},1,1)")
-        else if nx > 0 && nx % 32 == 0 then
-          (.tidX, s!"multi-warp ∀ warpX (reqntid.x={nx})")
+        if nx < 32 then
+          return none
+        else if nx % 32 == 0 then
+          pure (.tidX, s!"multi-warp ∀ warpX (reqntid.x={nx})")
         else
-          (.unknown, s!"non-warp-aligned reqntid.x={nx} (fail-closed)")
-    | none => (.tidX, "multi-warp ∀ warpX (assumes 32 ∣ blockDim.x)")
+          pure (.unknown, s!"non-warp-aligned reqntid.x={nx} (fail-closed)")
+    | none => pure (.tidX, "multi-warp ∀ warpX (assumes 32 ∣ blockDim.x)")
   let smemSyms := collectUsedSmemSyms k
   let predDecls := k.predDecls
   let hasCondBranch := computeHasDivergentCondBranch k

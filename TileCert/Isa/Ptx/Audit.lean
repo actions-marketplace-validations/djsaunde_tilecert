@@ -617,9 +617,32 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             hasAnySmemStore := true
             break
 
+  let totalCtaThreads? : Option Nat :=
+    match lookupConstArg? constArgs "%ntid.x" with
+    | some nx =>
+        let ny := (lookupConstArg? constArgs "%ntid.y").getD (max 1 (k.ntidY?.getD 1))
+        let nz := (lookupConstArg? constArgs "%ntid.z").getD (max 1 (k.ntidZ?.getD 1))
+        if nx > 0 then some (min 1024 (nx * max 1 ny * max 1 nz)) else none
+    | none =>
+        match k.ntidX? with
+        | some nx =>
+            let ny := max 1 (k.ntidY?.getD 1)
+            let nz := max 1 (k.ntidZ?.getD 1)
+            if nx > 0 then some (min 1024 (nx * ny * nz)) else none
+        | none => k.maxThreadsPerCta?
+
+  let launchMaskForWarp (wi : Nat) : Nat :=
+    match totalCtaThreads? with
+    | some tot =>
+        let start := wi * 32
+        if start + 32 ≤ tot then fullWarpMask32
+        else if start < tot then (1 <<< (tot - start)) - 1
+        else 0
+    | none => fullWarpMask32
+
   let explicitWarpsX? : Option Nat :=
-    match ((lookupConstArg? constArgs "%ntid.x").orElse (fun _ => k.ntidX?)).orElse (fun _ => k.maxThreadsPerCta?) with
-    | some nx => if nx > 0 then some (max 1 (min 32 ((nx + 31) / 32))) else none
+    match totalCtaThreads? with
+    | some tot => if tot > 0 then some (max 1 (min 32 ((tot + 31) / 32))) else none
     | none => none
 
   let trackUninit : Bool :=
@@ -756,15 +779,20 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         seenStore := true
         unknownStoreSeen := true
       continue
-    -- Warp-specialization-aware active mask (with kernel-wide per-BB dominator cache):
+    -- Warp-specialization-aware active mask (with kernel-wide per-BB dominator cache
+    -- and exact partial-warp launch-mask intersection):
     let mut siteWarpIdx : Nat := 0
-    let (m0, bbc0) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs 0
+    let (m0Raw, bbc0) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs 0
     bbMaskCache := bbc0
-    let mut activeMask := m0
+    let mut activeMask := m0Raw &&& launchMaskForWarp 0
     if activeMask == 0 then
-      for wi in [1:16] do
-        let (mw, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+      let scanLim := explicitWarpsX?.getD 16
+      for wi in [1:scanLim] do
+        let lm := launchMaskForWarp wi
+        if lm == 0 then break
+        let (mwRaw, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
         bbMaskCache := bbcW
+        let mw := mwRaw &&& lm
         if mw != 0 then
           siteWarpIdx := wi
           activeMask := mw
@@ -910,19 +938,29 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if !fastCheckMaskedWarpByteWriteRaceFreeArr w activeMask addrs then
                 writeRace := true
 
-      -- Multi-warp `%tid.x` / `%warpid` soundness check: when a kernel is not proven single-warp
-      -- (`explicitWarpsX? != some 1`) and this site depends on `%tid.x` without `& 31` or on `%warpid`,
-      -- evaluate additional warps so warp-varying bank conflicts (e.g., `warp.ptx` under `.reqntid 64`)
-      -- cannot escape detection by only slicing Warp 0.
-      if (usesTidXWarp || usesMultiWarp || usesUnmaskedTidX) && explicitWarpsX? != some 1 then
+      -- Multi-warp `%tid.x` / `%tid.y` / `%warpid` / predicate-mask soundness check:
+      -- When a kernel has multiple warps (`explicitWarpsX? != some 1`) and either the address
+      -- or a guard/branch can vary across warps, evaluate all CTA warps (up to 32) with exact
+      -- launch-mask intersection so conflicts in later warps (e.g., warp 8 in `.reqntid 288`,
+      -- `row.ptx` `.reqntid 32,2,1`, or `distinct.ptx` warp-varying predicates) cannot escape.
+      let hasGuardOrBranch :=
+        ins.pred.isSome ||
+        !(dominatingPredExits k cfg pcI).isEmpty ||
+        (bbId < cfg.blocks.size && !(dominatingCondBranches k cfg bbId).isEmpty)
+      let is2d3dCta := k.ntidY?.getD 1 > 1 || k.ntidZ?.getD 1 > 1
+      if (usesTidXWarp || usesMultiWarp || usesUnmaskedTidX || hasGuardOrBranch || is2d3dCta) &&
+         explicitWarpsX? != some 1 then
         let checkWarps : Nat :=
           match explicitWarpsX? with
-          | some nw => min nw 8
+          | some nw => min nw 32
           | none    => if usesTidXWarp || usesMultiWarp then 4 else 2
         for wi in [0:checkWarps] do
           if wi == siteWarpIdx then continue
-          let (wMask, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+          let lmW := launchMaskForWarp wi
+          if lmW == 0 then continue
+          let (wMaskRaw, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
           bbMaskCache := bbcW
+          let wMask := wMaskRaw &&& lmW
           if wMask == 0 then continue
           let wUnres := hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs wi
           let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)

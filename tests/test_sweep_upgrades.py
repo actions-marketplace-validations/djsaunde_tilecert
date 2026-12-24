@@ -702,8 +702,12 @@ def test_ptx_real_flashinfer_blackwell_kda_umma():
     assert k["umma_descs_invalid"] == 0
     assert k["smem_sites_total"] == 127
     assert k["smem_sites_sliced"] == 126
-    assert k["smem_sites_verified_bcf"] == 125
-    assert k["smem_sites_bank_conflicts"] == 1
+    # 114 unconditionally BCF + 11 ld.shared.v4.b32 under unresolved conditional branches flagged by
+    # conservative CompactedBankConflictFree + 1 uncompacted st.shared.b32 conflict = 126 sliced
+    assert k["smem_sites_verified_bcf"] == 114
+    assert k["smem_sites_bank_conflicts"] == 12
+    comp_sites = [s for s in k["smem_site_reports"] if s.get("compaction_triggered")]
+    assert len(comp_sites) == 11
 
 
 def test_amdgpu_wave_specialization_exec_and_scc_probing(tmp_path: Path):

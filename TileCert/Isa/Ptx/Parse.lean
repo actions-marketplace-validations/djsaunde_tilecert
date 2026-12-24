@@ -11,7 +11,77 @@ open TileCert.Hardware
 
 @[inline] def trimS (s : String) : String := trimStr s
 @[inline] def hasSub (s sub : String) : Bool := fastHasSub s sub
-@[inline] def parseIntConst? (s : String) : Option Int := parseIntHexDec? s
+
+/-- Parse an unsigned NVPTX integer literal per NVIDIA PTX ISA §4.5.1:
+    - `0x`/`0X` hexadecimal
+    - `0b`/`0B` binary
+    - leading `0` followed by octal digits `0..7` (e.g., `0100` = `64`; `08`/`09` rejected)
+    - decimal (`0` or `[1-9][0-9]*`)
+    with optional unsigned `U`/`u` suffix. -/
+def parsePtxNat? (s : String) : Option Nat := Id.run do
+  let n := s.utf8ByteSize
+  let mut b := 0
+  let mut e := n
+  while b < e && isAsciiWs (fastByteAt s b) do b := b + 1
+  while e > b && isAsciiWs (fastByteAt s (e - 1)) do e := e - 1
+  if b ≥ e then return none
+  -- Optional trailing `U`/`u` unsigned suffix (PTX ISA §4.5.1)
+  if e > b + 1 && (fastByteAt s (e - 1) == 85 || fastByteAt s (e - 1) == 117) then
+    e := e - 1
+  if b + 2 ≤ e && fastByteAt s b == 48 &&
+     (fastByteAt s (b + 1) == 120 || fastByteAt s (b + 1) == 88) then
+    let mut i := b + 2
+    if i ≥ e then return none
+    let mut acc : Nat := 0
+    while i < e do
+      let some d := hexDigitVal? (fastByteAt s i) | return none
+      acc := acc * 16 + d
+      i := i + 1
+    return some acc
+  else if b + 2 ≤ e && fastByteAt s b == 48 &&
+          (fastByteAt s (b + 1) == 98 || fastByteAt s (b + 1) == 66) then
+    let mut i := b + 2
+    if i ≥ e then return none
+    let mut acc : Nat := 0
+    while i < e do
+      let ch := fastByteAt s i
+      if ch == 48 then acc := acc * 2
+      else if ch == 49 then acc := acc * 2 + 1
+      else return none
+      i := i + 1
+    return some acc
+  else if b + 1 < e && fastByteAt s b == 48 then
+    -- Octal literal `0[0-7]+`
+    let mut i := b + 1
+    let mut acc : Nat := 0
+    while i < e do
+      let ch := fastByteAt s i
+      if 48 ≤ ch && ch ≤ 55 then
+        acc := acc * 8 + (ch - 48).toNat
+        i := i + 1
+      else return none
+    return some acc
+  else
+    let mut i := b
+    let mut acc : Nat := 0
+    while i < e do
+      let ch := fastByteAt s i
+      if 48 ≤ ch && ch ≤ 57 then
+        acc := acc * 10 + (ch - 48).toNat
+        i := i + 1
+      else return none
+    return some acc
+
+/-- Parse a signed NVPTX integer literal (supporting hex, binary, octal, and decimal). -/
+def parseIntConst? (s : String) : Option Int :=
+  let t := trimStr s
+  if t.isEmpty then none
+  else if fastByteAt t 0 == 45 then
+    (parsePtxNat? (fastSlice t 1 t.utf8ByteSize)).map (fun n => -(Int.ofNat n))
+  else if fastByteAt t 0 == 43 then
+    (parsePtxNat? (fastSlice t 1 t.utf8ByteSize)).map Int.ofNat
+  else
+    (parsePtxNat? t).map Int.ofNat
 @[inline] def splitFirstWsPtx (s : String) : (String × String) := fastSplitFirstWs s
 @[inline] def splitPtxOperands (s : String) : List String := (splitDelimitedOps s 123 125 91 93).toList
 
@@ -413,6 +483,89 @@ def resolvePtxLabel? (k : ParsedPtxKernel) (fromPc : Nat) (lbl : String) : Optio
   else
     k.labels[lbl]?
 
+private def parseRegDeclEntries (stmt : String) : Array (String × Bool) := Id.run do
+  let mut out : Array (String × Bool) := #[]
+  let cleaned := stmt.replace ";" " " |>.replace "," " "
+  for tok in cleaned.splitOn " " do
+    let t := trimS tok
+    if t.startsWith "%" then
+      if hasSub t "<" then
+        let base := (t.splitOn "<").headD t
+        if !base.isEmpty then out := out.push (base, true)
+      else if hasSub t "[" then
+        let base := (t.splitOn "[").headD t
+        if !base.isEmpty then out := out.push (base, false)
+      else
+        out := out.push (t, false)
+  return out
+
+private def rewriteSingleScopedReg (regScopes : Array (Std.HashMap String (String × Bool)))
+    (ident : String) : String := Id.run do
+  if !ident.startsWith "%" then return ident
+  -- Precompute stripped trailing-digit base for parameterized `%r<N>` declarations
+  let n := ident.utf8ByteSize
+  let mut dStart := n
+  while dStart > 1 do
+    let b := fastByteAt ident (dStart - 1)
+    if 48 ≤ b && b ≤ 57 then dStart := dStart - 1 else break
+  let hasDigits := dStart < n
+  let digitBase := if hasDigits then fastSlice ident 0 dStart else ""
+  let digitSuffix := if hasDigits then fastSlice ident dStart n else ""
+  let mut idx := regScopes.size
+  while idx > 1 do
+    idx := idx - 1
+    let m := regScopes[idx]!
+    if let some (renamed, false) := m[ident]? then
+      return renamed
+    if hasDigits then
+      if let some (renamedBase, true) := m[digitBase]? then
+        return renamedBase ++ digitSuffix
+  return ident
+
+private def rewriteScopedRegTok (regScopes : Array (Std.HashMap String (String × Bool)))
+    (tok0 : String) : String := Id.run do
+  let t := trimS tok0
+  if t.isEmpty then return tok0
+  if t.startsWith "@!" then
+    return "@!" ++ rewriteSingleScopedReg regScopes (fastSlice t 2 t.utf8ByteSize)
+  if t.startsWith "@" then
+    return "@" ++ rewriteSingleScopedReg regScopes (fastSlice t 1 t.utf8ByteSize)
+  if t.startsWith "[" && t.endsWith "]" then
+    let inner := trimS (fastSlice t 1 (t.utf8ByteSize - 1))
+    -- Handle `[%reg+off]` or `[%reg-off]` or `[%reg]`
+    let mut splitIdx? : Option Nat := none
+    for i in [1:inner.utf8ByteSize] do
+      let b := fastByteAt inner i
+      if b == 43 || b == 45 then
+        splitIdx? := some i
+        break
+    match splitIdx? with
+    | some si =>
+        let base := trimS (fastSlice inner 0 si)
+        let rest := fastSlice inner si inner.utf8ByteSize
+        return "[" ++ rewriteSingleScopedReg regScopes base ++ rest ++ "]"
+    | none =>
+        return "[" ++ rewriteSingleScopedReg regScopes inner ++ "]"
+  if t.startsWith "{" && t.endsWith "}" then
+    let inner := fastSlice t 1 (t.utf8ByteSize - 1)
+    let parts := (inner.splitOn ",").map (fun e => rewriteSingleScopedReg regScopes (trimS e))
+    return "{" ++ String.intercalate "," parts ++ "}"
+  if t.contains '|' then
+    let parts := (t.splitOn "|").map (fun e => rewriteSingleScopedReg regScopes (trimS e))
+    return String.intercalate "|" parts
+  return rewriteSingleScopedReg regScopes t
+
+private def hasTrailingStmtAfterSemi (s : String) : Bool := Id.run do
+  let n := s.utf8ByteSize
+  let mut sawSemi := false
+  for i in [0:n] do
+    let b := fastByteAt s i
+    if !sawSemi then
+      if b == 59 then sawSemi := true
+    else
+      if !isAsciiWs b then return true
+  return false
+
 def parsePtxKernelBody (name : String) (rawLines : Array String)
     (globalSmem : Std.HashMap String PtxSmemDecl)
     (fileTable0 : Std.HashMap Nat String := {}) : ParsedPtxKernel := Id.run do
@@ -420,6 +573,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut labels : Std.HashMap String Nat := {}
   let mut scopedLabels : Std.HashMap (Nat × String) Nat := {}
   let mut scopeStack : Array Nat := #[0]
+  let mut regScopes : Array (Std.HashMap String (String × Bool)) := #[{}]
+  let mut hasInnerRegRenames : Nat := 0
   let mut nextScopeId : Nat := 1
   let mut smemDecls : Std.HashMap String PtxSmemDecl := {}
   let mut nextOff : Nat := 0
@@ -450,29 +605,28 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     if stripped.isEmpty then continue
     if stripped == "{" then
       scopeStack := scopeStack.push nextScopeId
+      regScopes := regScopes.push {}
       nextScopeId := nextScopeId + 1
       continue
     if stripped == "}" then
-      if scopeStack.size > 1 then scopeStack := scopeStack.pop
+      if scopeStack.size > 1 then
+        scopeStack := scopeStack.pop
+        if let some topM := regScopes.back? then
+          if !topM.isEmpty && hasInnerRegRenames > 0 then hasInnerRegRenames := hasInnerRegRenames - 1
+        regScopes := regScopes.pop
       continue
-    -- Fast skip for `.reg`/`.param`/`.local`/`.pragma`/`.align` declarations (huge in mega-PTX)
+    -- Fast skip for single-statement top-level `.reg`/`.param`/`.local`/`.pragma` declarations ONLY
+    -- when no trailing statement follows `;` and we are at top scope (curScope == 0).
+    let topScope := scopeStack.back?.getD 0
     if fastByteAt stripped 0 == 46 && !fastHasSub stripped ";" then
       let b1 := fastByteAt stripped 1
       if b1 != 108 && b1 != 102 && b1 != 115 && b1 != 101 && b1 != 118 && b1 != 119 && b1 != 99 &&
          b1 != 114 && b1 != 109 then
         continue
-    if fastByteAt stripped 0 == 46 then
+    if topScope == 0 && fastByteAt stripped 0 == 46 && !hasTrailingStmtAfterSemi stripped then
       if stripped.startsWith ".reg" && fastHasSub stripped ".pred" then
-        let cleaned := stripped.replace ";" " " |>.replace "," " "
-        for tok in cleaned.splitOn " " do
-          let t := trimS tok
-          if t.startsWith "%" then
-            let base :=
-              match t.splitOn "<" with
-              | h :: _ => match h.splitOn "[" with | hb :: _ => hb | [] => h
-              | [] => t
-            if !base.isEmpty && !predDecls.contains base then
-              predDecls := predDecls.push base
+        for (base, _) in parseRegDeclEntries stripped do
+          if !predDecls.contains base then predDecls := predDecls.push base
       if stripped.startsWith ".reg" || stripped.startsWith ".param" ||
          stripped.startsWith ".local" || stripped.startsWith ".pragma" then
         if !fastHasSub stripped "{" && !fastHasSub stripped "}" then
@@ -480,6 +634,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     let mut popAfter := false
     if stripped.startsWith "{" && !(trimS (fastSlice stripped 1 stripped.utf8ByteSize)).startsWith "%" then
       scopeStack := scopeStack.push nextScopeId
+      regScopes := regScopes.push {}
       nextScopeId := nextScopeId + 1
       stripped := trimS (fastSlice stripped 1 stripped.utf8ByteSize)
     if stripped.endsWith "}" then
@@ -505,6 +660,25 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           stmt := rest
           if stmt.isEmpty then continue
         if fastByteAt stmt 0 == 46 then
+          if stmt.startsWith ".reg" then
+            let isPred := fastHasSub stmt ".pred"
+            let entries := parseRegDeclEntries stmt
+            if curScope > 0 && !entries.isEmpty then
+              let topIdx := regScopes.size - 1
+              let wasEmpty := regScopes[topIdx]!.isEmpty
+              let mut topM := regScopes[topIdx]!
+              for (base, isRange) in entries do
+                let scopedName := s!"{base}__sc{curScope}"
+                topM := topM.insert base (scopedName, isRange)
+                if isPred && !predDecls.contains scopedName then
+                  predDecls := predDecls.push scopedName
+              regScopes := regScopes.set! topIdx topM
+              if wasEmpty && !topM.isEmpty then
+                hasInnerRegRenames := hasInnerRegRenames + 1
+            else if isPred then
+              for (base, _) in entries do
+                if !predDecls.contains base then predDecls := predDecls.push base
+            continue
           if stmt.startsWith ".reqntid" || stmt.startsWith ".maxntid" then
             if let some (isReq, nx, ny, nz) := parsePtxNtidDirective? stmt then
               let total := min 1024 (max 1 (nx * max 1 ny * max 1 nz))
@@ -567,10 +741,14 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           return (fastSlice s 0 i, fastTrimSlice s i n)
         let (op, tail) := splitOpcodeAndTail stmt
         if op.isEmpty then continue
-        let ops := (splitPtxOperands tail).toArray
+        let opsRaw := (splitPtxOperands tail).toArray
+        let (predFin, ops) :=
+          if hasInnerRegRenames > 0 then
+            (pred?.map (rewriteScopedRegTok regScopes), opsRaw.map (rewriteScopedRegTok regScopes))
+          else (pred?, opsRaw)
         if isNoDstOpcode op then
           insts := insts.push {
-            opcode := op, dst := none, srcs := ops, pred := pred?,
+            opcode := op, dst := none, srcs := ops, pred := predFin,
             isLabel := false, label := "", raw := stmt,
             sourceFile := curFile?, sourceLine := curLine?, scopeId := curScope
           }
@@ -578,12 +756,15 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           let dst := ops[0]?
           let srcs := if ops.size > 1 then ops.extract 1 ops.size else #[]
           insts := insts.push {
-            opcode := op, dst := dst, srcs := srcs, pred := pred?,
+            opcode := op, dst := dst, srcs := srcs, pred := predFin,
             isLabel := false, label := "", raw := stmt,
             sourceFile := curFile?, sourceLine := curLine?, scopeId := curScope
           }
     if popAfter && scopeStack.size > 1 then
       scopeStack := scopeStack.pop
+      if let some topM := regScopes.back? then
+        if !topM.isEmpty && hasInnerRegRenames > 0 then hasInnerRegRenames := hasInnerRegRenames - 1
+      regScopes := regScopes.pop
 
   -- Include module-scope static `.shared` declarations referenced by this kernel
   for (gnm, gd) in globalSmem.toList do

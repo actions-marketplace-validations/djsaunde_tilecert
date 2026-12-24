@@ -81,7 +81,8 @@ instance : Inhabited PtxSiteResult where
 /-- Total shared-memory wavefronts for one warp execution of this site (`active base phases + excess conflict wavefronts`),
     accounting for both sparse-mask empty-phase skipping and Hopper/Ada/Blackwell quad compaction. -/
 def PtxSiteResult.totalWavefronts (s : PtxSiteResult) : Nat :=
-  let compacts := s.accessWidth.loadCompacts s.kind s.activeMask
+  let compacts := s.accessWidth.loadCompacts s.kind s.activeMask ||
+    (s.hasUnresolvedGuard && s.accessWidth.canCompact s.kind)
   let nPh := s.accessWidth.phaseCount compacts
   let lpp := s.accessWidth.phaseLanes compacts
   let basePh := (List.range nPh).foldl (fun acc p =>
