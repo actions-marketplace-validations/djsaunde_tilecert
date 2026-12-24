@@ -2396,4 +2396,516 @@ theorem maskedBankConflictFree_affineList_of_check (kind : AccessKind) (w : Acce
           exact ih (fun l => addr l + (k % p) * s)
             (hchk (k % p) (List.mem_range.mpr (Nat.mod_lt k hp))) kt
 
+/-! ### Quantitative Refinement Theorems (`maxWay`, `excessReplays`, and `totalWavefronts`) -/
+
+/-- Pure declarative deduplication on `List Nat`. -/
+def dedupList : List Nat → List Nat
+  | [] => []
+  | x :: xs => if x ∈ xs then dedupList xs else x :: dedupList xs
+
+theorem mem_dedupList (xs : List Nat) (a : Nat) : a ∈ dedupList xs ↔ a ∈ xs := by
+  induction xs with
+  | nil => simp [dedupList]
+  | cons x tl ih =>
+      unfold dedupList
+      by_cases hx : x ∈ tl
+      · simp only [hx, ite_true, ih, List.mem_cons]
+        constructor
+        · exact Or.inr
+        · rintro (rfl | h); exact hx; exact h
+      · simp only [hx, ite_false, List.mem_cons, ih]
+
+theorem nodup_dedupList (xs : List Nat) : (dedupList xs).Nodup := by
+  induction xs with
+  | nil => exact List.nodup_nil
+  | cons x tl ih =>
+      unfold dedupList
+      by_cases hx : x ∈ tl
+      · simp only [hx, ite_true]; exact ih
+      · simp only [hx, ite_false, List.nodup_cons]
+        exact ⟨fun hm => hx ((mem_dedupList tl x).mp hm), ih⟩
+
+private theorem length_filter_ne_of_nodup_mem (a : Nat) (l : List Nat)
+    (hnd : l.Nodup) (hm : a ∈ l) :
+    (l.filter (· != a)).length + 1 = l.length := by
+  induction l with
+  | nil => cases hm
+  | cons x tl ih =>
+      rw [List.nodup_cons] at hnd
+      rw [List.filter_cons]
+      rcases List.mem_cons.mp hm with rfl | htl
+      · have hflt : tl.filter (· != a) = tl := by
+          apply List.filter_eq_self.mpr
+          intro y hy
+          simp only [bne_iff_ne]
+          intro hya; subst hya; exact hnd.1 hy
+        simp [hflt]
+      · have hne : (x != a) = true := by
+          simp only [bne_iff_ne]
+          intro hxa; subst hxa; exact hnd.1 htl
+        simp only [hne, ite_true, List.length_cons]
+        have := ih hnd.2 htl
+        omega
+
+theorem nodup_length_eq_of_mem_iff : ∀ (l1 l2 : List Nat),
+    l1.Nodup → l2.Nodup → (∀ x, x ∈ l1 ↔ x ∈ l2) → l1.length = l2.length
+  | [], l2, _, _, hmem => by
+      cases l2 with
+      | nil => rfl
+      | cons b _ => exfalso; exact (List.not_mem_nil ((hmem b).mpr List.mem_cons_self))
+  | a :: tl, l2, hnd1, hnd2, hmem => by
+      rw [List.nodup_cons] at hnd1
+      have ha2 : a ∈ l2 := (hmem a).mp List.mem_cons_self
+      let l2' := l2.filter (· != a)
+      have hnd2' : l2'.Nodup := hnd2.filter _
+      have hmem' : ∀ x, x ∈ tl ↔ x ∈ l2' := by
+        intro x
+        simp only [l2', List.mem_filter, bne_iff_ne]
+        constructor
+        · intro hx
+          refine ⟨(hmem x).mp (List.mem_cons_of_mem _ hx), ?_⟩
+          intro hxa; subst hxa; exact hnd1.1 hx
+        · rintro ⟨hx2, hne⟩
+          rcases List.mem_cons.mp ((hmem x).mpr hx2) with rfl | htl
+          · exact False.elim (hne rfl)
+          · exact htl
+      have hih := nodup_length_eq_of_mem_iff tl l2' hnd1.2 hnd2' hmem'
+      have hlen : l2'.length + 1 = l2.length := length_filter_ne_of_nodup_mem a l2 hnd2 ha2
+      simp only [List.length_cons]
+      omega
+
+/-- Declarative list of distinct 32-bit words hitting bank `b` in `entries`. -/
+def specBankWords {nBanks : Nat} (entries : List (Fin nBanks × Nat)) (b : Fin nBanks) : List Nat :=
+  dedupList ((entries.filter (fun e => e.1 == b)).map Prod.snd)
+
+/-- Declarative distinct-word multiplicity at bank `b` (for loads and stores). -/
+def specBankDistinctCount {nBanks : Nat} (entries : List (Fin nBanks × Nat)) (b : Fin nBanks) : Nat :=
+  (specBankWords entries b).length
+
+/-- Declarative raw hit multiplicity at bank `b` (for atomics, where same-word hits serialize). -/
+def specBankRawCount {nBanks : Nat} (banks : List (Fin nBanks)) (b : Fin nBanks) : Nat :=
+  banks.count b
+
+/-- Declarative maximum degree across all `nBanks` banks, floored at 1. -/
+def specMaxOverBanks (nBanks : Nat) (deg : Fin nBanks → Nat) : Nat :=
+  (List.finRange nBanks).foldl (fun acc b => max acc (deg b)) 1
+
+theorem foldl_max_le_iff {α : Type} (f : α → Nat) (xs : List α) (init M : Nat) :
+    xs.foldl (fun acc a => max acc (f a)) init ≤ M ↔ init ≤ M ∧ ∀ x ∈ xs, f x ≤ M := by
+  induction xs generalizing init with
+  | nil => simp
+  | cons x tl ih =>
+      simp only [List.foldl, ih, Nat.max_le, List.mem_cons, forall_eq_or_imp]
+      exact and_assoc
+
+theorem specMaxOverBanks_le_iff (nBanks : Nat) (deg : Fin nBanks → Nat) (M : Nat) :
+    specMaxOverBanks nBanks deg ≤ M ↔ 1 ≤ M ∧ ∀ b : Fin nBanks, deg b ≤ M := by
+  unfold specMaxOverBanks
+  rw [foldl_max_le_iff]
+  simp only [List.mem_finRange, forall_const]
+
+theorem nat_eq_of_le_iff {a b : Nat} (h : ∀ M, a ≤ M ↔ b ≤ M) : a = b :=
+  Nat.le_antisymm ((h b).mpr (Nat.le_refl b)) ((h a).mp (Nat.le_refl a))
+
+theorem mem_specBankWords {nBanks : Nat} (entries : List (Fin nBanks × Nat))
+    (b : Fin nBanks) (wa : Nat) :
+    wa ∈ specBankWords entries b ↔ (b, wa) ∈ entries := by
+  unfold specBankWords
+  rw [mem_dedupList, List.mem_map]
+  constructor
+  · rintro ⟨⟨bk, w⟩, hm, rfl⟩
+    rw [List.mem_filter] at hm
+    have hbk : bk = b := beq_iff_eq.mp hm.2
+    subst hbk
+    exact hm.1
+  · intro hm
+    exact ⟨(b, wa), List.mem_filter.mpr ⟨hm, beq_self_eq_true b⟩, rfl⟩
+
+private theorem phaseLoadFold_quant_inv {nBanks : Nat} :
+    ∀ (rest seen : List (Fin nBanks × Nat)) (buckets : Vector (List Nat) nBanks) (pm : Nat),
+      (∀ bk : Fin nBanks, (buckets[bk.val]).Nodup) →
+      (∀ bk : Fin nBanks, ∀ wa, wa ∈ buckets[bk.val] ↔ (bk, wa) ∈ seen) →
+      pm = specMaxOverBanks nBanks (fun bk => (buckets[bk.val]).length) →
+      (rest.foldl phaseLoadStep (buckets, pm)).2 =
+        specMaxOverBanks nBanks (specBankDistinctCount (rest ++ seen)) := by
+  intro rest
+  induction rest with
+  | nil =>
+      intro seen buckets pm hnd hmem hpm
+      dsimp only [List.foldl, List.nil_append]
+      rw [hpm]
+      apply nat_eq_of_le_iff
+      intro M
+      rw [specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+      have hlen : ∀ bk : Fin nBanks, (buckets[bk.val]).length = specBankDistinctCount seen bk := by
+        intro bk
+        exact nodup_length_eq_of_mem_iff (buckets[bk.val]) (specBankWords seen bk)
+          (hnd bk) (nodup_dedupList _)
+          (fun wa => (hmem bk wa).trans (mem_specBankWords seen bk wa).symm)
+      simp only [hlen]
+  | cons e tl ih =>
+      intro seen buckets pm hnd hmem hpm
+      dsimp only [List.foldl, phaseLoadStep]
+      by_cases hc : (buckets[e.1.val]).contains e.2 = true
+      · simp only [hc, ite_true]
+        have heIn : e ∈ seen := (hmem e.1 e.2).mp (List.contains_iff_mem.mp hc)
+        rw [ih seen buckets pm hnd hmem hpm]
+        apply nat_eq_of_le_iff
+        intro M
+        rw [specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+        have hlen : ∀ bk : Fin nBanks,
+            specBankDistinctCount (tl ++ seen) bk = specBankDistinctCount ((e :: tl) ++ seen) bk := by
+          intro bk
+          apply nodup_length_eq_of_mem_iff _ _ (nodup_dedupList _) (nodup_dedupList _)
+          intro wa
+          change wa ∈ specBankWords (tl ++ seen) bk ↔ wa ∈ specBankWords ((e :: tl) ++ seen) bk
+          rw [mem_specBankWords, mem_specBankWords]
+          constructor
+          · exact List.mem_cons_of_mem _
+          · intro hm
+            rcases List.mem_cons.mp hm with heq | htl
+            · subst heq; exact List.mem_append_right _ heIn
+            · exact htl
+        simp only [hlen]
+      · simp only [hc, Bool.false_eq_true, ite_false]
+        have heNotCur : e.2 ∉ buckets[e.1.val] := fun hm => hc (List.contains_iff_mem.mpr hm)
+        let cur := buckets[e.1.val]
+        let buckets' := buckets.set e.1.val (e.2 :: cur) e.1.isLt
+        let pm' := max pm (e.2 :: cur).length
+        have hnd' : ∀ bk : Fin nBanks, (buckets'[bk.val]).Nodup := by
+          intro bk
+          by_cases hbk : bk = e.1
+          · rw [hbk]
+            change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[e.1.val].Nodup
+            rw [Vector.getElem_set_self, List.nodup_cons]
+            exact ⟨heNotCur, hnd e.1⟩
+          · have hne : e.1.val ≠ bk.val := fun hv => hbk (Fin.ext hv.symm)
+            change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[bk.val].Nodup
+            rw [Vector.getElem_set_ne e.1.isLt bk.isLt hne]
+            exact hnd bk
+        have hmem' : ∀ bk : Fin nBanks, ∀ wa, wa ∈ buckets'[bk.val] ↔ (bk, wa) ∈ e :: seen := by
+          intro bk wa
+          by_cases hbk : bk = e.1
+          · rw [hbk]
+            change wa ∈ (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[e.1.val] ↔ (e.1, wa) ∈ e :: seen
+            rw [Vector.getElem_set_self, List.mem_cons, List.mem_cons, hmem e.1 wa]
+            constructor
+            · rintro (rfl | hs); exact Or.inl rfl; exact Or.inr hs
+            · rintro (heq | hs); exact Or.inl (congrArg Prod.snd heq); exact Or.inr hs
+          · have hne : e.1.val ≠ bk.val := fun hv => hbk (Fin.ext hv.symm)
+            change wa ∈ (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[bk.val] ↔ (bk, wa) ∈ e :: seen
+            rw [Vector.getElem_set_ne e.1.isLt bk.isLt hne, hmem bk wa, List.mem_cons]
+            constructor
+            · exact Or.inr
+            · rintro (heq | hs); exfalso; exact hbk (congrArg Prod.fst heq); exact hs
+        have hpm' : pm' = specMaxOverBanks nBanks (fun bk => (buckets'[bk.val]).length) := by
+          apply nat_eq_of_le_iff
+          intro M
+          rw [Nat.max_le, hpm, specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+          constructor
+          · rintro ⟨⟨h1, hall⟩, hcur⟩
+            refine ⟨h1, fun bk => ?_⟩
+            by_cases hbk : bk = e.1
+            · rw [hbk]
+              change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[e.1.val].length ≤ M
+              rw [Vector.getElem_set_self]; exact hcur
+            · have hne : e.1.val ≠ bk.val := fun hv => hbk (Fin.ext hv.symm)
+              change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[bk.val].length ≤ M
+              rw [Vector.getElem_set_ne e.1.isLt bk.isLt hne]
+              exact hall bk
+          · rintro ⟨h1, hall⟩
+            have he1 := hall e.1
+            change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[e.1.val].length ≤ M at he1
+            rw [Vector.getElem_set_self] at he1
+            refine ⟨⟨h1, fun bk => ?_⟩, he1⟩
+            by_cases hbk : bk = e.1
+            · rw [hbk]
+              change cur.length ≤ M
+              simp only [List.length_cons] at he1; omega
+            · have hne : e.1.val ≠ bk.val := fun hv => hbk (Fin.ext hv.symm)
+              have hbk' := hall bk
+              change (buckets.set e.1.val (e.2 :: cur) e.1.isLt)[bk.val].length ≤ M at hbk'
+              rwa [Vector.getElem_set_ne e.1.isLt bk.isLt hne] at hbk'
+        rw [ih (e :: seen) buckets' pm' hnd' hmem' hpm']
+        apply nat_eq_of_le_iff
+        intro M
+        rw [specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+        have hlen : ∀ bk : Fin nBanks,
+            specBankDistinctCount (tl ++ e :: seen) bk = specBankDistinctCount ((e :: tl) ++ seen) bk := by
+          intro bk
+          apply nodup_length_eq_of_mem_iff _ _ (nodup_dedupList _) (nodup_dedupList _)
+          intro wa
+          change wa ∈ specBankWords (tl ++ e :: seen) bk ↔ wa ∈ specBankWords ((e :: tl) ++ seen) bk
+          rw [mem_specBankWords, mem_specBankWords]
+          simp only [List.mem_append, List.mem_cons]
+          grind
+        simp only [hlen]
+
+/-- **Quantitative Load/Store Phase Refinement Theorem:**
+    `phaseLoadMaxWay` computes the exact maximum number of distinct 32-bit words targeting
+    any single bank across all `nBanks` banks (floored at 1). -/
+theorem phaseLoadMaxWay_eq_spec (nBanks : Nat) (entries : List (Fin nBanks × Nat)) :
+    phaseLoadMaxWay nBanks entries =
+      specMaxOverBanks nBanks (specBankDistinctCount entries) := by
+  have h := phaseLoadFold_quant_inv entries [] (Vector.replicate nBanks []) 1
+    (fun bk => by rw [Vector.getElem_replicate]; exact List.nodup_nil)
+    (fun bk wa => by rw [Vector.getElem_replicate]; simp)
+    (by
+      apply nat_eq_of_le_iff
+      intro M
+      rw [specMaxOverBanks_le_iff]
+      simp [Vector.getElem_replicate])
+  simpa [phaseLoadMaxWay] using h
+
+private theorem phaseStoreFold_quant_inv {nBanks : Nat} :
+    ∀ (rest seen : List (Fin nBanks)) (counts : Vector Nat nBanks) (pm : Nat),
+      (∀ bk : Fin nBanks, counts[bk.val] = seen.count bk) →
+      pm = specMaxOverBanks nBanks (fun bk => counts[bk.val]) →
+      (rest.foldl phaseStoreStep (counts, pm)).2 =
+        specMaxOverBanks nBanks (specBankRawCount (rest.reverse ++ seen)) := by
+  intro rest
+  induction rest with
+  | nil =>
+      intro seen counts pm hcnt hpm
+      dsimp only [List.foldl, List.reverse_nil, List.nil_append]
+      rw [hpm]
+      apply nat_eq_of_le_iff
+      intro M
+      rw [specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+      simp only [hcnt, specBankRawCount]
+  | cons bk tl ih =>
+      intro seen counts pm hcnt hpm
+      dsimp only [List.foldl, phaseStoreStep]
+      let c := counts[bk.val] + 1
+      let counts' := counts.set bk.val c bk.isLt
+      let pm' := max pm c
+      have hcnt' : ∀ b : Fin nBanks, counts'[b.val] = (bk :: seen).count b := by
+        intro b
+        by_cases hb : b = bk
+        · subst hb
+          change (counts.set b.val (counts[b.val] + 1) b.isLt)[b.val] = (b :: seen).count b
+          rw [Vector.getElem_set_self, hcnt b, List.count_cons_self]
+        · have hne : bk.val ≠ b.val := fun hv => hb (Fin.ext hv.symm)
+          change (counts.set bk.val c bk.isLt)[b.val] = (bk :: seen).count b
+          rw [Vector.getElem_set_ne bk.isLt b.isLt hne, hcnt b, List.count_cons_of_ne (Ne.symm hb)]
+      have hpm' : pm' = specMaxOverBanks nBanks (fun b => counts'[b.val]) := by
+        apply nat_eq_of_le_iff
+        intro M
+        rw [Nat.max_le, hpm, specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+        constructor
+        · rintro ⟨⟨h1, hall⟩, hc⟩
+          refine ⟨h1, fun b => ?_⟩
+          by_cases hb : b = bk
+          · subst hb
+            change (counts.set b.val c b.isLt)[b.val] ≤ M
+            rw [Vector.getElem_set_self]; exact hc
+          · have hne : bk.val ≠ b.val := fun hv => hb (Fin.ext hv.symm)
+            change (counts.set bk.val c bk.isLt)[b.val] ≤ M
+            rw [Vector.getElem_set_ne bk.isLt b.isLt hne]
+            exact hall b
+        · rintro ⟨h1, hall⟩
+          have hbk := hall bk
+          change (counts.set bk.val c bk.isLt)[bk.val] ≤ M at hbk
+          rw [Vector.getElem_set_self] at hbk
+          refine ⟨⟨h1, fun b => ?_⟩, hbk⟩
+          by_cases hb : b = bk
+          · subst hb; dsimp only [c] at hbk; omega
+          · have hne : bk.val ≠ b.val := fun hv => hb (Fin.ext hv.symm)
+            have hb' := hall b
+            change (counts.set bk.val c bk.isLt)[b.val] ≤ M at hb'
+            rwa [Vector.getElem_set_ne bk.isLt b.isLt hne] at hb'
+      simpa [List.reverse_cons, List.append_assoc] using ih (bk :: seen) counts' pm' hcnt' hpm'
+
+/-- **Quantitative Atomic Phase Refinement Theorem:**
+    `phaseStoreMaxWay` computes the exact maximum raw hit count targeting any single bank
+    across all `nBanks` banks (floored at 1), where same-word hits serialize. -/
+theorem phaseStoreMaxWay_eq_spec (nBanks : Nat) (banks : List (Fin nBanks)) :
+    phaseStoreMaxWay nBanks banks =
+      specMaxOverBanks nBanks (specBankRawCount banks) := by
+  have h := phaseStoreFold_quant_inv banks [] (Vector.replicate nBanks 0) 1
+    (fun bk => by rw [Vector.getElem_replicate]; simp)
+    (by
+      apply nat_eq_of_le_iff
+      intro M
+      rw [specMaxOverBanks_le_iff]
+      simp [Vector.getElem_replicate])
+  have hrev : ∀ b : Fin nBanks, specBankRawCount (banks.reverse ++ []) b = specBankRawCount banks b := by
+    intro b
+    simp only [specBankRawCount, List.append_nil]
+    exact List.Perm.count_eq (List.reverse_perm banks) b
+  rw [phaseStoreMaxWay, h]
+  apply nat_eq_of_le_iff
+  intro M
+  rw [specMaxOverBanks_le_iff, specMaxOverBanks_le_iff]
+  simp only [hrev]
+
+theorem foldl_max_sum_split {α : Type} (f : α → Nat) (xs : List α) (m0 e0 : Nat) :
+    xs.foldl (fun (m, e) x => (max m (f x), e + (f x - 1))) (m0, e0) =
+      (xs.foldl (fun m x => max m (f x)) m0, e0 + (xs.map (fun x => f x - 1)).sum) := by
+  induction xs generalizing m0 e0 with
+  | nil => simp
+  | cons x tl ih =>
+      simp only [List.foldl, List.map_cons, List.sum_cons]
+      rw [ih (max m0 (f x)) (e0 + (f x - 1))]
+      congr 1
+      omega
+
+/-- Declarative phase conflict degree for NVIDIA SMEM under compaction flag `compacts`. -/
+def specPhaseDegreeC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) : Nat :=
+  let entries := warpPhaseEntriesC w compacts mask addr p
+  match kind with
+  | .load | .store => specMaxOverBanks 32 (specBankDistinctCount entries)
+  | .atomic => specMaxOverBanks 32 (specBankRawCount (entries.map Prod.fst))
+
+/-- Declarative peak conflict multiplicity across all phases under compaction flag `compacts`. -/
+def specMaskedMaxWayC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  (List.finRange (w.phaseCount compacts)).foldl
+    (fun acc p => max acc (specPhaseDegreeC kind w compacts mask addr p)) 1
+
+/-- Declarative total excess replay wavefronts across all phases under compaction flag `compacts`. -/
+def specMaskedExcessReplaysC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  ((List.finRange (w.phaseCount compacts)).map
+    (fun p => specPhaseDegreeC kind w compacts mask addr p - 1)).sum
+
+/-- Declarative peak conflict multiplicity (incorporating Hopper sparse-mask compaction). -/
+abbrev specMaskedMaxWay (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  specMaskedMaxWayC kind w (w.loadCompacts kind mask) mask addr
+
+/-- Declarative total excess replay wavefronts (incorporating Hopper sparse-mask compaction). -/
+abbrev specMaskedExcessReplays (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  specMaskedExcessReplaysC kind w (w.loadCompacts kind mask) mask addr
+
+/-- Number of active (non-empty) LSU phases under compaction flag `compacts`. -/
+def specActivePhaseCountC (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  ((List.finRange (w.phaseCount compacts)).filter fun p =>
+    !(warpPhaseEntriesC w compacts mask addr p).isEmpty).length
+
+/-- Declarative total SMEM wavefronts (`activePhases + excessReplays`). -/
+def specMaskedTotalWavefronts (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Nat :=
+  specActivePhaseCountC w (w.loadCompacts kind mask) mask addr +
+    specMaskedExcessReplays kind w mask addr
+
+/-- **Quantitative Refinement Theorem (NVIDIA SMEM, parameterized by `compacts`):**
+    Both numeric outputs `(maxWay, excessReplays)` of `fastMaskedBankStatsC` equal the
+    declarative mathematical specifications `specMaskedMaxWayC` and `specMaskedExcessReplaysC`
+    for every `AccessKind` (`.load`, `.store`, `.atomic`), `AccessWidth`, compaction mode,
+    32-bit predicate mask, and lane-address vector. -/
+theorem fastMaskedBankStatsC_quantitative_refinement (kind : AccessKind) (w : AccessWidth)
+    (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat) :
+    (fastMaskedBankStatsC kind w compacts mask addr).2.1 =
+      specMaskedMaxWayC kind w compacts mask addr ∧
+    (fastMaskedBankStatsC kind w compacts mask addr).2.2 =
+      specMaskedExcessReplaysC kind w compacts mask addr := by
+  cases kind with
+  | load =>
+      unfold fastMaskedBankStatsC specMaskedMaxWayC specMaskedExcessReplaysC specPhaseDegreeC
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => specMaxOverBanks 32 (specBankDistinctCount (warpPhaseEntriesC w compacts mask addr p)))
+            (List.finRange (w.phaseCount compacts)) 1 0]
+      simp
+  | store =>
+      unfold fastMaskedBankStatsC specMaskedMaxWayC specMaskedExcessReplaysC specPhaseDegreeC
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => specMaxOverBanks 32 (specBankDistinctCount (warpPhaseEntriesC w compacts mask addr p)))
+            (List.finRange (w.phaseCount compacts)) 1 0]
+      simp
+  | atomic =>
+      unfold fastMaskedBankStatsC specMaskedMaxWayC specMaskedExcessReplaysC specPhaseDegreeC
+      simp only [phaseStoreMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => specMaxOverBanks 32 (specBankRawCount ((warpPhaseEntriesC w compacts mask addr p).map Prod.fst)))
+            (List.finRange (w.phaseCount compacts)) 1 0]
+      simp
+
+/-- **End-to-End Quantitative Refinement Theorem (NVIDIA SMEM):**
+    The `maxWay` and `excessReplays` outputs of `fastMaskedBankStats` exactly refine
+    `specMaskedMaxWay` and `specMaskedExcessReplays` across all widths, access kinds
+    (including `.atomic`), and Hopper sparse-mask compaction modes. -/
+theorem fastMaskedBankStats_quantitative_refinement (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) :
+    (fastMaskedBankStats kind w mask addr).2.1 = specMaskedMaxWay kind w mask addr ∧
+    (fastMaskedBankStats kind w mask addr).2.2 = specMaskedExcessReplays kind w mask addr :=
+  fastMaskedBankStatsC_quantitative_refinement kind w (w.loadCompacts kind mask) mask addr
+
+theorem list_sum_eq_zero_iff (xs : List Nat) : xs.sum = 0 ↔ ∀ x ∈ xs, x = 0 := by
+  induction xs with
+  | nil => simp
+  | cons x tl ih =>
+      simp only [List.sum_cons, Nat.add_eq_zero_iff, ih, List.mem_cons, forall_eq_or_imp]
+
+theorem specPhaseDegreeC_ge_one (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (mask : Nat) (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) :
+    specPhaseDegreeC kind w compacts mask addr p ≥ 1 := by
+  unfold specPhaseDegreeC
+  cases kind with
+  | load | store =>
+      have := (specMaxOverBanks_le_iff 32 (specBankDistinctCount (warpPhaseEntriesC w compacts mask addr p))
+        (specMaxOverBanks 32 (specBankDistinctCount (warpPhaseEntriesC w compacts mask addr p)))).mp (Nat.le_refl _)
+      exact this.1
+  | atomic =>
+      have := (specMaxOverBanks_le_iff 32 (specBankRawCount ((warpPhaseEntriesC w compacts mask addr p).map Prod.fst))
+        (specMaxOverBanks 32 (specBankRawCount ((warpPhaseEntriesC w compacts mask addr p).map Prod.fst)))).mp (Nat.le_refl _)
+      exact this.1
+
+/-- **Zero-Excess Equivalence Theorem (NVIDIA SMEM):**
+    Declarative `specMaskedExcessReplays = 0` iff `MaskedBankConflictFree` holds. -/
+theorem specMaskedExcessReplays_eq_zero_iff (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) :
+    specMaskedExcessReplays kind w mask addr = 0 ↔ MaskedBankConflictFree kind w mask addr := by
+  rw [← fastMaskedBankStats_bcf_iff]
+  have hq := fastMaskedBankStats_quantitative_refinement kind w mask addr
+  have hmw : (fastMaskedBankStats kind w mask addr).1 = true ↔
+      specMaskedMaxWay kind w mask addr = 1 := by
+    have h1 : (fastMaskedBankStats kind w mask addr).1 = ((fastMaskedBankStats kind w mask addr).2.1 == 1) := by
+      unfold fastMaskedBankStats fastMaskedBankStatsC; rfl
+    rw [h1, hq.1, beq_iff_eq]
+  rw [hmw]
+  unfold specMaskedMaxWay specMaskedMaxWayC specMaskedExcessReplays specMaskedExcessReplaysC
+  rw [list_sum_eq_zero_iff]
+  have hge : ∀ p : Fin (w.phaseCount (w.loadCompacts kind mask)),
+      specPhaseDegreeC kind w (w.loadCompacts kind mask) mask addr p ≥ 1 :=
+    specPhaseDegreeC_ge_one kind w (w.loadCompacts kind mask) mask addr
+  have hmax1 :
+      (List.finRange (w.phaseCount (w.loadCompacts kind mask))).foldl
+        (fun acc p => max acc (specPhaseDegreeC kind w (w.loadCompacts kind mask) mask addr p)) 1 = 1 ↔
+      ∀ p : Fin (w.phaseCount (w.loadCompacts kind mask)),
+        specPhaseDegreeC kind w (w.loadCompacts kind mask) mask addr p = 1 := by
+    constructor
+    · intro h p
+      have hle := (foldl_max_le_iff (specPhaseDegreeC kind w (w.loadCompacts kind mask) mask addr)
+        (List.finRange _) 1 1).mp (Nat.le_of_eq h)
+      have hp1 := hle.2 p (List.mem_finRange p)
+      have hpge := hge p
+      omega
+    · intro hall
+      apply nat_eq_of_le_iff
+      intro M
+      rw [foldl_max_le_iff]
+      simp only [List.mem_finRange, forall_const]
+      constructor
+      · exact fun h => h.1
+      · intro h1; refine ⟨h1, fun p => by rw [hall p]; exact h1⟩
+  rw [hmax1]
+  simp only [List.mem_map, List.mem_finRange, true_and, forall_exists_index, forall_apply_eq_imp_iff]
+  constructor
+  · intro h p; have := h p; have := hge p; omega
+  · intro h p; rw [h p]
+
+/-- **Hopper Sparse-Load Total-Wavefront Invariance Theorem:**
+    On contiguous `ld.shared.b128 [l*16]`, both the full warp (`0xFFFFFFFF`) and sparse
+    1-lane/quad mask (`0x11111111`) issue exactly `4` total SMEM wavefronts, while excess
+    replay wavefronts jump from `0` to `2` (`2` compacted phases × `2`-way bank conflicts). -/
+theorem hopper_sparse_load_total_wavefronts_invariant :
+    specMaskedTotalWavefronts .load .b128 fullWarpMask32 (fun l => l.val * 16) = 4 ∧
+    specMaskedTotalWavefronts .load .b128 0x11111111 (fun l => l.val * 16) = 4 ∧
+    specMaskedExcessReplays .load .b128 fullWarpMask32 (fun l => l.val * 16) = 0 ∧
+    specMaskedExcessReplays .load .b128 0x11111111 (fun l => l.val * 16) = 2 := by
+  decide
+
 end TileCert.Hardware

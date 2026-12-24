@@ -216,6 +216,8 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
           if l == 0 || l ≥ 32 then Int.ofNat (s >>> p)
           else Int.ofNat ((s >>> p) &&& ((1 <<< l) - 1)))
     | _, _, _ => return none
+  else if isUnsafe64BitPtxOp dop d.srcs then
+    return none
   else if let some bin := ptxBinOpOf? dop then
     if d.srcs.size < 2 then return none
     match ev d.srcs[0]!, ev d.srcs[1]! with
@@ -227,8 +229,8 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
           | .add => a + b
           | .sub => a - b
           | .mul | .mulWideS16 | .mulWideU16 => a * b
-          | .div => if b == 0 then 0 else a / b
-          | .rem => if b == 0 then 0 else a % b
+          | .div | .sdiv => if b == 0 then 0 else Int.tdiv a b
+          | .rem | .srem => if b == 0 then 0 else Int.tmod a b
           | .shl | .shl16 => Int.ofNat (a.toNat <<< (b.toNat &&& 31))
           | .shr | .shr16 => Int.ofNat (a.toNat >>> (b.toNat &&& 31))
           | .ashr | .ashr16 => a / Int.ofNat (1 <<< (b.toNat &&& 31))

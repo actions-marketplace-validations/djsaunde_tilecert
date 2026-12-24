@@ -366,17 +366,27 @@ def SymPtxExpr.reqParamBits : SymPtxExpr → Nat → Option Nat
                 let tz := ptxTrailingZeros32 c
                 if tz ≥ needBits then some 0 else b.reqParamBits (needBits - tz)
             | _, _ => comb (a.reqParamBits needBits) (b.reqParamBits needBits)
-        | .shl | .shl16 =>
+        | .shl =>
             match b with
             | .const s =>
-                let sh := s &&& 31
-                if sh ≥ needBits then some 0 else a.reqParamBits (needBits - sh)
+                if s ≥ 32 || s ≥ needBits then some 0 else a.reqParamBits (needBits - s)
             | _ => if !b.usesParam then a.reqParamBits needBits else none
-        | .shr | .shr16 =>
+        | .shl16 =>
             match b with
             | .const s =>
-                let sh := s &&& 31
-                if needBits + sh ≤ 32 then a.reqParamBits (needBits + sh) else none
+                if s ≥ 16 || s ≥ needBits then some 0 else a.reqParamBits (needBits - s)
+            | _ => if !b.usesParam then a.reqParamBits needBits else none
+        | .shr =>
+            match b with
+            | .const s =>
+                if s ≥ 32 then some 0
+                else if needBits + s ≤ 32 then a.reqParamBits (needBits + s) else none
+            | _ => if !a.usesParam && !b.usesParam then some 0 else none
+        | .shr16 =>
+            match b with
+            | .const s =>
+                if s ≥ 16 then some 0
+                else if needBits + s ≤ 16 then a.reqParamBits (needBits + s) else none
             | _ => if !a.usesParam && !b.usesParam then some 0 else none
         | .div =>
             match b with
@@ -392,7 +402,7 @@ def SymPtxExpr.reqParamBits : SymPtxExpr → Nat → Option Nat
                 | some k => a.reqParamBits (min needBits k)
                 | none => if !a.usesParam then some 0 else none
             | _ => if !a.usesParam && !b.usesParam then some 0 else none
-        | .ashr | .ashr16 | .minU | .minS | .maxU | .maxS | .mulHiU | .mulHiS =>
+        | .sdiv | .srem | .ashr | .ashr16 | .minU | .minS | .maxU | .maxS | .mulHiU | .mulHiS =>
             if !a.usesParam && !b.usesParam then some 0 else none
   | .lop3 a b c _, needBits =>
       if needBits == 0 then some 0
@@ -505,14 +515,16 @@ def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr → Opt
       | .band => some s!"({sa} &&& {sb})"
       | .bor => some s!"({sa} ||| {sb})"
       | .bxor => some s!"({sa} ^^^ {sb})"
-      | .shl => some s!"({sa} <<< ({sb} &&& 31#32))"
-      | .shr => some s!"({sa} >>> ({sb} &&& 31#32))"
+      | .shl => some s!"(if BitVec.ule 32#32 {sb} then 0#32 else ({sa} <<< {sb}))"
+      | .shr => some s!"(if BitVec.ule 32#32 {sb} then 0#32 else ({sa} >>> {sb}))"
       | .ashr =>
           match b with
-          | .const s => some s!"(BitVec.sshiftRight {sa} {s &&& 31})"
+          | .const s =>
+              if s ≥ 32 then some s!"(BitVec.sshiftRight {sa} 31)"
+              else some s!"(BitVec.sshiftRight {sa} {s})"
           | _ => none
-      | .shl16 => some s!"((({sa} &&& 65535#32) <<< ({sb} &&& 15#32)) &&& 65535#32)"
-      | .shr16 => some s!"(({sa} &&& 65535#32) >>> ({sb} &&& 15#32))"
+      | .shl16 => some s!"(if BitVec.ule 16#32 {sb} then 0#32 else ((({sa} &&& 65535#32) <<< {sb}) &&& 65535#32))"
+      | .shr16 => some s!"(if BitVec.ule 16#32 {sb} then 0#32 else (({sa} &&& 65535#32) >>> {sb}))"
       | .mulWideU16 => some s!"(({sa} &&& 65535#32) * ({sb} &&& 65535#32))"
       | .minU => some s!"(if {sa} < {sb} then {sa} else {sb})"
       | .maxU => some s!"(if {sa} < {sb} then {sb} else {sa})"
@@ -527,7 +539,7 @@ def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr → Opt
           | .const c => if c > 0 then some s!"({sa} % {c % 0x100000000}#32)" else some "0#32"
           | _ => some s!"(if {sb} == 0#32 then 0#32 else {sa} % {sb})"
       | .mulHiU => some s!"(((BitVec.zeroExtend 64 {sa} * BitVec.zeroExtend 64 {sb}) >>> 32#64).truncate 32)"
-      | .ashr16 | .mulWideS16 | .mulHiS => none
+      | .sdiv | .srem | .ashr16 | .mulWideS16 | .mulHiS => none
   | .unOp op a => do
       let sa ← a.toBv32Lean? pMap
       match op with
@@ -946,6 +958,22 @@ def SymPtxExpr.detectStageMod? : SymPtxExpr → Option Nat
   | .shfl _ src _ _ => src.detectStageMod?
   | _ => none
 
+/-- Returns `true` ONLY when `e` is guaranteed to evaluate to the exact same value across all 32
+    lanes of a warp (constants, direct kernel `ld.param` arguments `param_*`, aligned base symbols,
+    and pure combinations thereof). Crucially returns `false` for `l`, loop IVs, `opaque_*`,
+    `phi_*`, `div_join_*`, and unresolved register symbols `p_*`, which may differ across lanes. -/
+def SymPtxExpr.isGuaranteedLaneUniform : SymPtxExpr → Bool
+  | .const _ | .argAligned _ _ => true
+  | .var nm => nm.startsWith "param_"
+  | .k2 | .iv _ | .stage _ => false
+  | .bin _ a b => a.isGuaranteedLaneUniform && b.isGuaranteedLaneUniform
+  | .unOp _ a => a.isGuaranteedLaneUniform
+  | .bfe a p l => a.isGuaranteedLaneUniform && p.isGuaranteedLaneUniform && l.isGuaranteedLaneUniform
+  | .bfi f a p l => f.isGuaranteedLaneUniform && a.isGuaranteedLaneUniform && p.isGuaranteedLaneUniform && l.isGuaranteedLaneUniform
+  | .lop3 a b c _ => a.isGuaranteedLaneUniform && b.isGuaranteedLaneUniform && c.isGuaranteedLaneUniform
+  | .prmt a b s => a.isGuaranteedLaneUniform && b.isGuaranteedLaneUniform && s.isGuaranteedLaneUniform
+  | .shfl _ src _ _ => src.isGuaranteedLaneUniform
+
 /-- Detect a lane-uniform expression whose value is guaranteed to be a multiple of `minAlign`
     (a positive power of 2, e.g. `128` for bank-period stripping or `1024` for `SW128` swizzles). -/
 def SymPtxExpr.isUniformAligned (minAlign : Nat) : SymPtxExpr → Bool
@@ -955,12 +983,12 @@ def SymPtxExpr.isUniformAligned (minAlign : Nat) : SymPtxExpr → Bool
   | .bin .shl x (.const s) =>
       let sh := s &&& 31
       minAlign > 0 &&
-      (!x.hasL) && (!x.hasK) && (!x.hasK2) && (!x.hasExtraIv) && (!x.hasStage) &&
+      x.isGuaranteedLaneUniform &&
       ((1 <<< sh) % minAlign == 0 || x.isUniformAligned minAlign ||
         match x with | .argAligned _ al => al > 0 && (al <<< sh) % minAlign == 0 | _ => false)
   | .bin .mul x y =>
-      let xUnif := (!x.hasL) && (!x.hasK) && (!x.hasK2) && (!x.hasExtraIv) && (!x.hasStage)
-      let yUnif := (!y.hasL) && (!y.hasK) && (!y.hasK2) && (!y.hasExtraIv) && (!y.hasStage)
+      let xUnif := x.isGuaranteedLaneUniform
+      let yUnif := y.isGuaranteedLaneUniform
       minAlign > 0 && (
         (x.isUniformAligned minAlign && yUnif) ||
         (y.isUniformAligned minAlign && xUnif) ||

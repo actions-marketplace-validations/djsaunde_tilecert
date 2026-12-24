@@ -86,36 +86,37 @@ inductive AmdLdsWidth where
 
 namespace AmdLdsWidth
 
-/-- Number of sub-wavefront LDS transaction phases for one 64-lane wavefront instruction.
-    Validated on real MI300X (`gfx942`) and MI350X (`gfx950`) silicon:
+/-- Width-only default sub-wavefront LDS phase count (read-path fallback for `numPhasesK`).
+    Prefer kind-aware `numPhasesK` for all hardware/verifier modeling (CDNA4 writes use 32 banks).
     - CDNA3: `2` (`b8`–`b32`), `4` (`b64`), `8` (`b96`/`b128`).
-    - CDNA4: `2` half-wavefronts (`lanes 0..31`, then `lanes 32..63`) for ALL widths! -/
+    - CDNA4: `2` (`b8`–`b64`, `b96`), `4` (`b128` 4×16 3-bit quad-parity read schedule). -/
 def numPhases (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 2
   | .b64              => match arch with | .cdna3 => 4 | .cdna4 => 2
-  | .b96 | .b128      => match arch with | .cdna3 => 8 | .cdna4 => 2
+  | .b96              => match arch with | .cdna3 => 8 | .cdna4 => 2
+  | .b128             => match arch with | .cdna3 => 8 | .cdna4 => 4
 
-/-- Number of wavefront lanes participating simultaneously in each LDS transaction phase.
-    - CDNA3: `32` (`b8`–`b32`), `16` (`b64`), `8` (`b96`/`b128`).
-    - CDNA4: `32` lanes per half-wavefront for ALL widths! -/
+/-- Width-only default lanes per phase (read-path fallback for `lanesPerPhaseK`).
+    Prefer kind-aware `lanesPerPhaseK` for all hardware/verifier modeling. -/
 def lanesPerPhase (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 32
   | .b64              => match arch with | .cdna3 => 16 | .cdna4 => 32
-  | .b96 | .b128      => match arch with | .cdna3 =>  8 | .cdna4 => 32
+  | .b96              => match arch with | .cdna3 =>  8 | .cdna4 => 32
+  | .b128             => match arch with | .cdna3 =>  8 | .cdna4 => 16
 
 /-- Effective number of physical 4B LDS banks addressed by `(arch, w)`:
     Validated on MI350X (`gfx950`): single-dword `b8`/`b16`/`b32` use 32 banks (`word % 32`),
-    while wide `b64`/`b96`/`b128` unlock the full 64-bank (`word % 64`) 256B/cycle path! -/
+    while wide `b64`/`b96`/`b128` reads unlock the full 64-bank (`word % 64`) 256B/cycle path. -/
 def effectiveBanks (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 32
   | .b64 | .b96 | .b128 => match arch with | .cdna3 => 32 | .cdna4 => 64
 
-/-- Baseline arbitration cycles per phase before `SQ_LDS_BANK_CONFLICT` stalls accumulate:
-    - `2` cycles per 32-lane half-wavefront for CDNA4 `b96`/`b128` (128 dwords / 64 banks = 2 cycles)
-    - `1` cycle per phase for all other `(arch, w)`. -/
+/-- Width-only baseline arbitration cycles per phase (read-path fallback for `baselineCyclesK`):
+    - `2` cycles per 32-lane half-wavefront for CDNA4 `b96` (96 dwords / 64 banks = 2 cycles)
+    - `1` cycle per phase for all other `(arch, w)` (including CDNA4 `b128` `4×16` quad-parity). -/
 def baselineCycles (arch : AmdGpuArch) : AmdLdsWidth → Nat
-  | .b96 | .b128 => match arch with | .cdna3 => 1 | .cdna4 => 2
-  | _            => 1
+  | .b96 => match arch with | .cdna3 => 1 | .cdna4 => 2
+  | _    => 1
 
 /-- Number of consecutive 32-bit dwords (banks) touched per lane per phase. -/
 def wordsPerLane : AmdLdsWidth → Nat
@@ -140,17 +141,6 @@ theorem phases_mul_lanes_eq_64 (arch : AmdGpuArch) (w : AmdLdsWidth) :
 theorem effectiveBanks_pos (arch : AmdGpuArch) (w : AmdLdsWidth) :
     0 < w.effectiveBanks arch := by
   cases arch <;> cases w <;> decide
-
-/-- Map `(phase, slot-in-phase)` to its 64-lane wavefront index `∈ Fin 64`. -/
-def phaseLane (arch : AmdGpuArch) (w : AmdLdsWidth)
-    (p : Fin (w.numPhases arch)) (k : Fin (w.lanesPerPhase arch)) : Fin 64 :=
-  ⟨p.val * w.lanesPerPhase arch + k.val, by
-    have h1 : p.val + 1 ≤ w.numPhases arch := p.isLt
-    have h2 : p.val * w.lanesPerPhase arch + w.lanesPerPhase arch ≤
-        w.numPhases arch * w.lanesPerPhase arch := by
-      simpa [Nat.add_mul, Nat.one_mul] using Nat.mul_le_mul_right (w.lanesPerPhase arch) h1
-    have h3 : w.numPhases arch * w.lanesPerPhase arch = 64 := phases_mul_lanes_eq_64 arch w
-    omega⟩
 
 /-- CDNA3 `ds_read_b128` quad partner (`r ↦ r ^^^ 5` for `r ∈ {0,1,2,3}`):
     pairs `(q0, q5), (q1, q4), (q2, q7), (q3, q6)` within each 32-lane half-wavefront. -/
@@ -376,9 +366,10 @@ theorem laneActive64_full (l : Fin 64) : laneActive64 fullWaveMask64 l = true :=
 /-- Predicated CDNA3/CDNA4 LDS hardware bank-conflict freedom under `(arch, kind, w, mask)`:
     - Only active lanes (`laneActive64 mask l = true`) participate.
     - For `.load` / `.store`:
-      * When `w.baselineCycles arch = 1` (all CDNA3 widths, and CDNA4 `b8`/`b16`/`b32`/`b64`):
+      * When `w.baselineCyclesK arch kind = 1` (all CDNA3 widths, all CDNA4 `b8`/`b16`/`b32`/`b64`,
+        and CDNA4 `b128` under the exact `4×16` 3-bit quad-parity read / `8×8` write schedules):
         at most **1** distinct 32-bit dword may hit each bank per phase (same bank → same dword).
-      * When `w.baselineCycles arch = 2` (CDNA4 `b96`/`b128` 2-cycle 64-bank half-wavefront):
+      * When `w.baselineCyclesK arch kind = 2` (CDNA4 `b96` 2-cycle 64-bank half-wavefront):
         at most **2** distinct 32-bit dwords may hit each bank per half-wavefront (pigeonhole on 3).
     - For `.atomic` (`ds_add_*`, `ds_min_*`, `ds_max_*`, `ds_and_*`, `ds_or_*`, `ds_xor_*`,
       `ds_cmpswap_*`): strict bank injection per phase (same-address atomics serialize). -/
@@ -1685,7 +1676,7 @@ theorem amdBufferLoadLds_cdna3_cdna4_bcf (arch : AmdGpuArch) (m0Base immOff : Na
   · cases arch <;> (
       intro p
       unfold MaskedAmdPhaseConflictFree
-      simp only [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, AmdGpuArch.effective, ite_true]
+      simp only [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, ite_true]
       intro k1 k2 j1 j2 _ _ hbank
       unfold amdBankOfWK at hbank
       unfold amdWordKey amdBroadcastGroup
@@ -1812,5 +1803,114 @@ theorem maskedAmdLdsConflictFree_affineList_of_check (arch : AmdGpuArch) (kind :
           rw [hfun, maskedAmdLdsConflictFree_add_const_mul_256]
           exact ih (fun l => addr l + (k % p) * s)
             (hchk (k % p) (List.mem_range.mpr (Nat.mod_lt k hp))) kt
+
+/-! ### Quantitative Refinement Theorems (AMD CDNA3 & CDNA4 LDS) -/
+
+/-- Declarative phase degree for AMD CDNA3/CDNA4 LDS (incorporating read/write bank
+    asymmetry, CDNA3 `(q, q⊕5)` vs CDNA4 quad-parity `b128` grouping, and atomic serialization). -/
+def specAmdPhaseDegree (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) (p : Fin (w.numPhasesK arch kind)) : Nat :=
+  let nb := w.effectiveBanksK arch kind
+  let bc := w.baselineCyclesK arch kind
+  let entries := amdPhaseEntries arch kind w mask addr p
+  match kind with
+  | .atomic => specMaxOverBanks nb (specBankRawCount (entries.map Prod.fst))
+  | .load | .store => 1 + (specMaxOverBanks nb (specBankDistinctCount entries) - bc)
+
+/-- Declarative peak conflict multiplicity across all AMD LDS phases. -/
+def specAmdMaxWay (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) : Nat :=
+  (List.finRange (w.numPhasesK arch kind)).foldl
+    (fun acc p => max acc (specAmdPhaseDegree arch kind w mask addr p)) 1
+
+/-- Declarative total excess stall cycles across all AMD LDS phases. -/
+def specAmdExcessStalls (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) : Nat :=
+  ((List.finRange (w.numPhasesK arch kind)).map
+    (fun p => specAmdPhaseDegree arch kind w mask addr p - 1)).sum
+
+/-- **End-to-End Quantitative Refinement Theorem (AMD CDNA3 & CDNA4 LDS):**
+    Both numeric outputs `(maxWay, excessStalls)` of `fastMaskedAmdLdsStats` exactly equal
+    the declarative specifications `specAmdMaxWay` and `specAmdExcessStalls` for every
+    architecture, access kind (`.load`, `.store`, `.atomic`), width, 64-bit `EXEC` mask,
+    and lane-address vector. -/
+theorem fastMaskedAmdLdsStats_quantitative_refinement (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) :
+    (fastMaskedAmdLdsStats arch kind w mask addr).2.1 = specAmdMaxWay arch kind w mask addr ∧
+    (fastMaskedAmdLdsStats arch kind w mask addr).2.2 = specAmdExcessStalls arch kind w mask addr := by
+  cases kind with
+  | load =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => 1 + (specMaxOverBanks (w.effectiveBanksK arch .load) (specBankDistinctCount (amdPhaseEntries arch .load w mask addr p)) - w.baselineCyclesK arch .load))
+            (List.finRange (w.numPhasesK arch .load)) 1 0]
+      simp
+  | store =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => 1 + (specMaxOverBanks (w.effectiveBanksK arch .store) (specBankDistinctCount (amdPhaseEntries arch .store w mask addr p)) - w.baselineCyclesK arch .store))
+            (List.finRange (w.numPhasesK arch .store)) 1 0]
+      simp
+  | atomic =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseStoreMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => specMaxOverBanks (w.effectiveBanksK arch .atomic) (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst)))
+            (List.finRange (w.numPhasesK arch .atomic)) 1 0]
+      simp
+
+theorem specAmdPhaseDegree_ge_one (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) (p : Fin (w.numPhasesK arch kind)) :
+    specAmdPhaseDegree arch kind w mask addr p ≥ 1 := by
+  unfold specAmdPhaseDegree
+  cases kind with
+  | load | store => exact Nat.le_add_right 1 _
+  | atomic =>
+      have := (specMaxOverBanks_le_iff (w.effectiveBanksK arch .atomic)
+        (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst))
+        (specMaxOverBanks (w.effectiveBanksK arch .atomic)
+          (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst)))).mp (Nat.le_refl _)
+      exact this.1
+
+/-- **Zero-Excess Equivalence Theorem (AMD CDNA3 & CDNA4 LDS):**
+    Declarative `specAmdExcessStalls = 0` iff `MaskedAmdLdsConflictFree` holds. -/
+theorem specAmdExcessStalls_eq_zero_iff (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) :
+    specAmdExcessStalls arch kind w mask addr = 0 ↔ MaskedAmdLdsConflictFree arch kind w mask addr := by
+  rw [← fastMaskedAmdLdsStats_bcf_iff]
+  have hq := fastMaskedAmdLdsStats_quantitative_refinement arch kind w mask addr
+  have hmw : (fastMaskedAmdLdsStats arch kind w mask addr).1 = true ↔
+      specAmdMaxWay arch kind w mask addr = 1 := by
+    have h1 : (fastMaskedAmdLdsStats arch kind w mask addr).1 =
+        ((fastMaskedAmdLdsStats arch kind w mask addr).2.1 == 1) := by
+      unfold fastMaskedAmdLdsStats; rfl
+    rw [h1, hq.1, beq_iff_eq]
+  rw [hmw]
+  unfold specAmdMaxWay specAmdExcessStalls
+  rw [list_sum_eq_zero_iff]
+  have hge := specAmdPhaseDegree_ge_one arch kind w mask addr
+  have hmax1 :
+      (List.finRange (w.numPhasesK arch kind)).foldl
+        (fun acc p => max acc (specAmdPhaseDegree arch kind w mask addr p)) 1 = 1 ↔
+      ∀ p : Fin (w.numPhasesK arch kind), specAmdPhaseDegree arch kind w mask addr p = 1 := by
+    constructor
+    · intro h p
+      have hle := (foldl_max_le_iff (specAmdPhaseDegree arch kind w mask addr)
+        (List.finRange _) 1 1).mp (Nat.le_of_eq h)
+      have hp1 := hle.2 p (List.mem_finRange p)
+      have hpge := hge p
+      omega
+    · intro hall
+      apply nat_eq_of_le_iff
+      intro M
+      rw [foldl_max_le_iff]
+      simp only [List.mem_finRange, forall_const]
+      constructor
+      · exact fun h => h.1
+      · intro h1; refine ⟨h1, fun p => by rw [hall p]; exact h1⟩
+  rw [hmax1]
+  simp only [List.mem_map, List.mem_finRange, true_and, forall_exists_index, forall_apply_eq_imp_iff]
+  constructor
+  · intro h p; have := h p; have := hge p; omega
+  · intro h p; rw [h p]
 
 end TileCert.Hardware
