@@ -64,7 +64,8 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
       let last := k.insts[lastPc]!
       let mut succs : Array Nat := #[]
       if last.opcode == "ret" || last.opcode == "exit" then
-        pure ()
+        if last.pred.isSome && idx + 1 < blocks.size then
+          succs := succs.push (idx + 1)
       else if last.opcode.startsWith "bra" then
         if last.srcs.size > 0 then
           if let some tpc := resolvePtxLabel? k lastPc (trimS last.srcs[0]!) then
@@ -649,6 +650,48 @@ def SymPtxExpr.additiveUniformInfo (pv : String) : SymPtxExpr → Bool × Bool �
 
 def SymPtxExpr.isAdditiveUniformInParam (pv : String) (e : SymPtxExpr) : Bool :=
   (e.additiveUniformInfo pv).2.2
+
+/-- Exact structural bilinear polynomial `(c0, cL, cP, cLP)` over `Nat` representing
+    `c0 + cL * l + cP * p + cLP * l * p`. Succeeds ONLY for pure `{const, var "l", var pv,
+    add, mul, shl-by-const}` subtrees, rejecting every bitwise, shift-right, division, clamp,
+    or nonlinear construct so affine universalization can never certify a different expression. -/
+private def SymPtxExpr.matchBilinLP (pv : String) : SymPtxExpr → Option (Nat × Nat × Nat × Nat)
+  | .const c => some (c, 0, 0, 0)
+  | .var nm =>
+      if nm == "l" then some (0, 1, 0, 0)
+      else if nm == pv then some (0, 0, 1, 0)
+      else none
+  | .bin .add a b => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      some (a0 + b0, aL + bL, aP + bP, aLP + bLP)
+  | .bin .shl a (.const s) =>
+      if s ≤ 20 then do
+        let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+        let f := 1 <<< s
+        some (a0 * f, aL * f, aP * f, aLP * f)
+      else none
+  | .bin .mul a b => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      if aL == 0 && aP == 0 && aLP == 0 then
+        some (a0 * b0, a0 * bL, a0 * bP, a0 * bLP)
+      else if bL == 0 && bP == 0 && bLP == 0 then
+        some (a0 * b0, aL * b0, aP * b0, aLP * b0)
+      else if aP == 0 && aLP == 0 && bL == 0 && bLP == 0 then
+        some (a0 * b0, aL * b0, a0 * bP, aL * bP)
+      else if aL == 0 && aLP == 0 && bP == 0 && bLP == 0 then
+        some (a0 * b0, a0 * bL, aP * b0, aP * bL)
+      else none
+  | _ => none
+
+/-- Structurally recognize an exact affine column-stride expression `base + l * (pv * sc)`
+    (`sc > 0`, `cL = 0`, `cP = 0`) without finite sampling. -/
+def SymPtxExpr.matchExactAffineCol? (pv : String) (e : SymPtxExpr) : Option (Nat × Nat) :=
+  match e.matchBilinLP pv with
+  | some (c0, 0, 0, cLP) =>
+      if cLP > 0 && c0 < 0x80000000 && cLP < 0x100000 then some (c0, cLP) else none
+  | _ => none
 
 /-- Collect up to 2 distinct unconstrained runtime `ld.param` variables (`param_*`) when `e`
     contains no other unresolved symbols. Returns `none` if 0 params, > 2 params, or any

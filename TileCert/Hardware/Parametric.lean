@@ -495,46 +495,33 @@ theorem amd_cdna3_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
   · intro hne; exact absurd rfl hne
 
 /-- **Universal AMD CDNA3 `b128` Column-Stride Theorem (`∀ base stride : Nat`):**
-    Any odd multiple of 16 bytes (`stride % 32 = 16`) is conflict-free on CDNA3 (`gfx942`),
-    including under CDNA3's 4×16 interleaved `ds_read_b128` scheduling (`C_base = 2`). -/
+    Any odd multiple of 16 bytes (`stride % 32 = 16`) is conflict-free on CDNA3 (`gfx942`)
+    under CDNA3's exact `8 × 8` `q ^^^ 5` quad-paired `ds_read_b128` phase schedule, because
+    each `(q, q ^^^ 5)` pair bijects onto `{0..7} mod 8`. -/
 theorem amd_cdna3_col_stride_b128_bcf (base stride : Nat) (hmod : stride % 32 = 16) :
     AmdLdsConflictFree .cdna3 .b128 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna3 .b128 base stride (by omega)
-  · intro h1; simp [AmdLdsWidth.baselineCyclesK] at h1
-  · intro _ p k1 k2 k3 j1 j2 j3 h12 h23
-    have hpair : ∀ (a b : Fin 16) (ja jb : Fin 4),
-        a.val / 8 = b.val / 8 →
-        (((p.val / 2) * 32 + (p.val % 2) * 8 + (a.val / 8) * 16 + (a.val % 8)) * ((stride % 256) / 4) + ja.val) % 32 =
-        (((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + (b.val % 8)) * ((stride % 256) / 4) + jb.val) % 32 →
-        a = b ∧ ja = jb := by
-      intro a b ja jb hgrp hb
-      rw [hgrp] at hb
-      have hmulA : ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + a.val % 8) * ((stride % 256) / 4) =
-          ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16) * ((stride % 256) / 4) +
-          (a.val % 8) * ((stride % 256) / 4) := Nat.add_mul _ _ _
-      have hmulB : ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + b.val % 8) * ((stride % 256) / 4) =
-          ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16) * ((stride % 256) / 4) +
-          (b.val % 8) * ((stride % 256) / 4) := Nat.add_mul _ _ _
-      rw [hmulA, hmulB] at hb
-      have hk' : ((a.val % 8) * (((stride % 256) / 4) % 32) + ja.val) % 32 =
-                 ((b.val % 8) * (((stride % 256) / 4) % 32) + jb.val) % 32 := by
-        have h1m : ((a.val % 8) * ((stride % 256) / 4)) % 32 = ((a.val % 8) * (((stride % 256) / 4) % 32)) % 32 := by
-          rw [Nat.mul_mod, Nat.mul_mod (a.val % 8) (((stride % 256) / 4) % 32), Nat.mod_mod]
-        have h2m : ((b.val % 8) * ((stride % 256) / 4)) % 32 = ((b.val % 8) * (((stride % 256) / 4) % 32)) % 32 := by
-          rw [Nat.mul_mod, Nat.mul_mod (b.val % 8) (((stride % 256) / 4) % 32), Nat.mod_mod]
-        omega
-      obtain ⟨hmod8, hj⟩ := mod32_b128_inj (a.val % 8) (b.val % 8) ja.val jb.val (((stride % 256) / 4) % 32)
-        (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) ja.isLt jb.isLt (Nat.mod_lt _ (by decide)) (by omega) hk'
-      exact ⟨Fin.ext (by omega), Fin.ext hj⟩
-    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
-    have hk1 : k1.val < 16 := k1.isLt
-    have hk2 : k2.val < 16 := k2.isLt
-    have hk3 : k3.val < 16 := k3.isLt
-    by_cases h12g : k1.val / 8 = k2.val / 8
-    · exact Or.inl (hpair k1 k2 j1 j2 h12g h12)
-    · by_cases h13g : k1.val / 8 = k3.val / 8
-      · exact Or.inr (Or.inl (hpair k1 k3 j1 j3 h13g (h12.trans h23)))
-      · exact Or.inr (Or.inr (hpair k2 k3 j2 j3 (by omega) h23))
+  · intro _ p k1 k2 j1 j2 hbank
+    simp only [AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at hbank
+    have hj1 : j1.val < 4 := j1.isLt
+    have hj2 : j2.val < 4 := j2.isLt
+    have hj : j1.val = j2.val := by
+      have hm1 : ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k1).val * ((stride % 256) / 4)) % 4 = 0 := by
+        rw [Nat.mul_mod]; have : ((stride % 256) / 4) % 4 = 0 := by omega
+        rw [this, Nat.mul_zero]
+      have hm2 : ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k2).val * ((stride % 256) / 4)) % 4 = 0 := by
+        rw [Nat.mul_mod]; have : ((stride % 256) / 4) % 4 = 0 := by omega
+        rw [this, Nat.mul_zero]
+      omega
+    have hmul : ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k1).val * ((stride % 256) / 4)) % 32 =
+        ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k2).val * ((stride % 256) / 4)) % 32 := by omega
+    have hdec : ∀ (p' : Fin 8) (a b : Fin 8) (q : Fin 8),
+        ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p' a).val * (8 * q.val + 4)) % 32 =
+          ((AmdLdsWidth.b128.phaseLaneK .cdna3 .load p' b).val * (8 * q.val + 4)) % 32 → a = b := by decide
+    have hq : (stride % 256) / 4 = 8 * (((stride % 256) / 4) / 8) + 4 := by omega
+    rw [hq] at hmul
+    exact ⟨hdec p k1 k2 ⟨((stride % 256) / 4) / 8, by omega⟩ hmul, Fin.ext hj⟩
+  · intro hne; exact absurd rfl hne
 
 /-- **Universal AMD CDNA4 `b32` Column-Stride Theorem (`∀ base stride : Nat`):**
     Any odd multiple of 4 bytes (`stride % 8 = 4`) is conflict-free on CDNA4 (`gfx950`, 32-bank path). -/
@@ -580,35 +567,32 @@ theorem amd_cdna4_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
 
 /-- **Universal AMD CDNA4 `b128` Column-Stride Theorem (`∀ base stride : Nat`):**
     Any odd multiple of 16 bytes (`stride % 32 = 16`) achieves 0 `SQ_LDS_BANK_CONFLICT` stalls
-    on CDNA4 (`gfx950`, 64-bank 2-cycle half-wavefront path) for ALL `base stride : Nat`! -/
+    on CDNA4 (`gfx950`, 64-bank `4 × 16` quad-parity `ds_read_b128` schedule) for ALL `base stride : Nat`,
+    because each 16-lane parity phase `{q0,q3,q5,q6}` and `{q1,q2,q4,q7}` bijects onto `{0..15} mod 16`. -/
 theorem amd_cdna4_col_stride_b128_bcf (base stride : Nat) (hmod : stride % 32 = 16) :
     AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna4 .b128 base stride (by omega)
-  · intro h1; simp [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, AmdGpuArch.effective] at h1
-  · intro _ p k1 k2 k3 j1 j2 j3 h12 h23
-    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
-    rw [Nat.add_mul, Nat.add_mul] at h12
-    rw [Nat.add_mul, Nat.add_mul] at h23
-    have h4 : (stride % 256) / 4 = 4 * (((stride % 256) / 4) / 4) := by omega
-    have hp32 : (p.val * 32 * ((stride % 256) / 4)) % 64 = 0 := by
-      have hm : p.val * 32 * ((stride % 256) / 4) = 64 * (p.val * 2 * (((stride % 256) / 4) / 4)) := by
-        rw [congrArg (p.val * 32 * ·) h4]
-        have h324 : 32 * 4 = 64 * 2 := rfl
-        calc p.val * 32 * (4 * (((stride % 256) / 4) / 4))
-            = (32 * 4) * (p.val * (((stride % 256) / 4) / 4)) := by ac_rfl
-          _ = (64 * 2) * (p.val * (((stride % 256) / 4) / 4)) := by rw [h324]
-          _ = 64 * (p.val * 2 * (((stride % 256) / 4) / 4)) := by ac_rfl
+  · intro _ p k1 k2 j1 j2 hbank
+    simp only [AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at hbank
+    have hj1 : j1.val < 4 := j1.isLt
+    have hj2 : j2.val < 4 := j2.isLt
+    have hj : j1.val = j2.val := by
+      have hm1 : ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * ((stride % 256) / 4)) % 4 = 0 := by
+        rw [Nat.mul_mod]; have : ((stride % 256) / 4) % 4 = 0 := by omega
+        rw [this, Nat.mul_zero]
+      have hm2 : ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * ((stride % 256) / 4)) % 4 = 0 := by
+        rw [Nat.mul_mod]; have : ((stride % 256) / 4) % 4 = 0 := by omega
+        rw [this, Nat.mul_zero]
       omega
-    have h12' : (k1.val * ((stride % 256) / 4) + j1.val) % 64 =
-        (k2.val * ((stride % 256) / 4) + j2.val) % 64 := by omega
-    have h23' : (k2.val * ((stride % 256) / 4) + j2.val) % 64 =
-        (k3.val * ((stride % 256) / 4) + j3.val) % 64 := by omega
-    rcases mod64_b128_pigeonhole k1.val k2.val k3.val j1.val j2.val j3.val ((stride % 256) / 4)
-        k1.isLt k2.isLt k3.isLt j1.isLt j2.isLt j3.isLt (by omega) h12' h23' with
-      ⟨hk, hj⟩ | ⟨hk, hj⟩ | ⟨hk, hj⟩
-    · exact Or.inl ⟨Fin.ext hk, Fin.ext hj⟩
-    · exact Or.inr (Or.inl ⟨Fin.ext hk, Fin.ext hj⟩)
-    · exact Or.inr (Or.inr ⟨Fin.ext hk, Fin.ext hj⟩)
+    have hmul : ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * ((stride % 256) / 4)) % 64 =
+        ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * ((stride % 256) / 4)) % 64 := by omega
+    have hdec : ∀ (p' : Fin 4) (a b : Fin 16) (q : Fin 8),
+        ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' a).val * (8 * q.val + 4)) % 64 =
+          ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' b).val * (8 * q.val + 4)) % 64 → a = b := by decide
+    have hq : (stride % 256) / 4 = 8 * (((stride % 256) / 4) / 8) + 4 := by omega
+    rw [hq] at hmul
+    exact ⟨hdec p k1 k2 ⟨((stride % 256) / 4) / 8, by omega⟩ hmul, Fin.ext hj⟩
+  · intro hne; exact absurd rfl hne
 
 /-- **Universal `llama.cpp#34262` Theorem on BOTH AMD CDNA3 (`gfx942`) AND CDNA4 (`gfx950`):**
     For ALL `base nbatch` with `nbatch % 32 = 28` (including `DKQ=112`), dropping `+4` float
@@ -817,9 +801,9 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
     omega
   · intro p
     unfold AmdPhaseConflictFree MaskedAmdPhaseConflictFree
-    have hbc : AmdLdsWidth.b128.baselineCyclesK .cdna4 .load ≠ 1 := by decide
+    have hbc : AmdLdsWidth.b128.baselineCyclesK .cdna4 .load = 1 := rfl
     simp only [hbc, ↓reduceIte]
-    intro k1 k2 k3 j1 j2 j3 _ _ _ h12 h23
+    intro k1 k2 j1 j2 _ _ h12
     have hpow : 2 ^ logRowB = 256 * 2 ^ (logRowB - 8) := by
       have h8 : logRowB = 8 + (logRowB - 8) := by omega
       calc 2 ^ logRowB = 2 ^ (8 + (logRowB - 8)) := congrArg (2 ^ ·) h8
@@ -827,46 +811,24 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
         _ = 256 * 2 ^ (logRowB - 8) := rfl
     have he1 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val (by omega)
     have he2 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val (by omega)
-    have he3 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val (by omega)
     rw [he1, he2] at h12
-    rw [he2, he3] at h23
-    rw [he1, he2, he3]
-    have hl1 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val % 16 = k1.val % 16 := by
-      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
-    have hl2 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val % 16 = k2.val % 16 := by
-      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
-    have hl3 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val % 16 = k3.val % 16 := by
-      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
-    rw [hl1, hl2] at h12
-    rw [hl2, hl3] at h23
-    simp only [amdBankOfWK, amdWordAddr, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
+    rw [he1, he2]
+    simp only [amdBankOfWK, amdWordAddr, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12
     have hmul1 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * 2 ^ logRowB =
         256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
     have hmul2 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * 2 ^ logRowB =
         256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
-    have hmul3 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val * 2 ^ logRowB =
-        256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
     rw [hmul1, hmul2] at h12
-    rw [hmul2, hmul3] at h23
-    have hk1 : k1.val < 32 := k1.isLt
-    have hk2 : k2.val < 32 := k2.isLt
-    have hk3 : k3.val < 32 := k3.isLt
     have hj1 : j1.val < 4 := j1.isLt
     have hj2 : j2.val < 4 := j2.isLt
-    have hj3 : j3.val < 4 := j3.isLt
     have hj12 : j1 = j2 := Fin.ext (by omega)
-    have hj23 : j2 = j3 := Fin.ext (by omega)
-    have hmod12 : k1.val % 16 = k2.val % 16 := by omega
-    have hmod23 : k2.val % 16 = k3.val % 16 := by omega
-    by_cases h_12 : k1 = k2
-    · exact Or.inl (by rw [h_12, hj12])
-    · by_cases h_13 : k1 = k3
-      · exact Or.inr (Or.inl (by rw [h_13, hj12, hj23]))
-      · have h_23 : k2 = k3 := Fin.ext (by
-          have hne1 : k1.val ≠ k2.val := fun h => h_12 (Fin.ext h)
-          have hne2 : k1.val ≠ k3.val := fun h => h_13 (Fin.ext h)
-          omega)
-        exact Or.inr (Or.inr (by rw [h_23, hj23]))
+    have hmod12 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val % 16 =
+        (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val % 16 := by omega
+    have hbij : ∀ (p' : Fin 4) (a b : Fin 16),
+        (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' a).val % 16 =
+          (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' b).val % 16 → a = b := by decide
+    have hk12 : k1 = k2 := hbij p k1 k2 hmod12
+    rw [hk12, hj12]
   · by_cases h8 : logRowB = 8
     · subst h8
       exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .store .b128 fullWaveMask64 _).mp (by decide)
@@ -1559,6 +1521,29 @@ theorem swizzledAccessesInBounds_amd_iff (arch : ParamArch)
       ∀ l : Fin 64, sw.applyNat (addr64 l) + vecBytes ≤ bufBytes := by
   rcases hamd with rfl | rfl | rfl <;> simp [swizzledAccessesInBounds, List.mem_finRange]
 
+/-- Check that every lane's swizzled address is aligned to `alignBytes` (`alignBytes > 0`) for the
+    architecture's native warp/wavefront width (`Fin 32` on NVIDIA, `Fin 64` on AMD CDNA3/CDNA4). -/
+def swizzledAccessesAligned (arch : ParamArch) (sw : Swizzle) (alignBytes : Nat)
+    (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool :=
+  match arch with
+  | .sm90 | .sm100 =>
+      (List.finRange 32).all fun l => decide (sw.applyNat (addr32 l) % alignBytes = 0)
+  | .cdna3 | .cdna4 | .cdna3And4 =>
+      (List.finRange 64).all fun l => decide (sw.applyNat (addr64 l) % alignBytes = 0)
+
+theorem swizzledAccessesAligned_nv_iff (arch : ParamArch) (hnv : arch = .sm90 ∨ arch = .sm100)
+    (sw : Swizzle) (alignBytes : Nat) (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) :
+    swizzledAccessesAligned arch sw alignBytes addr32 addr64 = true ↔
+      ∀ l : Fin 32, sw.applyNat (addr32 l) % alignBytes = 0 := by
+  rcases hnv with rfl | rfl <;> simp [swizzledAccessesAligned, List.mem_finRange]
+
+theorem swizzledAccessesAligned_amd_iff (arch : ParamArch)
+    (hamd : arch = .cdna3 ∨ arch = .cdna4 ∨ arch = .cdna3And4)
+    (sw : Swizzle) (alignBytes : Nat) (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) :
+    swizzledAccessesAligned arch sw alignBytes addr32 addr64 = true ↔
+      ∀ l : Fin 64, sw.applyNat (addr64 l) % alignBytes = 0 := by
+  rcases hamd with rfl | rfl | rfl <;> simp [swizzledAccessesAligned, List.mem_finRange]
+
 /-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`kind`/`w`.
     Uses the soundness-proved `fastNvBcf`/`fastAmdBcf` fast path for `.load` (~20× faster under
     `decide`), and dispatches directly to `fastMaskedBankStats`/`fastMaskedAmdLdsStats` with the
@@ -1602,15 +1587,23 @@ def checkSwizzledAddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWid
 
 /-- Check a single point in a parametric swizzle family for:
     1. Bijectivity (`|S| ≥ B`),
-    2. Vector-alignment preservation (`2^M ≥ vecBytes`),
+    2. Vector width & alignment safety (`pt.vecBytes ≥ w.bytesPerAccess`, `2^M ≥ pt.vecBytes`,
+       and every lane's swizzled load/store address aligned to `w.bytesPerAccess`),
     3. Buffer span safety (`bufBytes > 0 ∧ bufBytes % spanSize = 0`),
-    4. Allocation in-bounds safety for all warp/wavefront lanes on BOTH loads and stores,
+    4. Allocation in-bounds safety for all warp/wavefront lanes on BOTH loads and stores
+       (covering `[sw(addr l), sw(addr l) + pt.vecBytes)`, hence `[sw(addr l), sw(addr l) + w.bytesPerAccess)`),
     5. 0 bank conflicts on BOTH column-strided loads (`.load`) AND row-strided stores (`.store`). -/
 def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) :
     Option ParamFailureKind :=
   if !(pt.swizzle.B ≤ pt.swizzle.S.natAbs) then
     some .nonBijectiveSwizzle
-  else if !(2 ^ pt.swizzle.M ≥ pt.vecBytes) then
+  else if !(pt.vecBytes ≥ w.bytesPerAccess && 2 ^ pt.swizzle.M ≥ pt.vecBytes) then
+    some .vectorAlignmentBroken
+  else if !(swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+              (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+              (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) &&
+            swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+              (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)) then
     some .vectorAlignmentBroken
   else if !(pt.bufBytes > 0 && pt.bufBytes % pt.swizzle.spanSize == 0) then
     some .bufferSpanMismatch
@@ -1635,12 +1628,20 @@ def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
         none
 
 /-- Declarative soundness predicate for a `ParamSwizzlePoint`:
-    bijective (`Swizzle.Valid`), vector-alignment preserving, buffer-span safe,
-    in-bounds across all active lanes (`Fin 32` / `Fin 64`) on both reads and writes, and
-    bank-conflict-free under `.load` semantics for reads and `.store` semantics for writes. -/
+    bijective (`Swizzle.Valid`), vector-width and alignment safe (`pt.vecBytes ≥ w.bytesPerAccess`,
+    `2^M ≥ pt.vecBytes`, and every lane's swizzled read/write address aligned to `w.bytesPerAccess`),
+    buffer-span safe, in-bounds across all active lanes (`Fin 32` / `Fin 64`) on both reads and
+    writes, and bank-conflict-free under `.load` semantics for reads and `.store` semantics for
+    writes. -/
 def ParamSwizzlePointValid (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) : Prop :=
   pt.swizzle.Valid ∧
+  pt.vecBytes ≥ w.bytesPerAccess ∧
   2 ^ pt.swizzle.M ≥ pt.vecBytes ∧
+  swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+    (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+    (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) = true ∧
+  swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+    (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) = true ∧
   pt.bufBytes > 0 ∧
   pt.bufBytes % pt.swizzle.spanSize = 0 ∧
   swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
@@ -1654,6 +1655,28 @@ def ParamSwizzlePointValid (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
   (checkSwizzledAddrClean arch .store w pt.swizzle
     (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)).1 = true
 
+theorem ParamSwizzlePointValid.accessWidth_in_bounds_nv {arch : ParamArch}
+    (hnv : arch = .sm90 ∨ arch = .sm100) {w : AccessWidth} {pt : ParamSwizzlePoint}
+    (hv : ParamSwizzlePointValid arch w pt) :
+    (∀ l : Fin 32, pt.swizzle.applyNat (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes l) + w.bytesPerAccess ≤ pt.bufBytes) ∧
+    (∀ l : Fin 32, pt.swizzle.applyNat (l.val * pt.vecBytes) + w.bytesPerAccess ≤ pt.bufBytes) := by
+  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _⟩
+  have hrd := (swizzledAccessesInBounds_nv_iff arch hnv _ _ _ _ _).mp hbdRd
+  have hwr := (swizzledAccessesInBounds_nv_iff arch hnv _ _ _ _ _).mp hbdWr
+  exact ⟨fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hrd l),
+         fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hwr l)⟩
+
+theorem ParamSwizzlePointValid.accessWidth_in_bounds_amd {arch : ParamArch}
+    (hamd : arch = .cdna3 ∨ arch = .cdna4 ∨ arch = .cdna3And4) {w : AccessWidth} {pt : ParamSwizzlePoint}
+    (hv : ParamSwizzlePointValid arch w pt) :
+    (∀ l : Fin 64, pt.swizzle.applyNat (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes l) + w.bytesPerAccess ≤ pt.bufBytes) ∧
+    (∀ l : Fin 64, pt.swizzle.applyNat (l.val * pt.vecBytes) + w.bytesPerAccess ≤ pt.bufBytes) := by
+  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _⟩
+  have hrd := (swizzledAccessesInBounds_amd_iff arch hamd _ _ _ _ _).mp hbdRd
+  have hwr := (swizzledAccessesInBounds_amd_iff arch hamd _ _ _ _ _).mp hbdWr
+  exact ⟨fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hrd l),
+         fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hwr l)⟩
+
 theorem checkParamSwizzlePoint_none_sound (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint)
     (h : checkParamSwizzlePoint arch w pt = none) :
     ParamSwizzlePointValid arch w pt := by
@@ -1661,44 +1684,61 @@ theorem checkParamSwizzlePoint_none_sound (arch : ParamArch) (w : AccessWidth) (
   unfold ParamSwizzlePointValid Swizzle.Valid
   by_cases h1 : pt.swizzle.B ≤ pt.swizzle.S.natAbs
   · simp only [h1] at h
-    by_cases h2 : 2 ^ pt.swizzle.M ≥ pt.vecBytes
-    · simp only [h2] at h
-      by_cases h3 : pt.bufBytes > 0 ∧ pt.bufBytes % pt.swizzle.spanSize = 0
-      · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = true := by
-          simp [h3.1, h3.2]
-        simp only [h3b, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-        cases hbdRd : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
-            (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
-            (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
-        | false => simp [hbdRd] at h
+    by_cases hvec : pt.vecBytes ≥ w.bytesPerAccess ∧ 2 ^ pt.swizzle.M ≥ pt.vecBytes
+    · have hvecb : (decide (pt.vecBytes ≥ w.bytesPerAccess) && decide (2 ^ pt.swizzle.M ≥ pt.vecBytes)) = true := by
+        simp [hvec.1, hvec.2]
+      simp only [hvecb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+      cases halRd : swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+          (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+          (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
+      | false => simp [halRd] at h
+      | true =>
+        cases halWr : swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
+            (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+        | false => simp [halRd, halWr] at h
         | true =>
-          cases hbdWr : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
-              (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
-          | false => simp [hbdRd, hbdWr] at h
-          | true =>
-            simp only [hbdRd, hbdWr, Bool.and_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-            cases hrd : checkSwizzledAddrClean arch .load w pt.swizzle
+          simp only [halRd, halWr, Bool.and_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+          by_cases h3 : pt.bufBytes > 0 ∧ pt.bufBytes % pt.swizzle.spanSize = 0
+          · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = true := by
+              simp [h3.1, h3.2]
+            simp only [h3b, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            cases hbdRd : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
                 (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
                 (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
-            | mk rdOk rdWay =>
-              rw [hrd] at h
-              cases rdOk
-              · simp at h
-              · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                cases hwr : checkSwizzledAddrClean arch .store w pt.swizzle
-                    (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
-                | mk wrOk wrWay =>
-                  rw [hwr] at h
-                  cases wrOk
+            | false => simp [hbdRd] at h
+            | true =>
+              cases hbdWr : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+                  (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+              | false => simp [hbdRd, hbdWr] at h
+              | true =>
+                simp only [hbdRd, hbdWr, Bool.and_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                cases hrd : checkSwizzledAddrClean arch .load w pt.swizzle
+                    (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+                    (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
+                | mk rdOk rdWay =>
+                  rw [hrd] at h
+                  cases rdOk
                   · simp at h
-                  · exact ⟨h1, h2, h3.1, h3.2, rfl, rfl, by simp, by simp⟩
-      · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = false := by
-          by_cases ha : pt.bufBytes > 0
-          · have hb : pt.bufBytes % pt.swizzle.spanSize ≠ 0 := fun heq => h3 ⟨ha, heq⟩
-            simp [ha, hb]
-          · simp [ha]
-        simp [h3b] at h
-    · simp [h2] at h
+                  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                    cases hwr : checkSwizzledAddrClean arch .store w pt.swizzle
+                        (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+                    | mk wrOk wrWay =>
+                      rw [hwr] at h
+                      cases wrOk
+                      · simp at h
+                      · exact ⟨h1, hvec.1, hvec.2, rfl, rfl, h3.1, h3.2, rfl, rfl, by simp, by simp⟩
+          · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = false := by
+              by_cases ha : pt.bufBytes > 0
+              · have hb : pt.bufBytes % pt.swizzle.spanSize ≠ 0 := fun heq => h3 ⟨ha, heq⟩
+                simp [ha, hb]
+              · simp [ha]
+            simp [h3b] at h
+    · have hvecb : (decide (pt.vecBytes ≥ w.bytesPerAccess) && decide (2 ^ pt.swizzle.M ≥ pt.vecBytes)) = false := by
+        by_cases ha : pt.vecBytes ≥ w.bytesPerAccess
+        · have hb : ¬ (2 ^ pt.swizzle.M ≥ pt.vecBytes) := fun hle => hvec ⟨ha, hle⟩
+          simp [ha, hb]
+        · simp [ha]
+      simp [hvecb] at h
   · simp [h1] at h
 
 /-- Exhaustively verify every point in a parametric swizzle grid, returning the first
@@ -1798,15 +1838,16 @@ def ParamVerdict.toStr : ParamVerdict → String
   | .alwaysConflict => "ALWAYS_CONFLICT"
 
 structure SymbolicParamAnalysis where
-  paramName    : String
-  modulus      : Nat
-  alignStep    : Nat
-  verdict      : ParamVerdict
-  precondition : String
-  goodResidues : List Nat
-  badResidues  : List Nat
-  worstWay     : Nat
-  worstWitness : Option Nat
+  paramName           : String
+  modulus             : Nat
+  alignStep           : Nat
+  verdict             : ParamVerdict
+  precondition        : String
+  goodResidues        : List Nat
+  badResidues         : List Nat
+  worstWay            : Nat
+  worstWitness        : Option Nat
+  allGoodBankDistinct : Bool := false
   deriving Repr, BEq
 
 /-- Summarize a set of clean byte residues modulo `modulus` (step `step`) into a crisp,
@@ -1872,12 +1913,15 @@ private def evalActiveLanes64 (mask : Nat) (f : Fin 64 → Nat) : Array Nat := I
 
 /-- Synthesize exact modular preconditions for an AMD CDNA3/CDNA4 LDS site parameterized by
     a single symbolic runtime parameter `p : Nat` (`evalAt p`). Uses `modulus = 256` on CDNA4
-    (`64` banks × `4B`) and `128` on CDNA3 (`32` banks × `4B`), evaluating at `pRep = r + modulus`. -/
+    (`64` banks × `4B`) and `128` on CDNA3 (`32` banks × `4B`), evaluating at `pRep = r + modulus`.
+    When `evalAt1?` is provided (dual-request `ds_read2*`/`ds_write2*`), both requests are
+    evaluated under the silicon-validated 32-bank `.cdna3` dual-request model. -/
 def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (evalAt : Nat → Fin 64 → Nat) (alignStep : Nat := 4)
-    (effPeriod : Nat := 0) : SymbolicParamAnalysis := Id.run do
+    (effPeriod : Nat := 0) (evalAt1? : Option (Nat → Fin 64 → Nat) := none) :
+    SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
-  let baseMod := match arch with | .cdna3 => 128 | .cdna4 => 256
+  let baseMod := if evalAt1?.isSome then 128 else match arch with | .cdna3 => 128 | .cdna4 => 256
   let modulus := if effPeriod > baseMod then effPeriod else baseMod
   if (mask &&& (mask - 1)) == 0 then
     let allGood := (List.range (modulus / step)).map (· * step)
@@ -1885,7 +1929,8 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
       paramName := pname, modulus := modulus, alignStep := step,
       verdict := .alwaysBcf,
       precondition := summarizeResiduePrecondition pname modulus step allGood [],
-      goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none
+      goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none,
+      allGoodBankDistinct := true
     }
   let effP :=
     if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ step && modulus % effPeriod == 0 && effPeriod % step == 0 then
@@ -1896,12 +1941,27 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
   let mut badA : Array Nat := #[]
   let mut worstWay : Nat := 1
   let mut worstWit : Option Nat := none
+  let mut allGoodDistinct : Bool := true
   for i in [0:nSteps] do
     let r := i * step
     let pRep := r + modulus
     let addrs := evalActiveLanes64 mask (evalAt pRep)
-    let (ok, mw, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+    let (ok, mw, noBcastOk) :=
+      match evalAt1? with
+      | none =>
+          let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+          (ok0, mw0, !ok0 || fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs)
+      | some eval1 =>
+          let addrs1 := evalActiveLanes64 mask (eval1 pRep)
+          let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs
+          let (ok1, mw1, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs1
+          let okBoth := ok0 && ok1
+          let nb := !okBoth || (fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs &&
+                                fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs1)
+          (okBoth, max mw0 mw1, nb)
     if ok then
+      if !noBcastOk then
+        allGoodDistinct := false
       goodA := goodA.push r
     else
       if mw > worstWay || worstWit.isNone then
@@ -1919,16 +1979,18 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
     paramName := pname, modulus := modulus, alignStep := step,
     verdict := verdict, precondition := pre,
     goodResidues := good, badResidues := bad,
-    worstWay := worstWay, worstWitness := worstWit
+    worstWay := worstWay, worstWitness := worstWit,
+    allGoodBankDistinct := allGoodDistinct
   }
 
 /-- Loop-IV-aware NVIDIA symbolic parameter analysis: checks `k ∈ [0..kIters-1]` for each
     residue `r`, ensuring conflicts on non-zero loop iterations `k > 0` are never missed.
-    When `effPeriod` divides `128` (e.g. `32` for `int32` element strides or `1` for
-    lane-uniform additive shifts), evaluates only `effPeriod / step` residues and tiles. -/
+    When `forceCompact = true` (unresolved predicate on a compactable `b64`/`b128` load),
+    evaluates under conservative merged-phase compaction (`CompactedBankConflictFree`). -/
 def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (evalAt : Nat → Nat → Fin 32 → Nat) (alignStep : Nat := 4)
-    (kIters : Nat := 1) (effPeriod : Nat := 0) (maxSamples : Nat := 128) : SymbolicParamAnalysis := Id.run do
+    (kIters : Nat := 1) (effPeriod : Nat := 0) (maxSamples : Nat := 128)
+    (forceCompact : Bool := false) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
   let modulus := if effPeriod > 128 then effPeriod else 128
   if (mask &&& (mask - 1)) == 0 then
@@ -1937,7 +1999,8 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
       paramName := pname, modulus := modulus, alignStep := step,
       verdict := .alwaysBcf,
       precondition := summarizeResiduePrecondition pname modulus step allGood [],
-      goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none
+      goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none,
+      allGoodBankDistinct := true
     }
   let effP :=
     if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ step && modulus % effPeriod == 0 && effPeriod % step == 0 then
@@ -1946,21 +2009,27 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
   let rawSteps := max 1 (effP / step)
   let nSteps := min rawSteps (max 1 maxSamples)
   let nk := if nSteps > 32 then min 2 (max 1 kIters) else max 1 kIters
+  let compacts := forceCompact || w.loadCompacts kind mask
   let mut goodA : Array Nat := #[]
   let mut badA : Array Nat := #[]
   let mut worstWay : Nat := 1
   let mut worstWit : Option Nat := none
+  let mut allGoodDistinct : Bool := true
   for i in [0:nSteps] do
     let r := i * step
     let pRep := r + modulus
     let mut allOk := true
+    let mut allNoBcast := true
     let mut maxW : Nat := 1
     for kVal in [0:nk] do
       let addrs := evalActiveLanes32 mask (evalAt pRep kVal)
-      let (ok1, mw1, _) := fastMaskedBankStatsArr kind w mask addrs
+      let (ok1, mw1, _) := fastMaskedBankStatsArrC kind w compacts mask addrs
       if !ok1 then allOk := false
+      else if !(fastMaskedBankStatsArrC .atomic w compacts mask addrs).1 then
+        allNoBcast := false
       if mw1 > maxW then maxW := mw1
     if allOk then
+      if !allNoBcast then allGoodDistinct := false
       goodA := goodA.push r
     else
       if maxW > worstWay || worstWit.isNone then
@@ -1978,7 +2047,8 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
     paramName := pname, modulus := modulus, alignStep := step,
     verdict := verdict, precondition := pre,
     goodResidues := good, badResidues := bad,
-    worstWay := worstWay, worstWitness := worstWit
+    worstWay := worstWay, worstWitness := worstWit,
+    allGoodBankDistinct := allGoodDistinct
   }
 
 /-- Single-iteration NVIDIA symbolic parameter analysis (`kIters = 1`). -/
@@ -1989,17 +2059,18 @@ def analyzeNvidiaSymbolicParam (pname : String) (kind : AccessKind) (w : AccessW
 
 /-- 2-parameter symbolic analysis result (e.g., `(row_stride, col_offset)` or `(N, K)`). -/
 structure SymbolicParamAnalysis2 where
-  param1       : String
-  param2       : String
-  modulus      : Nat
-  step1        : Nat
-  step2        : Nat
-  verdict      : ParamVerdict
-  precondition : String
-  goodPairs    : Nat
-  totalPairs   : Nat
-  worstWay     : Nat
-  worstWitness : Option (Nat × Nat)
+  param1              : String
+  param2              : String
+  modulus             : Nat
+  step1               : Nat
+  step2               : Nat
+  verdict             : ParamVerdict
+  precondition        : String
+  goodPairs           : Nat
+  totalPairs          : Nat
+  worstWay            : Nat
+  worstWitness        : Option (Nat × Nat)
+  allGoodBankDistinct : Bool := false
   deriving Repr, BEq
 
 private def summarize2DPrecondition (p1 p2 : String) (modulus step1 step2 : Nat)
@@ -2078,15 +2149,17 @@ private def summarize2DPrecondition (p1 p2 : String) (modulus step1 step2 : Nat)
 def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (evalAt : Nat → Nat → Nat → Fin 32 → Nat)
     (step1 step2 : Nat) (kIters : Nat := 1)
-    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16) : SymbolicParamAnalysis2 := Id.run do
-  let modulus := 128
+    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16)
+    (forceCompact : Bool := false) : SymbolicParamAnalysis2 := Id.run do
+  let modulus := max 128 (max effP1 effP2)
   let effS1 := max 1 step1
   let effS2 := max 1 step2
   if (mask &&& (mask - 1)) == 0 then
     return {
       param1 := p1, param2 := p2, modulus := modulus, step1 := effS1, step2 := effS2,
       verdict := .alwaysBcf, precondition := s!"∀ ({p1}, {p2}): always bank-conflict-free",
-      goodPairs := 1, totalPairs := 1, worstWay := 1, worstWitness := none
+      goodPairs := 1, totalPairs := 1, worstWay := 1, worstWitness := none,
+      allGoodBankDistinct := true
     }
   let p1Lim := if effP1 > 0 && effP1 < modulus && effP1 ≥ effS1 && modulus % effP1 == 0 then effP1 else modulus
   let p2Lim := if effP2 > 0 && effP2 < modulus && effP2 ≥ effS2 && modulus % effP2 == 0 then effP2 else modulus
@@ -2096,22 +2169,28 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
   let r1s : Array Nat := (Array.range n1).map (· * effS1)
   let r2s : Array Nat := (Array.range n2).map (· * effS2)
   let nk := if n1 * n2 > 64 then 1 else max 1 (min 4 kIters)
+  let compacts := forceCompact || w.loadCompacts kind mask
   let mut gridOk : Array Bool := Array.replicate (n1 * n2) false
   let mut goodCount : Nat := 0
   let mut worstWay : Nat := 1
   let mut worstWit : Option (Nat × Nat) := none
+  let mut allGoodDistinct : Bool := true
   for i in [0:n1] do
     let p1Rep := r1s[i]! + modulus
     for j in [0:n2] do
       let p2Rep := r2s[j]! + modulus
       let mut allOk := true
+      let mut allNoBcast := true
       let mut maxW : Nat := 1
       for kVal in [0:nk] do
         let addrs := evalActiveLanes32 mask (evalAt p1Rep p2Rep kVal)
-        let (ok1, mw1, _) := fastMaskedBankStatsArr kind w mask addrs
+        let (ok1, mw1, _) := fastMaskedBankStatsArrC kind w compacts mask addrs
         if !ok1 then allOk := false
+        else if !(fastMaskedBankStatsArrC .atomic w compacts mask addrs).1 then
+          allNoBcast := false
         if mw1 > maxW then maxW := mw1
       if allOk then
+        if !allNoBcast then allGoodDistinct := false
         gridOk := gridOk.set! (i * n2 + j) true
         goodCount := goodCount + 1
       else
@@ -2128,23 +2207,27 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
     param1 := p1, param2 := p2, modulus := modulus, step1 := effS1, step2 := effS2,
     verdict := verdict, precondition := pre,
     goodPairs := goodCount, totalPairs := total,
-    worstWay := worstWay, worstWitness := worstWit
+    worstWay := worstWay, worstWitness := worstWit,
+    allGoodBankDistinct := allGoodDistinct
   }
 
 /-- 2-parameter AMD CDNA3/CDNA4 symbolic analysis (`evalAt p1 p2 l`) with O(1) flat grid table
-    and optional effective period caps `effP1`, `effP2`. -/
+    and optional effective period caps `effP1`, `effP2` (plus optional dual-request `evalAt1?`). -/
 def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (evalAt : Nat → Nat → Fin 64 → Nat)
     (step1 step2 : Nat)
-    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16) : SymbolicParamAnalysis2 := Id.run do
-  let modulus := match arch with | .cdna3 => 128 | .cdna4 => 256
+    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16)
+    (evalAt1? : Option (Nat → Nat → Fin 64 → Nat) := none) : SymbolicParamAnalysis2 := Id.run do
+  let baseMod := if evalAt1?.isSome then 128 else match arch with | .cdna3 => 128 | .cdna4 => 256
+  let modulus := max baseMod (max effP1 effP2)
   let effS1 := max 1 step1
   let effS2 := max 1 step2
   if (mask &&& (mask - 1)) == 0 then
     return {
       param1 := p1, param2 := p2, modulus := modulus, step1 := effS1, step2 := effS2,
       verdict := .alwaysBcf, precondition := s!"∀ ({p1}, {p2}): always bank-conflict-free",
-      goodPairs := 1, totalPairs := 1, worstWay := 1, worstWitness := none
+      goodPairs := 1, totalPairs := 1, worstWay := 1, worstWitness := none,
+      allGoodBankDistinct := true
     }
   let p1Lim := if effP1 > 0 && effP1 < modulus && effP1 ≥ effS1 && modulus % effP1 == 0 then effP1 else modulus
   let p2Lim := if effP2 > 0 && effP2 < modulus && effP2 ≥ effS2 && modulus % effP2 == 0 then effP2 else modulus
@@ -2157,13 +2240,28 @@ def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : Access
   let mut goodCount : Nat := 0
   let mut worstWay : Nat := 1
   let mut worstWit : Option (Nat × Nat) := none
+  let mut allGoodDistinct : Bool := true
   for i in [0:n1] do
     let p1Rep := r1s[i]! + modulus
     for j in [0:n2] do
       let p2Rep := r2s[j]! + modulus
       let addrs := evalActiveLanes64 mask (evalAt p1Rep p2Rep)
-      let (ok1, mw1, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+      let (ok1, mw1, noBcastOk) :=
+        match evalAt1? with
+        | none =>
+            let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+            (ok0, mw0, !ok0 || fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs)
+        | some eval1 =>
+            let addrs1 := evalActiveLanes64 mask (eval1 p1Rep p2Rep)
+            let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs
+            let (ok1b, mw1b, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs1
+            let okBoth := ok0 && ok1b
+            let nb := !okBoth || (fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs &&
+                                  fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs1)
+            (okBoth, max mw0 mw1b, nb)
       if ok1 then
+        if !noBcastOk then
+          allGoodDistinct := false
         gridOk := gridOk.set! (i * n2 + j) true
         goodCount := goodCount + 1
       else
@@ -2180,7 +2278,8 @@ def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : Access
     param1 := p1, param2 := p2, modulus := modulus, step1 := effS1, step2 := effS2,
     verdict := verdict, precondition := pre,
     goodPairs := goodCount, totalPairs := total,
-    worstWay := worstWay, worstWitness := worstWit
+    worstWay := worstWay, worstWitness := worstWit,
+    allGoodBankDistinct := allGoodDistinct
   }
 
 /-! ### 5. Layer 3: Verified Parametric Rewrite Synthesis (Padding, Swizzle & GF(2) Families) -/
@@ -2218,11 +2317,11 @@ def rowStrideBothSidesClean (arch : ParamArch) (w : AccessWidth) (rowBytes : Nat
     bank-conflict-free on BOTH loads AND stores. -/
 def synthesizeParametricPad (arch : ParamArch) (w : AccessWidth) (elemBytes : Nat) :
     Option ParamPadRule :=
-  if elemBytes == 0 then none
+  let period := arch.bankCycleBytes
+  let alignBytes := max elemBytes w.bytesPerAccess
+  let nSteps := period / alignBytes
+  if elemBytes == 0 || elemBytes ≥ period || w.bytesPerAccess ≥ period || nSteps == 0 then none
   else
-    let period := arch.bankCycleBytes
-    let alignBytes := max elemBytes w.bytesPerAccess
-    let nSteps := period / alignBytes
     let residues := (List.range nSteps).map (· * alignBytes)
     let badRes := residues.filter fun rb => !rowStrideBothSidesClean arch w (rb + period)
     if badRes.isEmpty then
@@ -3153,7 +3252,7 @@ theorem maskedAmdLdsConflictFree_of_bv32_cdna4_b64
   have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
   have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
   rcases hres with heq | hne
-  · unfold amdWordKey amdBroadcastGroup amdWordAddr; dsimp only
+  · unfold amdWordKey amdBroadcastGroup amdWordAddr
     have hnat := congrArg BitVec.toNat heq
     rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at hnat
     dsimp only [l1, l2] at hnat

@@ -33,7 +33,8 @@ private def amdSiteToJson (s : AmdSiteResult) : String :=
     s!"\"active_mask\":{s.activeMask}",
     s!"\"active_lanes\":{s.activeLanes}",
     s!"\"in_loop\":{s.inLoop}",
-    "\"lean_verified\":true",
+    "\"evaluator\":\"tilecert_lean_native\"",
+    "\"cert_replayed\":false",
     s!"\"source_file\":{jsonOptStr s.sourceFile}",
     s!"\"source_line\":{jsonOptNat s.sourceLine}",
     s!"\"loop_depth\":{s.loopDepth}",
@@ -325,7 +326,7 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
       let wCtor := amdWidthLeanCtor ps.width
       match ps.affineColBase? with
       | some (base, sc) =>
-          if sc > 0 && ps.periodicityProved && ps.activeMask == fullWaveMask64 && ps.kind != .atomic then
+          if sc > 0 && ps.periodicityProved && ps.activeMask == fullWaveMask64 && ps.kind == .load then
             match k.arch, ps.width with
             | .cdna3, .b32 =>
                 lines := lines.push s!"/-- Universally verified AMDGPU CDNA3 parameter `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"

@@ -39,7 +39,25 @@ structure PtxParamSiteResult where
   alignStep2        : Nat := 1
   proofMethod       : String := "periodic_exact"
   bvCertExpr?       : Option String := none
+  forceCompacted    : Bool := false
   deriving Repr
+
+/-- Find the largest alignment divisor `s ∈ [16, 8, 4, 2, 1]` that divides EVERY aligned
+    residue `r ∈ [0, min 128 period)` (returning `1` if no non-trivial divisor divides all
+    aligned residues). Unlike single-witness probing, this can never skip aligned residues
+    outside a single subgroup (e.g. `u = 3`). -/
+private def findExactAlignStep (period : Nat) (alignedAt : Nat → Bool) : Nat := Id.run do
+  let lim := max 1 (min 128 period)
+  let mut anyAl := false
+  let mut g : Nat := 16
+  for r in [0:lim] do
+    if alignedAt (period + r) then
+      anyAl := true
+      if r > 0 then g := Nat.gcd g r
+  if !anyAl then return 1
+  for s in ([16, 8, 4, 2, 1] : List Nat) do
+    if g % s == 0 then return s
+  return 1
 
 structure PtxKernelResult where
   name                 : String
@@ -1211,14 +1229,30 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv then
                 expr.toBv32Lean? [(pv, "p")]
               else none
-            -- Check exact bit-window periodicity (need 7 bits for NVIDIA 128B bank cycle; allow up to 2^10 = 1024).
+            -- Check exact full-32-bit periodicity first (preserves both banks AND word-level
+            -- broadcasts), then fall back to low-7-bit bank periodicity (valid ONLY when
+            -- broadcast-invariant or strictly bank-distinct with zero broadcasts relied upon).
+            let fullBits? := expr.reqParamBits 32
+            let fullPeriod? : Option Nat :=
+              match fullBits? with
+              | some b => if b ≤ 10 then some (max 128 (1 <<< b)) else none
+              | none => none
             let reqBits? := expr.reqParamBits 7
-            let exactPeriod? : Option Nat :=
+            let bankPeriod? : Option Nat :=
               match reqBits? with
               | some b => if b ≤ 10 then some (max 128 (1 <<< b)) else none
               | none => none
+            let minReqPeriod : Nat :=
+              match reqBits? with
+              | some b => if b ≤ 10 then max 1 (1 <<< b) else 128
+              | none => 128
+            let fullWordPeriodic : Bool := fullPeriod?.isSome
+            let exactPeriod? : Option Nat :=
+              match fullPeriod? with
+              | some fp => some fp
+              | none => bankPeriod?
             -- If not directly periodic within 2^10, try sound warp-uniform abstraction of lane-independent subtrees.
-            let uniformAbs? : Option (SymbolicParamAnalysis × String) :=
+            let uniformAbs? : Option (SymbolicParamAnalysis × String × Nat) :=
               if exactPeriod?.isSome then none
               else
                 let (absExpr, absSubs) := expr.abstractUniformNonPeriodic 7
@@ -1226,33 +1260,57 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 else
                   match absExpr.reqParamBits 7, absExpr.paramVars? with
                   | some bAbs, some [uVar] =>
+                      let absFullPer? :=
+                        match absExpr.reqParamBits 32 with
+                        | some b32 => if b32 ≤ 10 then some (max 128 (1 <<< b32)) else none
+                        | none => none
+                      let absFullWord := absFullPer?.isSome
+                      let absBcastInv := !absExpr.hasL || absExpr.isAdditiveUniformInParam uVar
                       if bAbs ≤ 10 then
-                        let uPer := max 128 (1 <<< bAbs)
+                        let uPer := absFullPer?.getD (max 128 (1 <<< bAbs))
+                        let uMinReq := max 1 (1 <<< bAbs)
                         let uAligned (v : Nat) : Bool := Id.run do
                           for li in [0:32] do
                             if activeMask.testBit li then
                               if (absExpr.evalWithParam uVar v li 0) % alignReq != 0 then return false
                           return true
-                        let uStep := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => uAligned (uPer + s))).getD (max 4 ab)
+                        let uStep := findExactAlignStep uPer uAligned
                         let mulG := min uPer (absExpr.paramMulPow2 uVar)
-                        let baseP := max uStep (uPer / max 1 mulG)
+                        let baseP :=
+                          if absFullWord && !absBcastInv then max uStep uPer
+                          else max uStep (max uMinReq (uPer / max 1 mulG))
                         let effP :=
                           if absExpr.isAdditiveUniformInParam uVar then
                             if mulG ≥ 4 then uStep else min baseP (max uStep 4)
                           else baseP
-                        let uSamp := min 1024 (max 1 (effP / max 1 uStep))
-                        if effP / max 1 uStep ≤ 1024 then
+                        let uSteps := max 1 (effP / max 1 uStep)
+                        let uSamp := min 1024 uSteps
+                        if uSteps ≤ 1024 && (uSteps ≤ 32 || kIters ≤ 2) then
                           let a := analyzeNvidiaSymbolicParamLoop cleanName kind w activeMask
-                            (fun uVal kVal l => absExpr.evalWithParam uVar uVal l.val kVal) uStep kIters effP uSamp
-                          -- Sound over-approximation: ONLY ALWAYS_BCF and ALWAYS_CONFLICT transfer universally!
-                          if a.verdict == .alwaysBcf || a.verdict == .alwaysConflict then
-                            some (a, a.precondition ++ " (proved via warp-uniform abstraction)")
+                            (fun uVal kVal l => absExpr.evalWithParam uVar uVal l.val kVal) uStep kIters effP uSamp useCompacted
+                          -- Sound over-approximation: ONLY ALWAYS_BCF (when full-word/broadcast-invariant/bank-distinct)
+                          -- or ALWAYS_CONFLICT (when full-word/broadcast-invariant) transfer universally!
+                          let soundTransfer :=
+                            (a.verdict == .alwaysBcf && (absFullWord || absBcastInv || a.allGoodBankDistinct)) ||
+                            (a.verdict == .alwaysConflict && (absFullWord || absBcastInv))
+                          if soundTransfer then
+                            -- For bv_decide certs over the original param `p`, never inherit `uStep` from the
+                            -- abstracted scalar `uVar`; keep `1` (unconstrained `p : BitVec 32`)!
+                            some (a, a.precondition ++ " (proved via warp-uniform abstraction)", 1)
                           else none
                         else none
                       else none
                   | some bAbs, some [u1, u2] =>
+                      let absFullPer? :=
+                        match absExpr.reqParamBits 32 with
+                        | some b32 => if b32 ≤ 8 then some (max 128 (1 <<< b32)) else none
+                        | none => none
+                      let absFullWord := absFullPer?.isSome
+                      let absBcastInv := !absExpr.hasL ||
+                        (absExpr.isAdditiveUniformInParam u1 && absExpr.isAdditiveUniformInParam u2)
                       if bAbs ≤ 8 then
-                        let uPer := max 128 (1 <<< bAbs)
+                        let uPer := absFullPer?.getD (max 128 (1 <<< bAbs))
+                        let uMinReq := max 1 (1 <<< bAbs)
                         let al1 (v : Nat) : Bool := Id.run do
                           for li in [0:32] do
                             if activeMask.testBit li then
@@ -1263,89 +1321,105 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                             if activeMask.testBit li then
                               if (absExpr.evalWithParam2 u1 u2 uPer v li 0) % alignReq != 0 then return false
                           return true
-                        let s1 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al1 (uPer + s))).getD (max 4 ab)
-                        let s2 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al2 (uPer + s))).getD (max 4 ab)
+                        let s1 := findExactAlignStep uPer al1
+                        let s2 := findExactAlignStep uPer al2
                         let g1 := min uPer (absExpr.paramMulPow2 u1)
                         let g2 := min uPer (absExpr.paramMulPow2 u2)
-                        let p1 := if absExpr.isAdditiveUniformInParam u1 then (if g1 ≥ 4 then s1 else min (max s1 (uPer / max 1 g1)) (max s1 4)) else max s1 (uPer / max 1 g1)
-                        let p2 := if absExpr.isAdditiveUniformInParam u2 then (if g2 ≥ 4 then s2 else min (max s2 (uPer / max 1 g2)) (max s2 4)) else max s2 (uPer / max 1 g2)
-                        if p1 / max 1 s1 ≤ 16 && p2 / max 1 s2 ≤ 16 then
+                        let p1 :=
+                          if absFullWord && !absBcastInv then max s1 uPer
+                          else if absExpr.isAdditiveUniformInParam u1 then (if g1 ≥ 4 then s1 else min (max s1 (max uMinReq (uPer / max 1 g1))) (max s1 4))
+                          else max s1 (max uMinReq (uPer / max 1 g1))
+                        let p2 :=
+                          if absFullWord && !absBcastInv then max s2 uPer
+                          else if absExpr.isAdditiveUniformInParam u2 then (if g2 ≥ 4 then s2 else min (max s2 (max uMinReq (uPer / max 1 g2))) (max s2 4))
+                          else max s2 (max uMinReq (uPer / max 1 g2))
+                        let n1 := max 1 (p1 / max 1 s1)
+                        let n2 := max 1 (p2 / max 1 s2)
+                        if n1 ≤ 16 && n2 ≤ 16 && (n1 * n2 ≤ 64 || kIters ≤ 1) then
                           let a2 := analyzeNvidiaSymbolicParam2 cleanName cleanName kind w activeMask
-                            (fun v1 v2 kVal l => absExpr.evalWithParam2 u1 u2 v1 v2 l.val kVal) s1 s2 kIters p1 p2 16
-                          if a2.verdict == .alwaysBcf || a2.verdict == .alwaysConflict then
+                            (fun v1 v2 kVal l => absExpr.evalWithParam2 u1 u2 v1 v2 l.val kVal) s1 s2 kIters p1 p2 16 useCompacted
+                          let soundTransfer :=
+                            (a2.verdict == .alwaysBcf && (absFullWord || absBcastInv || a2.allGoodBankDistinct)) ||
+                            (a2.verdict == .alwaysConflict && (absFullWord || absBcastInv))
+                          if soundTransfer then
                             let res1 : SymbolicParamAnalysis := {
                               paramName := cleanName, modulus := a2.modulus, alignStep := s1,
                               verdict := a2.verdict,
                               precondition := if a2.verdict == .alwaysBcf then s!"∀ {cleanName}: always bank-conflict-free" else "unsatisfiable (conflicts for every value)",
                               goodResidues := [], badResidues := [], worstWay := a2.worstWay,
-                              worstWitness := a2.worstWitness.map Prod.fst
+                              worstWitness := a2.worstWitness.map Prod.fst,
+                              allGoodBankDistinct := a2.allGoodBankDistinct
                             }
-                            some (res1, res1.precondition ++ " (proved via warp-uniform abstraction)")
+                            some (res1, res1.precondition ++ " (proved via warp-uniform abstraction)", 1)
                           else none
                         else none
                       else none
                   | _, _ => none
             match uniformAbs? with
-            | some (analysis, preStr) =>
+            | some (analysis, preStr, origAlignStep) =>
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
                   isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
                   inLoop := inLp, paramName := analysis.paramName,
-                  modulus := analysis.modulus, alignStep := analysis.alignStep,
+                  modulus := analysis.modulus, alignStep := origAlignStep,
                   verdict := analysis.verdict, precondition := preStr,
                   goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
                   worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
                   periodicityProved := true, param2Name := none,
-                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr?
+                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr?,
+                  forceCompacted := useCompacted
                 }
             | none =>
                 let basePeriod := exactPeriod?.getD 128
+                let broadcastInvariant : Bool := !expr.hasL || expr.isAdditiveUniformInParam pv
                 let allAlignedAt (pVal : Nat) : Bool := Id.run do
                   for li in [0:32] do
                     if activeMask.testBit li then
                       if (expr.evalWithParam pv pVal li 0) % alignReq != 0 then return false
                   return true
-                let paramStep :=
-                  (([1, 2, 4, 8, 16] : List Nat).find? (fun s => allAlignedAt (basePeriod + s))).getD (max 4 ab)
+                let paramStep := findExactAlignStep basePeriod allAlignedAt
                 let effPeriod : Nat :=
                   match exactPeriod? with
                   | none => 128
                   | some bp =>
-                      if bp > 128 then max paramStep bp
+                      if fullWordPeriodic && !broadcastInvariant then
+                        max paramStep bp
+                      else if bp > 128 then
+                        max paramStep bp
                       else
                         let mulG := min 128 (expr.paramMulPow2 pv)
-                        let p0 := max paramStep (128 / max 1 mulG)
+                        let p0 := max paramStep (max minReqPeriod (128 / max 1 mulG))
                         if expr.isAdditiveUniformInParam pv then
                           if mulG ≥ 4 then paramStep else min p0 (max paramStep 4)
                         else p0
                 let neededSamples := max 1 (effPeriod / max 1 paramStep)
-                let isPer := exactPeriod?.isSome && neededSamples ≤ 1024
-                let maxSamp := if isPer then max 128 neededSamples else 16
+                let fullGridTested := exactPeriod?.isSome && neededSamples ≤ 1024 && (neededSamples ≤ 32 || kIters ≤ 2)
+                let maxSamp := if fullGridTested then max 128 neededSamples else 16
                 let analysis := analyzeNvidiaSymbolicParamLoop cleanName kind w activeMask
-                  (fun pVal kVal l => expr.evalWithParam pv pVal l.val kVal) paramStep kIters effPeriod maxSamp
+                  (fun pVal kVal l => expr.evalWithParam pv pVal l.val kVal) paramStep kIters effPeriod maxSamp useCompacted
+                let exactAff? : Option (Nat × Nat) :=
+                  if !useCompacted && !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && expr.hasL then
+                    expr.matchExactAffineCol? pv
+                  else none
+                let isPer :=
+                  fullGridTested &&
+                  (fullWordPeriodic || broadcastInvariant ||
+                   (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct) ||
+                   (analysis.verdict == .alwaysConflict && exactAff?.isSome))
                 let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
                 let preStr :=
-                  if isPer then analysis.precondition
-                  else analysis.precondition ++ " (bounded sample — non-periodic op on param)"
-                -- Detect exact affine column-stride form `base + l * (p * scale)` for universal `∀ p` certs
+                  if !isPer then
+                    analysis.precondition ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
+                  else if analysis.verdict == .alwaysConflict && !fullWordPeriodic && !broadcastInvariant && exactAff?.isSome then
+                    "unsatisfiable in Nat without overflow (conflicts for every non-zero stride)"
+                  else
+                    analysis.precondition
+                -- Structurally recognize exact affine column-stride form `base + l * (p * scale)`
+                -- without finite sampling, so emitted universal `∀ p` theorems match the AST identically.
                 let affCol? : Option (Nat × Nat) :=
-                  if isPer && effPeriod ≤ 128 && !expr.hasK && expr.hasL then
-                    let base0 := expr.evalWithParam pv 128 0 0
-                    let v128 := expr.evalWithParam pv 128 1 0
-                    let v129 := expr.evalWithParam pv 129 1 0
-                    if v129 > v128 then
-                      let sc := v129 - v128
-                      let ok := Id.run do
-                        for pvTest in ([128, 129, 132, 136] : List Nat) do
-                          for li in [0:32] do
-                            if expr.evalWithParam pv pvTest li 0 != (base0 + li * (pvTest * sc)) % 0x100000000 then
-                              return false
-                        return true
-                      if ok then some (base0, sc) else none
-                    else none
-                  else none
+                  if isPer && effPeriod ≤ 128 then exactAff? else none
                 let goodSample? : Option (Nat × Array Nat) :=
                   match analysis.goodResidues.head? with
                   | some r0 =>
@@ -1363,7 +1437,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := affCol?, sampleGoodAddrs? := goodSample?,
                   periodicityProved := isPer, param2Name := none,
-                  proofMethod := proofMeth, bvCertExpr? := bvExpr?
+                  proofMethod := proofMeth, bvCertExpr? := bvExpr?,
+                  forceCompacted := useCompacted
                 }
             break
         | some [pv1, pv2] =>
@@ -1380,11 +1455,25 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv then
                 expr.toBv32Lean? [(pv1, "p1"), (pv2, "p2")]
               else none
+            let fullBits? := expr.reqParamBits 32
+            let fullPeriod? : Option Nat :=
+              match fullBits? with
+              | some b => if b ≤ 8 then some (max 128 (1 <<< b)) else none
+              | none => none
             let reqBits? := expr.reqParamBits 7
-            let exactPeriod? : Option Nat :=
+            let bankPeriod? : Option Nat :=
               match reqBits? with
               | some b => if b ≤ 8 then some (max 128 (1 <<< b)) else none
               | none => none
+            let minReqPeriod : Nat :=
+              match reqBits? with
+              | some b => if b ≤ 8 then max 1 (1 <<< b) else 128
+              | none => 128
+            let fullWordPeriodic : Bool := fullPeriod?.isSome
+            let exactPeriod? : Option Nat :=
+              match fullPeriod? with
+              | some fp => some fp
+              | none => bankPeriod?
             -- Try sound warp-uniform abstraction first for non-periodic 2-param sites (e.g. TensorRT-LLM moeRebalanceTma)
             let uniformAbs2? : Option (ParamVerdict × Nat × Nat × Nat × Option Nat × String) :=
               if exactPeriod?.isSome then none
@@ -1394,36 +1483,57 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 else
                   match absExpr.reqParamBits 7, absExpr.paramVars? with
                   | some bAbs, some [uVar] =>
+                      let absFullPer? :=
+                        match absExpr.reqParamBits 32 with
+                        | some b32 => if b32 ≤ 10 then some (max 128 (1 <<< b32)) else none
+                        | none => none
+                      let absFullWord := absFullPer?.isSome
+                      let absBcastInv := !absExpr.hasL || absExpr.isAdditiveUniformInParam uVar
                       if bAbs ≤ 10 then
-                        let uPer := max 128 (1 <<< bAbs)
+                        let uPer := absFullPer?.getD (max 128 (1 <<< bAbs))
+                        let uMinReq := max 1 (1 <<< bAbs)
                         let uAligned (v : Nat) : Bool := Id.run do
                           for li in [0:32] do
                             if activeMask.testBit li then
                               if (absExpr.evalWithParam uVar v li 0) % alignReq != 0 then return false
                           return true
-                        let uStep := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => uAligned (uPer + s))).getD (max 4 ab)
+                        let uStep := findExactAlignStep uPer uAligned
                         let mulG := min uPer (absExpr.paramMulPow2 uVar)
-                        let baseP := max uStep (uPer / max 1 mulG)
+                        let baseP :=
+                          if absFullWord && !absBcastInv then max uStep uPer
+                          else max uStep (max uMinReq (uPer / max 1 mulG))
                         let effP :=
                           if absExpr.isAdditiveUniformInParam uVar then
                             if mulG ≥ 4 then uStep else min baseP (max uStep 4)
                           else baseP
-                        if effP / max 1 uStep ≤ 1024 then
+                        let uSteps := max 1 (effP / max 1 uStep)
+                        if uSteps ≤ 1024 && (uSteps ≤ 32 || kIters ≤ 2) then
                           let a := analyzeNvidiaSymbolicParamLoop clean1 kind w activeMask
-                            (fun uVal kVal l => absExpr.evalWithParam uVar uVal l.val kVal) uStep kIters effP (max 128 (effP / max 1 uStep))
-                          if a.verdict == .alwaysBcf || a.verdict == .alwaysConflict then
+                            (fun uVal kVal l => absExpr.evalWithParam uVar uVal l.val kVal) uStep kIters effP (max 128 uSteps) useCompacted
+                          let soundTransfer :=
+                            (a.verdict == .alwaysBcf && (absFullWord || absBcastInv || a.allGoodBankDistinct)) ||
+                            (a.verdict == .alwaysConflict && (absFullWord || absBcastInv))
+                          if soundTransfer then
                             let pre :=
                               if a.verdict == .alwaysBcf then
                                 s!"∀ ({clean1}, {clean2}): always bank-conflict-free (proved via warp-uniform abstraction)"
                               else
                                 "unsatisfiable (conflicts for every value; proved via warp-uniform abstraction)"
-                            some (a.verdict, a.modulus, a.alignStep, a.worstWay, a.worstWitness, pre)
+                            some (a.verdict, a.modulus, 1, a.worstWay, a.worstWitness, pre)
                           else none
                         else none
                       else none
                   | some bAbs, some [u1, u2] =>
+                      let absFullPer? :=
+                        match absExpr.reqParamBits 32 with
+                        | some b32 => if b32 ≤ 8 then some (max 128 (1 <<< b32)) else none
+                        | none => none
+                      let absFullWord := absFullPer?.isSome
+                      let absBcastInv := !absExpr.hasL ||
+                        (absExpr.isAdditiveUniformInParam u1 && absExpr.isAdditiveUniformInParam u2)
                       if bAbs ≤ 8 then
-                        let uPer := max 128 (1 <<< bAbs)
+                        let uPer := absFullPer?.getD (max 128 (1 <<< bAbs))
+                        let uMinReq := max 1 (1 <<< bAbs)
                         let al1 (v : Nat) : Bool := Id.run do
                           for li in [0:32] do
                             if activeMask.testBit li then
@@ -1434,24 +1544,33 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                             if activeMask.testBit li then
                               if (absExpr.evalWithParam2 u1 u2 uPer v li 0) % alignReq != 0 then return false
                           return true
-                        let s1 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al1 (uPer + s))).getD (max 4 ab)
-                        let s2 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al2 (uPer + s))).getD (max 4 ab)
+                        let s1 := findExactAlignStep uPer al1
+                        let s2 := findExactAlignStep uPer al2
                         let g1 := min uPer (absExpr.paramMulPow2 u1)
                         let g2 := min uPer (absExpr.paramMulPow2 u2)
-                        let p1 := if absExpr.isAdditiveUniformInParam u1 then (if g1 ≥ 4 then s1 else min (max s1 (uPer / max 1 g1)) (max s1 4)) else max s1 (uPer / max 1 g1)
-                        let p2 := if absExpr.isAdditiveUniformInParam u2 then (if g2 ≥ 4 then s2 else min (max s2 (uPer / max 1 g2)) (max s2 4)) else max s2 (uPer / max 1 g2)
+                        let p1 :=
+                          if absFullWord && !absBcastInv then max s1 uPer
+                          else if absExpr.isAdditiveUniformInParam u1 then (if g1 ≥ 4 then s1 else min (max s1 (max uMinReq (uPer / max 1 g1))) (max s1 4))
+                          else max s1 (max uMinReq (uPer / max 1 g1))
+                        let p2 :=
+                          if absFullWord && !absBcastInv then max s2 uPer
+                          else if absExpr.isAdditiveUniformInParam u2 then (if g2 ≥ 4 then s2 else min (max s2 (max uMinReq (uPer / max 1 g2))) (max s2 4))
+                          else max s2 (max uMinReq (uPer / max 1 g2))
                         let n1 := max 1 (p1 / max 1 s1)
                         let n2 := max 1 (p2 / max 1 s2)
-                        if n1 ≤ 32 && n2 ≤ 32 && n1 * n2 ≤ 256 then
+                        if n1 ≤ 32 && n2 ≤ 32 && n1 * n2 ≤ 256 && (n1 * n2 ≤ 64 || kIters ≤ 1) then
                           let a2 := analyzeNvidiaSymbolicParam2 clean1 clean2 kind w activeMask
-                            (fun v1 v2 kVal l => absExpr.evalWithParam2 u1 u2 v1 v2 l.val kVal) s1 s2 kIters p1 p2 32
-                          if a2.verdict == .alwaysBcf || a2.verdict == .alwaysConflict then
+                            (fun v1 v2 kVal l => absExpr.evalWithParam2 u1 u2 v1 v2 l.val kVal) s1 s2 kIters p1 p2 32 useCompacted
+                          let soundTransfer :=
+                            (a2.verdict == .alwaysBcf && (absFullWord || absBcastInv || a2.allGoodBankDistinct)) ||
+                            (a2.verdict == .alwaysConflict && (absFullWord || absBcastInv))
+                          if soundTransfer then
                             let pre :=
                               if a2.verdict == .alwaysBcf then
                                 s!"∀ ({clean1}, {clean2}): always bank-conflict-free (proved via warp-uniform abstraction)"
                               else
                                 "unsatisfiable (conflicts for every value; proved via warp-uniform abstraction)"
-                            some (a2.verdict, a2.modulus, a2.step1, a2.worstWay, a2.worstWitness.map Prod.fst, pre)
+                            some (a2.verdict, a2.modulus, 1, a2.worstWay, a2.worstWitness.map Prod.fst, pre)
                           else none
                         else none
                       else none
@@ -1469,10 +1588,13 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
                   periodicityProved := true, param2Name := some clean2,
-                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr2?
+                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr2?,
+                  forceCompacted := useCompacted
                 }
             | none =>
                 let basePeriod := exactPeriod?.getD 128
+                let broadcastInvariant : Bool :=
+                  !expr.hasL || (expr.isAdditiveUniformInParam pv1 && expr.isAdditiveUniformInParam pv2)
                 let aligned1 (v : Nat) : Bool := Id.run do
                   for li in [0:32] do
                     if activeMask.testBit li then
@@ -1483,38 +1605,44 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                     if activeMask.testBit li then
                       if (expr.evalWithParam2 pv1 pv2 basePeriod v li 0) % alignReq != 0 then return false
                   return true
-                let step1 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => aligned1 (basePeriod + s))).getD (max 4 ab)
-                let step2 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => aligned2 (basePeriod + s))).getD (max 4 ab)
+                let step1 := findExactAlignStep basePeriod aligned1
+                let step2 := findExactAlignStep basePeriod aligned2
                 let effP1 : Nat :=
                   match exactPeriod? with
                   | none => 128
                   | some bp =>
-                      if bp > 128 then max step1 bp
+                      if fullWordPeriodic && !broadcastInvariant then max step1 bp
+                      else if bp > 128 then max step1 bp
                       else
                         let g1 := min 128 (expr.paramMulPow2 pv1)
-                        let p0 := max step1 (128 / max 1 g1)
+                        let p0 := max step1 (max minReqPeriod (128 / max 1 g1))
                         if expr.isAdditiveUniformInParam pv1 then (if g1 ≥ 4 then step1 else min p0 (max step1 4))
                         else p0
                 let effP2 : Nat :=
                   match exactPeriod? with
                   | none => 128
                   | some bp =>
-                      if bp > 128 then max step2 bp
+                      if fullWordPeriodic && !broadcastInvariant then max step2 bp
+                      else if bp > 128 then max step2 bp
                       else
                         let g2 := min 128 (expr.paramMulPow2 pv2)
-                        let p0 := max step2 (128 / max 1 g2)
+                        let p0 := max step2 (max minReqPeriod (128 / max 1 g2))
                         if expr.isAdditiveUniformInParam pv2 then (if g2 ≥ 4 then step2 else min p0 (max step2 4))
                         else p0
                 let n1 := max 1 (effP1 / max 1 step1)
                 let n2 := max 1 (effP2 / max 1 step2)
-                let isPer := exactPeriod?.isSome && n1 ≤ 32 && n2 ≤ 32 && n1 * n2 ≤ 256
-                let maxAx := if isPer then 32 else 4
+                let fullGridTested := exactPeriod?.isSome && n1 ≤ 32 && n2 ≤ 32 && n1 * n2 ≤ 256 && (n1 * n2 ≤ 64 || kIters ≤ 1)
+                let maxAx := if fullGridTested then 32 else 4
                 let a2 := analyzeNvidiaSymbolicParam2 clean1 clean2 kind w activeMask
-                  (fun v1 v2 kVal l => expr.evalWithParam2 pv1 pv2 v1 v2 l.val kVal) step1 step2 kIters effP1 effP2 maxAx
+                  (fun v1 v2 kVal l => expr.evalWithParam2 pv1 pv2 v1 v2 l.val kVal) step1 step2 kIters effP1 effP2 maxAx useCompacted
+                let isPer :=
+                  fullGridTested &&
+                  (fullWordPeriodic || broadcastInvariant ||
+                   (a2.verdict != .alwaysConflict && a2.allGoodBankDistinct))
                 let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
                 let preStr :=
                   if isPer then a2.precondition
-                  else a2.precondition ++ " (bounded sample — non-periodic op on param)"
+                  else a2.precondition ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
                   isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
@@ -1527,7 +1655,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
                   periodicityProved := isPer, param2Name := some clean2,
                   alignStep2 := a2.step2,
-                  proofMethod := proofMeth, bvCertExpr? := bvExpr2?
+                  proofMethod := proofMeth, bvCertExpr? := bvExpr2?,
+                  forceCompacted := useCompacted
                 }
             break
         | _ => pure ()

@@ -54,7 +54,8 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"stage_mod\":{jsonOptNat s.stageMod}",
     s!"\"has_unresolved_guard\":{s.hasUnresolvedGuard}",
     s!"\"compaction_triggered\":{s.compactionTriggered}",
-    "\"lean_verified\":true"
+    "\"evaluator\":\"tilecert_lean_native\"",
+    "\"cert_replayed\":false"
   ] ++ "}"
 
 private def ptxGlobalSiteToJson (g : PtxGlobalSiteResult) : String :=
@@ -538,7 +539,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 lines := lines.push "  intro i j hi hj"
                 lines := lines.push "  bv_decide"
             | .b64 =>
-                if ps.accessWidth.loadCompacts ps.kind ps.activeMask then
+                if ps.forceCompacted || ps.accessWidth.loadCompacts ps.kind ps.activeMask then
                   lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
                   lines := lines.push "  intro i j wi wj hi hj"
                   lines := lines.push "  bv_decide"
@@ -547,7 +548,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                   lines := lines.push "  intro i j wi wj hph hi hj"
                   lines := lines.push "  bv_decide"
             | .b128 =>
-                if ps.accessWidth.loadCompacts ps.kind ps.activeMask then
+                if ps.forceCompacted || ps.accessWidth.loadCompacts ps.kind ps.activeMask then
                   lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
                   lines := lines.push "  intro i j wi wj hph hi hj"
                   lines := lines.push "  bv_decide"

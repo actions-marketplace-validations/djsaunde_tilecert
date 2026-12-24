@@ -1029,3 +1029,511 @@ amd_b64_aligned:
     assert "maskedAmdLdsConflictFree_of_bv32_cdna4_b64" in c3, c3
     assert "(halign_p : (p &&& 7#32) = 0#32)" in c3, c3
     verify_lean_cert(cert_amd_b64, allow_bv_decide=True)
+
+
+def test_parametric_soundness_counterexamples_rejected(tmp_path: Path):
+    """Permanent negative regressions for broadcast-dependent periodicity, sampled affine
+    recognition, custom-grid access-width/alignment/bounds checks, malformed grid JSON,
+    and truthful native JSON provenance (no hardcoded `lean_verified: true`)."""
+    # 1a. Broadcast-dependent low-7-bit counterexample: a(l, p) = l * (p & 256)
+    # Low 7 bits are always 0, so naive mod-128 checks p in [128..255] (broadcast, 0 conflicts)
+    # and misses p = 256 (32-way conflict!). Full-32-bit periodicity (period 512) MUST catch it!
+    p1a = tmp_path / "bcast_p256.ptx"
+    p1a.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_p256_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 256;
+    mul.lo.u32 %r4, %r1, %r3;
+    ld.shared.u32 %r5, [%r4];
+    ret;
+}
+""")
+    r1a = _run_lean(["audit-ptx", str(p1a), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1a.returncode == 1, r1a.stdout + r1a.stderr
+    ps1a = json.loads(r1a.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1a["verdict"] == "CONDITIONAL_BCF", ps1a
+    assert ps1a["worst_way"] == 32, ps1a
+    assert ps1a["modulus"] == 512, ps1a
+
+    # 1b. High-bit broadcast counterexample above 2^10 window: a(l, p) = l * (p & 65536)
+    # Must NOT mark periodicity_proved=True or pass --strict!
+    p1b = tmp_path / "bcast_p65536.ptx"
+    p1b.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_p65536_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 65536;
+    mul.lo.u32 %r4, %r1, %r3;
+    ld.shared.u32 %r5, [%r4];
+    ret;
+}
+""")
+    r1b = _run_lean(["audit-ptx", str(p1b), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1b.returncode == 1, r1b.stdout + r1b.stderr
+    ps1b = json.loads(r1b.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1b["periodicity_proved"] is False, ps1b
+    assert ps1b["proof_method"] == "bounded_sample", ps1b
+
+    # 1c. Full-word periodic with high mulG: a(l, p) = l * ((p & 127) * 128)
+    # paramMulPow2 must NOT shrink full-word period 128 down to 1 and miss p=129 (32-way conflict)!
+    p1c = tmp_path / "bcast_mul128.ptx"
+    p1c.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_mul128_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[32768];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 127;
+    shl.b32 %r4, %r3, 7;
+    mul.lo.u32 %r5, %r1, %r4;
+    ld.shared.u32 %r6, [%r5];
+    ret;
+}
+""")
+    r1c = _run_lean(["audit-ptx", str(p1c), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1c.returncode == 1, r1c.stdout + r1c.stderr
+    ps1c = json.loads(r1c.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1c["verdict"] == "CONDITIONAL_BCF", ps1c
+    assert ps1c["worst_way"] == 32, ps1c
+
+    # 2. Sampled affine recognition counterexample: a(l, p) = 4 * l * (p + ((p & 2) >> 1))
+    # Matches 4*l*p at p in {128, 129, 132, 136}, but at p = 3 actual stride is 16 (4-way conflict!).
+    # Structural matcher MUST refuse to emit an affine theorem for 4*l*p!
+    p2 = tmp_path / "affine_trap.ptx"
+    cert2 = tmp_path / "affine_trap_cert.lean"
+    p2.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry affine_trap_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<10>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 2;
+    shr.u32 %r4, %r3, 1;
+    add.u32 %r5, %r2, %r4;
+    mul.lo.u32 %r6, %r1, %r5;
+    shl.b32 %r7, %r6, 2;
+    ld.shared.u32 %r8, [%r7];
+    ret;
+}
+""")
+    r2 = _run_lean(["audit-ptx", str(p2), "--arch", "sm_90a", "--json", "--emit-cert", str(cert2)])
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    ps2 = json.loads(r2.stdout)["kernels"][0]["parametric_sites"][0]
+    assert 3 not in ps2["good_residues"], ps2
+    assert 3 in ps2["bad_residues"], ps2
+    c2_txt = cert2.read_text()
+    assert "nvidia_col_stride_b32_bcf_iff" not in c2_txt, c2_txt
+
+    # 3a. Custom grid counterexample: w=b128 (16B) with vec_bytes=4, buf_bytes=500 -> MUST FAIL!
+    g_mismatch = tmp_path / "grid_vec_mismatch.json"
+    g_mismatch.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 2, "S": 0, "row_bytes": 16, "vec_bytes": 4, "buf_bytes": 500}],
+    }))
+    r3a = _run_lean(["check-parametric", "--grid-file", str(g_mismatch), "--json"])
+    assert r3a.returncode == 1, r3a.stdout + r3a.stderr
+    d3a = json.loads(r3a.stdout)
+    assert d3a["verified"] is False
+    assert d3a["counterexample"]["reason"] == "vector_alignment_broken", d3a
+
+    # 3b. Custom grid OOB counterexample: w=b128, vec_bytes=16, row_bytes=16, buf_bytes=500 -> lane 31 reaches 512!
+    g_oob = tmp_path / "grid_oob.json"
+    g_oob.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 4, "S": 0, "row_bytes": 16, "vec_bytes": 16, "buf_bytes": 500}],
+    }))
+    r3b = _run_lean(["check-parametric", "--grid-file", str(g_oob), "--json"])
+    assert r3b.returncode == 1, r3b.stdout + r3b.stderr
+    d3b = json.loads(r3b.stdout)
+    assert d3b["verified"] is False
+    assert d3b["counterexample"]["reason"] in ("buffer_span_mismatch", "out_of_bounds_access"), d3b
+
+    # 3c. Custom grid misaligned row_bytes=12 for b128 -> MUST FAIL alignment check!
+    g_misalign = tmp_path / "grid_misalign.json"
+    g_misalign.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 4, "S": 0, "row_bytes": 12, "vec_bytes": 16, "buf_bytes": 1024}],
+    }))
+    r3c = _run_lean(["check-parametric", "--grid-file", str(g_misalign), "--json"])
+    assert r3c.returncode == 1, r3c.stdout + r3c.stderr
+    d3c = json.loads(r3c.stdout)
+    assert d3c["verified"] is False
+    assert d3c["counterexample"]["reason"] == "vector_alignment_broken", d3c
+
+    # 3d. Malformed grid point MUST return exit 2 instead of silently dropping!
+    g_bad = tmp_path / "grid_malformed.json"
+    g_bad.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [
+            {"B": 3, "M": 4, "S": 3, "row_bytes": 128},
+            {"B": 3, "M": 4},
+        ],
+    }))
+    r3d = _run_lean(["check-parametric", "--grid-file", str(g_bad), "--json"])
+    assert r3d.returncode == 2, r3d.stdout + r3d.stderr
+    assert "malformed" in r3d.stderr.lower(), r3d.stderr
+
+    # 3e. --stride-param with --emit-cert MUST fail loudly (exit 2) instead of silently skipping cert!
+    r3e = _run_lean(["check-parametric", "--stride-param", "N", "--emit-cert", str(tmp_path / "sp.lean")])
+    assert r3e.returncode == 2, r3e.stdout + r3e.stderr
+
+    # 4. Conflicting PTX site MUST NOT emit `"lean_verified": true`!
+    p_conf = tmp_path / "conf_prov.ptx"
+    p_conf.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry conf_prov_k() {
+    .shared .align 16 .b8 smem[8192];
+    .reg .b32 %r<4>;
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 7;
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+""")
+    r4 = _run_lean(["audit-ptx", str(p_conf), "--arch", "sm_90a", "--json"])
+    assert r4.returncode == 0
+    s4 = json.loads(r4.stdout)["kernels"][0]["smem_site_reports"][0]
+    assert s4["bank_conflict_free"] is False
+    assert s4["evaluator"] == "tilecert_lean_native"
+    assert s4["cert_replayed"] is False
+    assert "lean_verified" not in s4
+
+
+def test_p0_v3_soundness_and_frontend_counterexamples(tmp_path: Path, verify_lean_cert):
+    """Permanent negative regressions for every P0.1-P0.9 counterexample:
+    right-shift period shrinking, uniform-abstraction alignment sampling,
+    parametric unresolved-guard compaction & total_wavefronts, AMD CDNA4 store
+    repair, AMD symbolic dual-request ds_read2_b64, whitespace JSON parsing,
+    AMD b256 rejection, vacuous elem_bytes>=period padding, CFG %q / @%p exit,
+    and uniform JSON provenance."""
+    # P0.1: a(l, p) = 4*l*(1 + 2*p + ((p >> 5) & 1)) -> conflicts at p=32 (word stride 66, 2-way)!
+    p_shr5 = tmp_path / "shr5_mul4.ptx"
+    p_shr5.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shr5_mul4_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    shl.b32 %r3, %r2, 1;
+    shr.u32 %r4, %r2, 5;
+    and.b32 %r5, %r4, 1;
+    add.u32 %r6, %r3, %r5;
+    add.u32 %r7, %r6, 1;
+    mul.lo.u32 %r8, %r1, %r7;
+    shl.b32 %r9, %r8, 2;
+    ld.shared.u32 %r10, [%r9];
+    ret;
+}
+""")
+    r1 = _run_lean(["audit-ptx", str(p_shr5), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1.returncode == 1, r1.stdout + r1.stderr
+    ps1 = json.loads(r1.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1["verdict"] == "CONDITIONAL_BCF", ps1
+    assert ps1["worst_way"] >= 2, ps1
+    assert ps1["evaluator"] == "tilecert_lean_native" and ps1["cert_replayed"] is False
+
+    # P0.2: u = p / 5, a(l, p) = 4*l*(1 + (u & 1)) + ((u + 1) & 2) -> aligned 2-way conflict at u=3 (p=16)!
+    p_div5 = tmp_path / "unif_div5.ptx"
+    p_div5.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry unif_div5_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<14>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    div.u32 %r3, %r2, 5;
+    and.b32 %r4, %r3, 1;
+    add.u32 %r5, %r4, 1;
+    mul.lo.u32 %r6, %r1, %r5;
+    shl.b32 %r7, %r6, 2;
+    add.u32 %r8, %r3, 1;
+    and.b32 %r9, %r8, 2;
+    add.u32 %r10, %r7, %r9;
+    ld.shared.u32 %r11, [%r10];
+    ret;
+}
+""")
+    r2 = _run_lean(["audit-ptx", str(p_div5), "--arch", "sm_90a", "--strict", "--json"])
+    assert r2.returncode == 1, r2.stdout + r2.stderr
+    ps2 = json.loads(r2.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps2["verdict"] != "ALWAYS_BCF", ps2
+
+    # P0.3a: Parametric b128 load a(l, p) = 16*(l + (p & 1)) under unresolved lane-dependent FP predicate -> MUST detect compacted conflict!
+    p_comp = tmp_path / "param_comp_guard.ptx"
+    p_comp.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry param_comp_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    cvt.rn.f32.u32 %f1, %r1;
+    setp.gt.f32 %p1, %f1, 0f00000000;
+    and.b32 %r3, %r2, 1;
+    add.u32 %r4, %r1, %r3;
+    shl.b32 %r5, %r4, 4;
+    @%p1 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+    ret;
+}
+""")
+    r3a = _run_lean(["audit-ptx", str(p_comp), "--arch", "sm_90a", "--strict", "--json"])
+    assert r3a.returncode == 1, r3a.stdout + r3a.stderr
+    ps3a = json.loads(r3a.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps3a["verdict"] != "ALWAYS_BCF", ps3a
+
+    # P0.3b: Concrete compacted b128 load (0x11111111) reports total_wavefronts == 4 (NOT 6)!
+    p_wf = tmp_path / "comp_wf4.ptx"
+    p_wf.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry comp_wf4_k() {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, 3;
+    setp.eq.u32 %p1, %r2, 0;
+    shl.b32 %r3, %r1, 4;
+    @%p1 ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
+    ret;
+}
+""")
+    r3b = _run_lean(["audit-ptx", str(p_wf), "--arch", "sm_90a", "--json"])
+    assert r3b.returncode == 0
+    s3b = json.loads(r3b.stdout)["kernels"][0]["smem_site_reports"][0]
+    assert s3b["excess_wavefronts"] == 2 and s3b["total_wavefronts"] == 4, s3b
+
+    # P0.4: CDNA4 b64 store a(l) = 256*(l%16) + 8*(l/16) in 4096B LDS -> MUST NOT suggest Swizzle<4,4,4>!
+    amd_st = tmp_path / "cdna4_b64_store.s"
+    amd_st_cert = tmp_path / "cdna4_b64_store_cert.lean"
+    amd_st.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tcdna4_st_k
+\t.type\tcdna4_st_k,@function
+cdna4_st_k:
+\tv_and_b32_e32 v1, 15, v0
+\tv_lshlrev_b32_e32 v1, 8, v1
+\tv_lshrrev_b32_e32 v2, 4, v0
+\tv_lshlrev_b32_e32 v2, 3, v2
+\tv_add_u32_e32 v3, v1, v2
+\tds_write_b64 v3, v[4:5]
+\ts_endpgm
+\t.amdhsa_group_segment_fixed_size 4096
+""")
+    r4 = _run_lean(["audit-amdgpu", str(amd_st), "--arch", "gfx950", "--suggest-fix", "--emit-cert", str(amd_st_cert), "--json"])
+    assert r4.returncode in (0, 1), r4.stdout + r4.stderr
+    d4 = json.loads(r4.stdout)
+    assert len(d4.get("suggested_fixes", [])) == 1, d4
+    for fx in d4["suggested_fixes"]:
+        assert "Swizzle<4,4,4>" not in fx["fix"], fx
+        assert "CDNA4:60->0" in fx["fix"], fx
+    cert4_txt = amd_st_cert.read_text()
+    assert "Swizzle<4,4,4>" not in cert4_txt, cert4_txt
+    assert "MaskedAmdLdsConflictFree .cdna4 .store .b64" in cert4_txt, cert4_txt
+    verify_lean_cert(amd_st_cert)
+
+    # P0.5: CDNA4 symbolic dual-request ds_read2_b64 a(l, p) = 16*(l%16) + 8*(p & 1) -> MUST detect 32-bank conflict!
+    amd_dual = tmp_path / "cdna4_dual_sym.s"
+    amd_dual.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tcdna4_dual_sym_k
+\t.type\tcdna4_dual_sym_k,@function
+cdna4_dual_sym_k:
+\ts_load_dword s4, s[0:1], 0x10
+\ts_waitcnt lgkmcnt(0)
+\tv_and_b32_e32 v1, 15, v0
+\tv_lshlrev_b32_e32 v1, 4, v1
+\tv_and_b32_e32 v2, 1, s4
+\tv_lshlrev_b32_e32 v2, 3, v2
+\tv_add_u32_e32 v3, v1, v2
+\tds_read2_b64 v[4:7], v3 offset0:0 offset1:1
+\ts_endpgm
+""")
+    r5 = _run_lean(["audit-amdgpu", str(amd_dual), "--arch", "gfx950", "--strict", "--json"])
+    assert r5.returncode == 1, r5.stdout + r5.stderr
+    ps5 = json.loads(r5.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps5["verdict"] != "ALWAYS_BCF", ps5
+    assert ps5["worst_way"] >= 2, ps5
+
+    # P0.6a: Whitespace before colon `"buf_bytes" :16` MUST be honored (NOT defaulted to 512B)!
+    g_ws = tmp_path / "grid_ws_colon.json"
+    g_ws.write_text('{"arch":"sm90","width":"b128","points":[{"B":0,"M":4,"S":0,"row_bytes":16,"vec_bytes":16,"buf_bytes" :16}]}')
+    r6a = _run_lean(["check-parametric", "--grid-file", str(g_ws), "--json"])
+    assert r6a.returncode == 1, r6a.stdout + r6a.stderr
+    d6a = json.loads(r6a.stdout)
+    assert d6a["verified"] is False
+    assert d6a["counterexample"]["reason"] == "out_of_bounds_access", d6a
+
+    # P0.6b: AMD b256 MUST be rejected with exit 2 (not silently narrowed to b128)!
+    r6b = _run_lean(["check-parametric", "--stride-param", "N", "--arch", "cdna4", "--width", "b256"])
+    assert r6b.returncode == 2, r6b.stdout + r6b.stderr
+    r6c = _run_lean(["optimize-parametric", "--kind", "pad", "--arch", "cdna4", "--width", "b256"])
+    assert r6c.returncode == 2, r6c.stdout + r6c.stderr
+
+    # P0.7: Vacuous elem_bytes >= period (256 >= 128) MUST return exit 1 (unsolved), NOT all_clean=True!
+    r7 = _run_lean(["optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "256", "--json"])
+    assert r7.returncode == 1, r7.stdout + r7.stderr
+    assert json.loads(r7.stdout)["synthesized"] is False
+
+    # P0.8a: CFG predicate named `%q` overwritten by unmodeled float `setp.eq.f32` MUST NOT emit CFG BCF cert!
+    p_qpred = tmp_path / "cfg_qpred.ptx"
+    c_qpred = tmp_path / "cfg_qpred_cert.lean"
+    p_qpred.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_qpred_k(.param .f32 p_x, .param .f32 p_y) {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .f32 %f<4>;
+    .reg .pred %q;
+    mov.u32 %r0, %tid.x;
+    ld.param.f32 %f0, [p_x];
+    ld.param.f32 %f1, [p_y];
+    setp.eq.u32 %q, %r0, %r0;
+    setp.eq.f32 %q, %f0, %f1;
+    shl.b32 %r2, %r0, 4;
+    @%q ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_qpred), "--arch", "sm_90a", "--emit-cert", str(c_qpred)])
+    assert "ptx_cfg_cert_theorem" not in c_qpred.read_text(), c_qpred.read_text()
+
+    # P0.8b: Predicated `@%p exit` before contiguous b128 load MUST force compaction (no false CFG BCF cert)!
+    p_pexit = tmp_path / "cfg_pexit.ptx"
+    c_pexit = tmp_path / "cfg_pexit_cert.lean"
+    p_pexit.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_pexit_k(.param .f32 p_x) {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    mov.u32 %r0, %tid.x;
+    ld.param.f32 %f0, [p_x];
+    setp.gt.f32 %p1, %f0, 0f00000000;
+    @%p1 exit;
+    shl.b32 %r2, %r0, 4;
+    ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_pexit), "--arch", "sm_90a", "--emit-cert", str(c_pexit)])
+    assert "ptx_cfg_cert_theorem" not in c_pexit.read_text(), c_pexit.read_text()
+
+    # P0.9: --stride-param --json carries explicit native provenance
+    r9 = _run_lean(["check-parametric", "--stride-param", "N", "--arch", "sm90", "--width", "b32", "--json"])
+    assert r9.returncode == 0
+    d9 = json.loads(r9.stdout)
+    assert d9["evaluator"] == "tilecert_lean_native" and d9["cert_replayed"] is False, d9
+
+
+def test_cfg_emit_uniform_multisym_movpred_bfe_and_pruning(tmp_path: Path, verify_lean_cert):
+    """Regression & soundness tests for multi-repo whole-CFG lowering upgrades:
+    1. Loop-carried uniform address (FlashMLA pattern) emits & replays ptx_cfg_cert_theorem.
+    2. Multi-symbol .shared (PyTorch pattern) binds secondary scalar to .uniform & replays.
+    3. Negative soundness: secondary .shared symbol with atomic or lane-dependent offset MUST NOT emit CFG cert.
+    4. mov.pred %p, -1 and bfe.u32 lowering + float cvt invalidation soundness.
+    """
+    # 1. Uniform loop-carried broadcast load (FlashMLA pattern) + multi-symbol scalar (PyTorch pattern) + mov.pred -1 + bfe.u32
+    p_ok = tmp_path / "cfg_uniform_ok.ptx"
+    c_ok = tmp_path / "cfg_uniform_ok_cert.lean"
+    p_ok.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_uniform_ok_k(.param .u32 p_n) {
+    .shared .align 16 .b8 buf[1024];
+    .shared .align 4 .u32 scalar_flag;
+    .reg .b32 %r<16>;
+    .reg .pred %p<4>;
+    mov.u32 %r0, %tid.x;
+    mov.pred %p1, -1;
+    bfe.u32 %r1, %r0, 0, 5;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, buf;
+    add.s32 %r4, %r3, %r2;
+    @%p1 st.shared.u32 [%r4], %r0;
+    st.shared.u32 [scalar_flag], %r0;
+    ld.shared.u32 %r9, [scalar_flag];
+    mov.u32 %r5, buf;
+$L_LOOP:
+    ld.shared.u32 %r6, [%r5];
+    add.s32 %r5, %r5, 4;
+    ld.param.u32 %r7, [p_n];
+    setp.lt.u32 %p2, %r5, %r7;
+    @%p2 bra $L_LOOP;
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_ok), "--arch", "sm_90a", "--emit-cert", str(c_ok)])
+    txt_ok = c_ok.read_text()
+    assert "ptx_cfg_cert_theorem" in txt_ok, txt_ok
+    assert ".withUniformReg" in txt_ok, txt_ok
+    assert ".uniform" in txt_ok, txt_ok
+    verify_lean_cert(c_ok)
+
+    # 2. Negative soundness: atomic access on secondary .uniform .shared symbol MUST NOT emit CFG cert
+    p_atom = tmp_path / "cfg_uniform_atomic_bad.ptx"
+    c_atom = tmp_path / "cfg_uniform_atomic_bad_cert.lean"
+    p_atom.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_uniform_atomic_bad_k() {
+    .shared .align 16 .b8 buf[1024];
+    .shared .align 4 .u32 scalar_cnt;
+    .reg .b32 %r<8>;
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    mov.u32 %r2, buf;
+    add.s32 %r3, %r2, %r1;
+    st.shared.u32 [%r3], %r0;
+    atom.shared.add.u32 %r4, [scalar_cnt], 1;
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_atom), "--arch", "sm_90a", "--emit-cert", str(c_atom)])
+    assert "ptx_cfg_cert_theorem" not in c_atom.read_text(), c_atom.read_text()
+
+    # 3. Negative soundness: float cvt.rn.f32.s32 MUST invalidate destination (not be lowered as integer .mov!)
+    p_fcvt = tmp_path / "cfg_fcvt_bad.ptx"
+    c_fcvt = tmp_path / "cfg_fcvt_bad_cert.lean"
+    p_fcvt.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_fcvt_bad_k() {
+    .shared .align 16 .b8 buf[4096];
+    .reg .b32 %r<8>;
+    .reg .f32 %f<4>;
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    cvt.rn.f32.s32 %f0, %r1;
+    mov.b32 %r2, %f0;
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_fcvt), "--arch", "sm_90a", "--emit-cert", str(c_fcvt)])
+    assert "ptx_cfg_cert_theorem" not in c_fcvt.read_text(), c_fcvt.read_text()

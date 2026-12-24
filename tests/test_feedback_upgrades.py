@@ -248,7 +248,9 @@ def test_ptx_16bit_signed_ops_and_vector_mov_for_hopper_stmatrix(tmp_path: Path)
     # Exact signed 16-bit arithmetic puts all 32 lanes in [0, 496] (+16B <= 512B);
     # unsigned 32-bit shift/multiply would blow past smem[512] and fail bounds_ok!
     assert s0["bounds_ok"] is True
-    assert s0["lean_verified"] is True
+    assert s0["evaluator"] == "tilecert_lean_native"
+    assert s0["cert_replayed"] is False
+    assert "lean_verified" not in s0
     s1 = k["smem_site_reports"][1]
     assert s1["bounds_ok"] is True
     assert s1["bank_conflict_free"] is True
@@ -524,6 +526,44 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.target" = "hip:gfx950"} {
     assert allocs[0]["total_bytes"] == 2296
     assert allocs[1]["total_bytes"] == 6896
     assert data["total_smem_bytes"] == 6896
+
+
+def test_cfg_emit_invalidates_bar_red_dst(tmp_path: Path):
+    """Regression test: `bar.red.popc.u32 %r1, 0, %p` writes %r1 and must invalidate it in CfgEmit
+    (not be skipped as a pure barrier leaving stale %r1=1)."""
+    ptx_file = tmp_path / "bar_red.ptx"
+    ptx_file.write_text(
+        """\
+.version 8.0
+.target sm_90a
+.address_size 64
+.visible .entry audit_bar()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[4096];
+.reg .b32 %r<6>;
+.reg .pred %p;
+mov.u32 %r0, %tid.x;
+mov.u32 %r1, 1;
+setp.lt.u32 %p, %r0, 32;
+bar.red.popc.u32 %r1, 0, %p;
+mul.lo.u32 %r2, %r1, %r0;
+shl.b32 %r3, %r2, 2;
+mov.u32 %r4, buf;
+add.u32 %r5, %r4, %r3;
+st.shared.u32 [%r5], %r0;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    cert_path = tmp_path / "bar_red.lean"
+    res = _run_lean("audit-ptx", "--arch", "sm_90a", "--emit-cert", str(cert_path), str(ptx_file))
+    assert res.returncode == 0, res.stderr
+    cert_txt = cert_path.read_text(encoding="utf-8") if cert_path.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in cert_txt, (
+        "bar.red.popc.u32 overwrites %r1 with unknown runtime value; must NOT emit unsound CFG cert!"
+    )
 
 
 def test_oracle_triton_cpp_script():

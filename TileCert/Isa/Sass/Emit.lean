@@ -236,7 +236,7 @@ private def sassParamSiteToJson (p : SassParamSiteResult) : String :=
   jsonParamSite p.pc p.opcode kindStr
     [ s!"\"access_bytes\":{p.accessBytes}", s!"\"is_store\":{p.isStore}" ]
     p.activeMask p.activeLanes p.inLoop p.paramName none
-    p.modulus p.alignStep true "periodic_exact" p.verdict.toStr p.precondition
+    p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do
@@ -257,7 +257,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"misaligned\":{s.misaligned}," ++
     s!"\"write_race\":{s.writeRace}," ++
     s!"\"source_file\":{jsonOptStr s.sourceFile}," ++
-    s!"\"source_line\":{jsonOptNat s.sourceLine}" ++
+    s!"\"source_line\":{jsonOptNat s.sourceLine}," ++
+    "\"evaluator\":\"tilecert_lean_native\"," ++
+    "\"cert_replayed\":false" ++
     "}"
   let paramJsons := k.parametricSites.toList.map sassParamSiteToJson
   let mut errArr : Array String := #[]

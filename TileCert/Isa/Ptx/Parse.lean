@@ -329,12 +329,20 @@ def parseEntryName? (ln : String) : Option String :=
     if nmPart.isEmpty || !(rest.contains '(') then none else some nmPart
 
 def isNoDstOpcode (op : String) : Bool :=
+  let isPureBar :=
+    (op.startsWith "bar." || op.startsWith "barrier.") &&
+    !(op.startsWith "bar.red.") && !(op.startsWith "barrier.red.") &&
+    (op.splitOn "test_wait").length == 1 && (op.splitOn "try_wait").length == 1
+  let isPureMbar :=
+    op.startsWith "mbarrier." &&
+    (op.splitOn "test_wait").length == 1 && (op.splitOn "try_wait").length == 1 &&
+    (op.splitOn "pending_count").length == 1 && !(op.startsWith "mbarrier.arrive")
   op.startsWith "st." || op.startsWith "red." || op.startsWith "cp.async" || op.startsWith "bra" ||
   op.startsWith "brx" ||
-  op.startsWith "bar." || op.startsWith "barrier." || op.startsWith "fence." ||
+  isPureBar || op.startsWith "fence." ||
   op.startsWith "membar." || op.startsWith "griddepcontrol." || op == "ret" ||
   op.startsWith "ret." || op == "exit" || op.startsWith "exit." || op == "trap" ||
-  op.startsWith "stmatrix" || op.startsWith "wgmma." || op.startsWith "mbarrier." ||
+  op.startsWith "stmatrix" || op.startsWith "wgmma." || isPureMbar ||
   op.startsWith "tcgen05.st" || op.startsWith "tcgen05.alloc" ||
   op.startsWith "tcgen05.dealloc" || op.startsWith "tcgen05.relinquish" ||
   op.startsWith "tcgen05.mma" || op.startsWith "tcgen05.wait" ||
@@ -363,6 +371,7 @@ structure ParsedPtxKernel where
   ntidX?            : Option Nat := none
   ntidY?            : Option Nat := none
   maxThreadsPerCta? : Option Nat := none
+  predDecls         : Array String := #[]
 
 /-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
     Note: per NVIDIA PTX ISA, `.reqntid` fixes exact per-dimension CTA extents `(x, y, z)`,
@@ -426,6 +435,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut ntidX? : Option Nat := none
   let mut ntidY? : Option Nat := none
   let mut maxThreadsPerCta? : Option Nat := none
+  let mut predDecls : Array String := #[]
   let mut fileTable := fileTable0
   let mut isLibCache : Std.HashMap Nat Bool := {}
   for (fid, fpath) in fileTable0.toList do
@@ -450,6 +460,17 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
          b1 != 114 && b1 != 109 then
         continue
     if fastByteAt stripped 0 == 46 then
+      if stripped.startsWith ".reg" && fastHasSub stripped ".pred" then
+        let cleaned := stripped.replace ";" " " |>.replace "," " "
+        for tok in cleaned.splitOn " " do
+          let t := trimS tok
+          if t.startsWith "%" then
+            let base :=
+              match t.splitOn "<" with
+              | h :: _ => match h.splitOn "[" with | hb :: _ => hb | [] => h
+              | [] => t
+            if !base.isEmpty && !predDecls.contains base then
+              predDecls := predDecls.push base
       if stripped.startsWith ".reg" || stripped.startsWith ".param" ||
          stripped.startsWith ".local" || stripped.startsWith ".pragma" then
         if !fastHasSub stripped "{" && !fastHasSub stripped "}" then
@@ -575,7 +596,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     name := name, rawLines := rawLines, insts := insts, labels := labels,
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
-    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?
+    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?,
+    predDecls := predDecls
   }
 
 /-- Fast single-pass scan extracting raw `(kernelName, bodyLines)` spans plus module-level
