@@ -209,6 +209,7 @@ private def accessWidthLeanCtor : AccessWidth → String
 
 private def ptxBinOpLeanCtor : PtxBinOp → String
   | .add => ".add" | .sub => ".sub" | .mul => ".mul" | .div => ".div" | .rem => ".rem"
+  | .sdiv => ".sdiv" | .srem => ".srem"
   | .shl => ".shl" | .shr => ".shr" | .band => ".band" | .bor => ".bor" | .bxor => ".bxor"
   | .minU => ".minU" | .minS => ".minS" | .maxU => ".maxU" | .maxS => ".maxS"
   | .mulHiU => ".mulHiU" | .mulHiS => ".mulHiS"

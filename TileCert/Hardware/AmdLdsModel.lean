@@ -1804,4 +1804,113 @@ theorem maskedAmdLdsConflictFree_affineList_of_check (arch : AmdGpuArch) (kind :
           exact ih (fun l => addr l + (k % p) * s)
             (hchk (k % p) (List.mem_range.mpr (Nat.mod_lt k hp))) kt
 
+/-! ### Quantitative Refinement Theorems (AMD CDNA3 & CDNA4 LDS) -/
+
+/-- Declarative phase degree for AMD CDNA3/CDNA4 LDS (incorporating read/write bank
+    asymmetry, CDNA3 `(q, q⊕5)` vs CDNA4 quad-parity `b128` grouping, and atomic serialization). -/
+def specAmdPhaseDegree (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) (p : Fin (w.numPhasesK arch kind)) : Nat :=
+  let nb := w.effectiveBanksK arch kind
+  let bc := w.baselineCyclesK arch kind
+  let entries := amdPhaseEntries arch kind w mask addr p
+  match kind with
+  | .atomic => specMaxOverBanks nb (specBankRawCount (entries.map Prod.fst))
+  | .load | .store => 1 + (specMaxOverBanks nb (specBankDistinctCount entries) - bc)
+
+/-- Declarative peak conflict multiplicity across all AMD LDS phases. -/
+def specAmdMaxWay (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) : Nat :=
+  (List.finRange (w.numPhasesK arch kind)).foldl
+    (fun acc p => max acc (specAmdPhaseDegree arch kind w mask addr p)) 1
+
+/-- Declarative total excess stall cycles across all AMD LDS phases. -/
+def specAmdExcessStalls (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) : Nat :=
+  ((List.finRange (w.numPhasesK arch kind)).map
+    (fun p => specAmdPhaseDegree arch kind w mask addr p - 1)).sum
+
+/-- **End-to-End Quantitative Refinement Theorem (AMD CDNA3 & CDNA4 LDS):**
+    Both numeric outputs `(maxWay, excessStalls)` of `fastMaskedAmdLdsStats` exactly equal
+    the declarative specifications `specAmdMaxWay` and `specAmdExcessStalls` for every
+    architecture, access kind (`.load`, `.store`, `.atomic`), width, 64-bit `EXEC` mask,
+    and lane-address vector. -/
+theorem fastMaskedAmdLdsStats_quantitative_refinement (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) :
+    (fastMaskedAmdLdsStats arch kind w mask addr).2.1 = specAmdMaxWay arch kind w mask addr ∧
+    (fastMaskedAmdLdsStats arch kind w mask addr).2.2 = specAmdExcessStalls arch kind w mask addr := by
+  cases kind with
+  | load =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => 1 + (specMaxOverBanks (w.effectiveBanksK arch .load) (specBankDistinctCount (amdPhaseEntries arch .load w mask addr p)) - w.baselineCyclesK arch .load))
+            (List.finRange (w.numPhasesK arch .load)) 1 0]
+      simp
+  | store =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseLoadMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => 1 + (specMaxOverBanks (w.effectiveBanksK arch .store) (specBankDistinctCount (amdPhaseEntries arch .store w mask addr p)) - w.baselineCyclesK arch .store))
+            (List.finRange (w.numPhasesK arch .store)) 1 0]
+      simp
+  | atomic =>
+      unfold fastMaskedAmdLdsStats specAmdMaxWay specAmdExcessStalls specAmdPhaseDegree
+      simp only [phaseStoreMaxWay_eq_spec]
+      rw [foldl_max_sum_split (fun p => specMaxOverBanks (w.effectiveBanksK arch .atomic) (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst)))
+            (List.finRange (w.numPhasesK arch .atomic)) 1 0]
+      simp
+
+theorem specAmdPhaseDegree_ge_one (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addr : Fin 64 → Nat) (p : Fin (w.numPhasesK arch kind)) :
+    specAmdPhaseDegree arch kind w mask addr p ≥ 1 := by
+  unfold specAmdPhaseDegree
+  cases kind with
+  | load | store => exact Nat.le_add_right 1 _
+  | atomic =>
+      have := (specMaxOverBanks_le_iff (w.effectiveBanksK arch .atomic)
+        (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst))
+        (specMaxOverBanks (w.effectiveBanksK arch .atomic)
+          (specBankRawCount ((amdPhaseEntries arch .atomic w mask addr p).map Prod.fst)))).mp (Nat.le_refl _)
+      exact this.1
+
+/-- **Zero-Excess Equivalence Theorem (AMD CDNA3 & CDNA4 LDS):**
+    Declarative `specAmdExcessStalls = 0` iff `MaskedAmdLdsConflictFree` holds. -/
+theorem specAmdExcessStalls_eq_zero_iff (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) :
+    specAmdExcessStalls arch kind w mask addr = 0 ↔ MaskedAmdLdsConflictFree arch kind w mask addr := by
+  rw [← fastMaskedAmdLdsStats_bcf_iff]
+  have hq := fastMaskedAmdLdsStats_quantitative_refinement arch kind w mask addr
+  have hmw : (fastMaskedAmdLdsStats arch kind w mask addr).1 = true ↔
+      specAmdMaxWay arch kind w mask addr = 1 := by
+    have h1 : (fastMaskedAmdLdsStats arch kind w mask addr).1 =
+        ((fastMaskedAmdLdsStats arch kind w mask addr).2.1 == 1) := by
+      unfold fastMaskedAmdLdsStats; rfl
+    rw [h1, hq.1, beq_iff_eq]
+  rw [hmw]
+  unfold specAmdMaxWay specAmdExcessStalls
+  rw [list_sum_eq_zero_iff]
+  have hge := specAmdPhaseDegree_ge_one arch kind w mask addr
+  have hmax1 :
+      (List.finRange (w.numPhasesK arch kind)).foldl
+        (fun acc p => max acc (specAmdPhaseDegree arch kind w mask addr p)) 1 = 1 ↔
+      ∀ p : Fin (w.numPhasesK arch kind), specAmdPhaseDegree arch kind w mask addr p = 1 := by
+    constructor
+    · intro h p
+      have hle := (foldl_max_le_iff (specAmdPhaseDegree arch kind w mask addr)
+        (List.finRange _) 1 1).mp (Nat.le_of_eq h)
+      have hp1 := hle.2 p (List.mem_finRange p)
+      have hpge := hge p
+      omega
+    · intro hall
+      apply nat_eq_of_le_iff
+      intro M
+      rw [foldl_max_le_iff]
+      simp only [List.mem_finRange, forall_const]
+      constructor
+      · exact fun h => h.1
+      · intro h1; refine ⟨h1, fun p => by rw [hall p]; exact h1⟩
+  rw [hmax1]
+  simp only [List.mem_map, List.mem_finRange, true_and, forall_exists_index, forall_apply_eq_imp_iff]
+  constructor
+  · intro h p; have := h p; have := hge p; omega
+  · intro h p; rw [h p]
+
 end TileCert.Hardware

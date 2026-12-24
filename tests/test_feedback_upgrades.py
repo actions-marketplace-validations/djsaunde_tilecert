@@ -678,6 +678,136 @@ ret;
     assert "ptx_cfg_cert_theorem" in g_txt and ".tidX" in g_txt
 
 
+def test_ptx_signed_div_divergent_join_and_64bit_width_soundness(tmp_path: Path):
+    """Regression tests for all three PTX CFG/slicer soundness issues:
+    1. Signed `div.s32` (`2*(lane-16) / 2`) must evaluate signed (detecting the 2-way conflict,
+       failing `--strict`, and emitting 0 CFG theorems).
+    2. Divergent SIMT reconvergent join (`@%p bra LEFT; mov 0; bra JOIN; LEFT: mov 128; JOIN:`)
+       must NOT collapse to `.uniform` or report clean; must leave site unresolved and emit 0 CFG theorems.
+    3. 64-bit shift round-trip (`shl.b64 32; shr.u64 32`) must NOT truncate to 32-bit shifts;
+       must leave site unresolved and emit 0 CFG theorems."""
+    # 1. Signed division (`div.s32`): lanes 0..15 read byte 128, lanes 16..31 read byte 0 -> 2-way bank-0 conflict
+    signed_ptx = tmp_path / "signed_div.ptx"
+    signed_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry signed_div(.param .u64 outptr)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 smem[256];
+.reg .b32 %r<9>;
+.reg .b64 %tmp<4>;
+mov.u32 %r8, %tid.x;
+shl.b32 %r7, %r8, 2;
+st.shared.u32 [%r7], %r8;
+bar.sync 0;
+and.b32 %r1, %tid.x, 31;
+sub.s32 %r2, %r1, 16;
+shl.b32 %r3, %r2, 1;
+div.s32 %r4, %r3, 2;
+shr.u32 %r5, %r4, 31;
+shl.b32 %r6, %r5, 7;
+ld.shared.u32 %r0, [%r6];
+ld.param.u64 %tmp1, [outptr];
+mov.u32 %r8, %tid.x;
+mul.wide.u32 %tmp2, %r8, 4;
+add.u64 %tmp3, %tmp1, %tmp2;
+st.global.u32 [%tmp3], %r0;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    signed_cert = tmp_path / "signed_div.lean"
+    r1 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(signed_cert), str(signed_ptx))
+    assert r1.returncode == 0, r1.stderr
+    d1 = json.loads(r1.stdout)["kernels"][0]
+    assert d1["conflicts"] >= 1, f"Signed div.s32 2-way conflict missed: {d1}"
+    assert any(s["max_way"] == 2 for s in d1["smem_site_reports"]), d1
+    s1_txt = signed_cert.read_text(encoding="utf-8") if signed_cert.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in s1_txt, "Must NOT emit CFG cert for conflicting div.s32 kernel"
+
+    # 2. Divergent SIMT join: lanes 0..15 take LEFT (128), lanes 16..31 fall through (0) -> 2-way conflict on reconverged load
+    div_ptx = tmp_path / "divergent_join.ptx"
+    div_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry divergent_join(.param .u64 outptr)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 smem[256];
+.reg .pred %p;
+.reg .b32 %r<9>;
+.reg .b64 %tmp<4>;
+mov.u32 %r8, %tid.x;
+shl.b32 %r7, %r8, 2;
+st.shared.u32 [%r7], %r8;
+bar.sync 0;
+and.b32 %r1, %tid.x, 31;
+setp.lt.u32 %p, %r1, 16;
+@%p bra LEFT;
+mov.u32 %r6, 0;
+bra JOIN;
+LEFT:
+mov.u32 %r6, 128;
+JOIN:
+bar.warp.sync 0xffffffff;
+ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    div_cert = tmp_path / "divergent_join.lean"
+    r2 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(div_cert), str(div_ptx))
+    assert r2.returncode == 1, f"Expected --strict exit 1 on unresolved divergent join: {r2.stdout}"
+    d2 = json.loads(r2.stdout)["kernels"][0]
+    assert d2["cert_coverage"]["sites_modeled"] < d2["cert_coverage"]["sites_total"], f"Divergent join load must remain unresolved: {d2}"
+    s2_txt = div_cert.read_text(encoding="utf-8") if div_cert.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in s2_txt, "Must NOT emit CFG cert across divergent SIMT join"
+
+    # 3. 64-bit shift width loss (`shl.b64 32; shr.u64 32`): recovers lane -> 128*lane = 32-way conflict
+    w64_ptx = tmp_path / "width_loss_64.ptx"
+    w64_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry width_loss_64(.param .u64 outptr)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 smem[4096];
+.reg .b32 %r<9>;
+.reg .b64 %rd<4>;
+mov.u32 %r8, %tid.x;
+shl.b32 %r7, %r8, 2;
+st.shared.u32 [%r7], %r8;
+bar.sync 0;
+and.b32 %r1, %tid.x, 31;
+cvt.u64.u32 %rd1, %r1;
+shl.b64 %rd2, %rd1, 32;
+shr.u64 %rd3, %rd2, 32;
+cvt.u32.u64 %r5, %rd3;
+shl.b32 %r6, %r5, 7;
+ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    w64_cert = tmp_path / "width_loss_64.lean"
+    r3 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(w64_cert), str(w64_ptx))
+    assert r3.returncode == 1, f"Expected --strict exit 1 on unresolved 64-bit shift: {r3.stdout}"
+    d3 = json.loads(r3.stdout)["kernels"][0]
+    assert d3["cert_coverage"]["sites_modeled"] < d3["cert_coverage"]["sites_total"], f"64-bit shift round-trip load must remain unresolved: {d3}"
+    s3_txt = w64_cert.read_text(encoding="utf-8") if w64_cert.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in s3_txt, "Must NOT emit CFG cert for unsafe 64-bit shift"
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

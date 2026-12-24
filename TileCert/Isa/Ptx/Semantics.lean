@@ -14,7 +14,7 @@ open TileCert.Hardware
 /-! ### 1. Typed NVPTX ISA AST & Exact 32-Lane Operational Semantics -/
 
 inductive PtxBinOp where
-  | add | sub | mul | div | rem | shl | shr | band | bor | bxor
+  | add | sub | mul | div | rem | sdiv | srem | shl | shr | band | bor | bxor
   | minU | minS | maxU | maxS | mulHiU | mulHiS
   | ashr | ashr16 | shr16 | shl16 | mulWideS16 | mulWideU16
   deriving Repr, BEq, DecidableEq
@@ -109,6 +109,24 @@ def PtxWarpState.init (warpX : UInt32 := 0) : PtxWarpState := {
   | .mul    => a * b
   | .div    => if b == 0 then 0 else a / b
   | .rem    => if b == 0 then 0 else a % b
+  | .sdiv   =>
+      let sa := toSigned32 a
+      let sb := toSigned32 b
+      if sb == 0 then 0
+      else if sa == -2147483648 && sb == -1 then UInt32.ofNat 0x80000000
+      else
+        let q := Int.tdiv sa sb
+        let u : Nat := if q < 0 then (q + (0x100000000 : Int)).toNat else q.toNat
+        UInt32.ofNat u
+  | .srem   =>
+      let sa := toSigned32 a
+      let sb := toSigned32 b
+      if sb == 0 then 0
+      else if sa == -2147483648 && sb == -1 then 0
+      else
+        let r := Int.tmod sa sb
+        let u : Nat := if r < 0 then (r + (0x100000000 : Int)).toNat else r.toNat
+        UInt32.ofNat u
   | .shl    => if b.toNat ≥ 32 then 0 else a <<< b
   | .shr    => if b.toNat ≥ 32 then 0 else a >>> b
   | .band   => a &&& b
