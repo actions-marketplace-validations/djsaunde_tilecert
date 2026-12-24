@@ -37,7 +37,7 @@ namespace Swizzle
 
 /-- Mandatory CUTLASS `static_assert(abs(SShift) >= BBits)` invariant,
     necessary and sufficient for `yyyMsk` and `zzzMsk` to be disjoint and for
-    `apply` to be an involution / bijection. -/
+    `apply` to be an involution (`apply (apply x) = x`). -/
 def Valid (sw : Swizzle) : Prop :=
   sw.B ≤ sw.S.natAbs
 

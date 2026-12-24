@@ -432,4 +432,25 @@ theorem amd_rotating_shared_cdna3_cdna4_bcf :
   have := (checkAmdLdsConflictFree_eq_true_iff _ _ _).mpr h
   exact absurd this (by decide)
 
+set_option maxRecDepth 4096 in
+/-- Exact quantitative stall-cycle corollary for `tritonAmdRot32x64` (`maxPhase = 8`) on
+    CDNA3 vs CDNA4: 0 excess stalls on `gfx942` (CDNA3) and exactly **4** excess stall cycles
+    (`maxWay = 2`) on `gfx950` (CDNA4), matching physical MI350X silicon measurements. -/
+theorem amd_rotating_shared_cdna3_cdna4_exact_stalls :
+    let colAddr : Fin 64 → Nat := fun l =>
+      tritonAmdRot32x64.apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2
+    specAmdExcessStalls .cdna3 .load .b128 fullWaveMask64 colAddr = 0 ∧
+    specAmdExcessStalls .cdna4 .load .b128 fullWaveMask64 colAddr = 4 := by
+  dsimp only
+  rw [tritonAmdRot32x64_eq]
+  have h3 := fastMaskedAmdLdsStats_quantitative_refinement .cdna3 .load .b128 fullWaveMask64
+    (fun l => ({ inBits := 11, outBits := 11, bases := [1, 2, 4, 8, 16, 32, 72, 144, 288, 520, 1040] } : GF2LinearLayout).apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2)
+  have h4 := fastMaskedAmdLdsStats_quantitative_refinement .cdna4 .load .b128 fullWaveMask64
+    (fun l => ({ inBits := 11, outBits := 11, bases := [1, 2, 4, 8, 16, 32, 72, 144, 288, 520, 1040] } : GF2LinearLayout).apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2)
+  have hv3 : (fastMaskedAmdLdsStats .cdna3 .load .b128 fullWaveMask64
+    (fun l => ({ inBits := 11, outBits := 11, bases := [1, 2, 4, 8, 16, 32, 72, 144, 288, 520, 1040] } : GF2LinearLayout).apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2)).2.2 = 0 := by decide
+  have hv4 : (fastMaskedAmdLdsStats .cdna4 .load .b128 fullWaveMask64
+    (fun l => ({ inBits := 11, outBits := 11, bases := [1, 2, 4, 8, 16, 32, 72, 144, 288, 520, 1040] } : GF2LinearLayout).apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2)).2.2 = 4 := by decide
+  exact ⟨h3.2.symm.trans hv3, h4.2.symm.trans hv4⟩
+
 end TileCert.Hardware

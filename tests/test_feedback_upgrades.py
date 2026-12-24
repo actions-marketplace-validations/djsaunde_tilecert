@@ -808,6 +808,210 @@ ret;
     assert "ptx_cfg_cert_theorem" not in s3_txt, "Must NOT emit CFG cert for unsafe 64-bit shift"
 
 
+def test_ptx_strict_allowlist_and_cfg_site_parity(tmp_path: Path):
+    """Regression suite for the shared strict-allowlist PTX decoder and CFG site-inventory parity gate:
+    1. `add.sat.s32` (32-way conflict if modeled properly, must invalidate -> unresolved, 0 CFG certs).
+    2. `mul.hi.u16` (16-way conflict, must invalidate -> unresolved, 0 CFG certs).
+    3. `setp.eq.or.u32` (3-op compound predicate combiner -> must not shrink mask to 0x1; detects conflict, 0 CFG certs).
+    4. `setp.lt.s16` (signed 16-bit predicate comparison -> exact mask 0xffff0000, detects 16-way conflict, 0 CFG certs).
+    5. `ld.volatile.shared.u32` & `ld.relaxed.cta.shared.u32` -> BOTH sites MUST appear in lowered CFG (`2 lowered SMEM ops`).
+    6. Extra allowlist boundary checks (`bfe.s32`, predicated `setp`, partial-mask `elect.sync`)."""
+    # 1. Saturating add.sat.s32
+    sat_ptx = tmp_path / "satmw.ptx"
+    sat_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry satmw(.param .u64 outptr)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+.reg .b64 %rd<4>;
+mov.u32 %r8, %tid.x;
+and.b32 %r1, %r8, 31;
+mov.u32 %r9, smem;
+add.sat.s32 %r2, %r1, 2147483647;
+sub.u32 %r3, %r2, 2147483647;
+xor.b32 %r4, %r3, %r1;
+shl.b32 %r5, %r4, 7;
+add.u32 %r6, %r9, %r5;
+ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    sat_cert = tmp_path / "satmw.lean"
+    r_sat = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(sat_cert), str(sat_ptx))
+    assert r_sat.returncode == 1, f"add.sat.s32 must fail --strict as unresolved: {r_sat.stdout}"
+    d_sat = json.loads(r_sat.stdout)["kernels"][0]
+    assert d_sat["cert_coverage"]["sites_modeled"] == 0 and d_sat["cert_coverage"]["sites_unresolved"] == 1
+    assert "ptx_cfg_cert_theorem" not in (sat_cert.read_text(encoding="utf-8") if sat_cert.exists() else "")
+
+    # 2. 16-bit mul.hi.u16
+    hi16_ptx = tmp_path / "hi16mw.ptx"
+    hi16_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry hi16mw(.param .u64 outptr)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+.reg .b16 %h<3>;
+mov.u32 %r8, %tid.x;
+and.b32 %r1, %r8, 31;
+mov.u32 %r9, smem;
+cvt.u16.u32 %h1, %r1;
+mul.hi.u16 %h2, %h1, 32768;
+cvt.u32.u16 %r3, %h2;
+shl.b32 %r5, %r3, 7;
+add.u32 %r6, %r9, %r5;
+ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    hi16_cert = tmp_path / "hi16mw.lean"
+    r_hi16 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(hi16_cert), str(hi16_ptx))
+    assert r_hi16.returncode == 1, f"mul.hi.u16 must fail --strict as unresolved: {r_hi16.stdout}"
+    d_hi16 = json.loads(r_hi16.stdout)["kernels"][0]
+    assert d_hi16["cert_coverage"]["sites_modeled"] == 0 and d_hi16["cert_coverage"]["sites_unresolved"] == 1
+    assert "ptx_cfg_cert_theorem" not in (hi16_cert.read_text(encoding="utf-8") if hi16_cert.exists() else "")
+
+    # 3. 3-operand compound setp.eq.or.u32
+    comp_ptx = tmp_path / "compound.ptx"
+    comp_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry compound(.param .u64 outptr)
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+.reg .pred %p<3>;
+mov.u32 %r1, %tid.x;
+mov.u32 %r9, smem;
+shl.b32 %r5, %r1, 7;
+add.u32 %r6, %r9, %r5;
+setp.lt.u32 %p1, %r1, 16;
+setp.eq.or.u32 %p0, %r1, 0, %p1;
+@%p0 ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    comp_cert = tmp_path / "compound.lean"
+    r_comp = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(comp_cert), str(comp_ptx))
+    d_comp = json.loads(r_comp.stdout)["kernels"][0]
+    assert d_comp["conflicts"] == 1, f"compound setp.eq.or.u32 must flag conflict (not shrink mask to 1): {d_comp}"
+    assert d_comp["smem_site_reports"][0]["max_way"] >= 16
+    assert "ptx_cfg_cert_theorem" not in (comp_cert.read_text(encoding="utf-8") if comp_cert.exists() else "")
+
+    # 4. Signed 16-bit setp.lt.s16
+    s16_ptx = tmp_path / "signed16.ptx"
+    s16_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry signed16(.param .u64 outptr)
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+.reg .b16 %h<3>;
+.reg .pred %p<3>;
+mov.u32 %r1, %tid.x;
+mov.u32 %r9, smem;
+shl.b32 %r5, %r1, 7;
+add.u32 %r6, %r9, %r5;
+shl.b32 %r2, %r1, 11;
+cvt.u16.u32 %h1, %r2;
+setp.lt.s16 %p0, %h1, 0;
+@%p0 ld.shared.u32 %r0, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    s16_cert = tmp_path / "signed16.lean"
+    r_s16 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(s16_cert), str(s16_ptx))
+    d_s16 = json.loads(r_s16.stdout)["kernels"][0]
+    assert d_s16["conflicts"] == 1, f"setp.lt.s16 must detect 16-way conflict: {d_s16}"
+    assert d_s16["smem_site_reports"][0]["active_mask"] == 0xFFFF0000
+    assert d_s16["smem_site_reports"][0]["max_way"] == 16
+    assert "ptx_cfg_cert_theorem" not in (s16_cert.read_text(encoding="utf-8") if s16_cert.exists() else "")
+
+    # 5. Volatile & relaxed shared loads must NOT be omitted from whole-CFG certificates
+    for name, load_op in [("omit_volatile", "ld.volatile.shared.u32"), ("omit_relaxed", "ld.relaxed.cta.shared.u32")]:
+        om_ptx = tmp_path / f"{name}.ptx"
+        om_ptx.write_text(
+            f"""\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry {name}(.param .u64 outptr)
+.reqntid 32, 1, 1
+{{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+mov.u32 %r9, smem;
+shl.b32 %r5, %r1, 2;
+shl.b32 %r7, %r1, 2;
+add.u32 %r8, %r9, %r7;
+st.shared.u32 [%r8+4096], %r1;
+add.u32 %r6, %r9, %r5;
+{load_op} %r0, [%r6];
+ret;
+}}
+""",
+            encoding="utf-8",
+        )
+        om_cert = tmp_path / f"{name}.lean"
+        r_om = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(om_cert), str(om_ptx))
+        assert r_om.returncode == 0, r_om.stderr
+        om_txt = om_cert.read_text(encoding="utf-8")
+        assert "ptx_cfg_cert_theorem" in om_txt
+        assert "2 lowered SMEM ops: 1 ld / 1 st / 0 atom" in om_txt, om_txt
+        assert ".smemMem .b32 .load" in om_txt and ".smemMem .b32 .store" in om_txt
+
+    # 6. Extra strict-allowlist edge cases: signed bfe.s32, predicated setp, partial elect.sync
+    bfe_ptx = tmp_path / "bfe_s32.ptx"
+    bfe_ptx.write_text(
+        """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bfe_s32()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<8>;
+mov.u32 %r1, %tid.x;
+bfe.s32 %r2, %r1, 0, 5;
+shl.b32 %r3, %r2, 7;
+ld.shared.u32 %r0, [%r3];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    bfe_cert = tmp_path / "bfe_s32.lean"
+    r_bfe = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(bfe_cert), str(bfe_ptx))
+    assert r_bfe.returncode == 1, f"bfe.s32 must fail --strict as unresolved: {r_bfe.stdout}"
+    assert "ptx_cfg_cert_theorem" not in (bfe_cert.read_text(encoding="utf-8") if bfe_cert.exists() else "")
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

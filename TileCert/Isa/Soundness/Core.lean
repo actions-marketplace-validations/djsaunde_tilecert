@@ -559,8 +559,8 @@ theorem maskedBankConflictFree_swizzled_add_aligned_rel (kind : AccessKind) (w :
   exact maskedBankConflictFree_add_wordAligned kind w mask _ base h4
 
 /-- Exact relational equivalence criterion for AMD CDNA3/CDNA4 LDS bank-conflict preservation
-    (covering both `C_base = 1` pairwise, CDNA3/CDNA4 `b128` `C_base = 2` triple-word paths,
-    and CDNA4 read-only 64-bank datapath asymmetry). -/
+    (covering both 32-bank and 64-bank paths, CDNA3 XOR-5 vs. CDNA4 3-bit quad-parity `b128`
+    phase schedules, and CDNA4 read-only 64-bank datapath asymmetry). -/
 def AmdRelConflictEquiv (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
     (addr₁ addr₂ : Fin 64 → Nat) : Prop :=
   (∀ (l₁ l₂ : Fin 64) (j₁ j₂ : Fin w.wordsPerLane),
@@ -572,7 +572,7 @@ def AmdRelConflictEquiv (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth
 
 /-- **Unified Abstraction-Preservation Theorem (AMD CDNA3/CDNA4 Masked):**
     `AmdRelConflictEquiv` preserves `MaskedAmdLdsConflictFree` across both CDNA3 and CDNA4
-    (including asymmetric 32-bank and 64-bank read/write paths and `C_base = 2` triple-word paths). -/
+    (including asymmetric 32-bank and 64-bank read/write paths and `b128` phase schedules). -/
 theorem maskedAmdLdsConflictFree_iff_of_relEquiv (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr₁ addr₂ : Fin 64 → Nat)
     (hrel : AmdRelConflictEquiv arch kind w addr₁ addr₂) :

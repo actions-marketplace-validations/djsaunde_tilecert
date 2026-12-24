@@ -954,7 +954,7 @@ structure ParamSwizzlePoint where
   deriving Repr, BEq, DecidableEq
 
 inductive ParamFailureKind where
-  | nonBijectiveSwizzle    -- |S| < B (violates Swizzle.Valid)
+  | nonInvolutiveSwizzle   -- |S| < B (violates Swizzle.Valid / involution invariant)
   | vectorAlignmentBroken  -- 2^M < vecBytes (breaks LDS.64 / LDS.128 vectorization!)
   | bufferSpanMismatch     -- bufBytes = 0 or bufBytes % spanSize ≠ 0
   | outOfBoundsAccess      -- some lane's swizzled access [sw(addr l), sw(addr l) + vecBytes) exceeds bufBytes
@@ -1596,7 +1596,7 @@ def checkSwizzledAddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWid
 def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) :
     Option ParamFailureKind :=
   if !(pt.swizzle.B ≤ pt.swizzle.S.natAbs) then
-    some .nonBijectiveSwizzle
+    some .nonInvolutiveSwizzle
   else if !(pt.vecBytes ≥ w.bytesPerAccess && 2 ^ pt.swizzle.M ≥ pt.vecBytes) then
     some .vectorAlignmentBroken
   else if !(swizzledAccessesAligned arch pt.swizzle w.bytesPerAccess
@@ -1807,18 +1807,18 @@ def quackHadamardGrid (capped : Bool)
 set_option maxRecDepth 16384 in
 /-- **Kernel-Checked `Dao-AILab/quack#288` Regression Theorem (Uncapped Formula):**
     Without Tri Dao's `min 3` cap on `B`, `checkParamSwizzleGrid` automatically catches
-    the exact `N = 16384` non-bijective swizzle (`Swizzle<4, 4, 3>`, violating `|S| ≥ B`)! -/
+    the exact `N = 16384` non-involutive swizzle (`Swizzle<4, 4, 3>`, violating `|S| ≥ B`)! -/
 theorem quack_hadamard_uncapped_fails_at_16384 :
     (match checkParamSwizzleGrid .sm90 .b128 (quackHadamardGrid false [8, 10, 12, 14, 16]) with
      | .counterexample _ cex =>
          cex.point.paramN == 16384 && cex.point.swizzle == { B := 4, M := 4, S := 3 } &&
-         cex.reason == .nonBijectiveSwizzle
+         cex.reason == .nonInvolutiveSwizzle
      | .verified _ => false) = true := by
   decide
 
 set_option maxRecDepth 16384 in
 /-- **Kernel-Checked `Dao-AILab/quack#288` Parametric Verification Theorem (Capped Formula):**
-    With `B = min 3 ...`, every `N ∈ {256, 1024, 4096, 16384, 65536}` point is bijective,
+    With `B = min 3 ...`, every `N ∈ {256, 1024, 4096, 16384, 65536}` point is involutive,
     vector-aligned, span-safe, and bank-conflict-free on both loads and stores. -/
 theorem quack_hadamard_capped_verified_all_N :
     ∀ pt ∈ quackHadamardGrid true [8, 10, 12, 14, 16], ParamSwizzlePointValid .sm90 .b128 pt := by

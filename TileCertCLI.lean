@@ -1682,7 +1682,7 @@ private def parseParamArchOpt (s : String) : Option ParamArch :=
   | _ => none
 
 private def paramFailReasonName : ParamFailureKind → String
-  | .nonBijectiveSwizzle => "non_bijective_swizzle"
+  | .nonInvolutiveSwizzle => "non_involutive_swizzle"
   | .vectorAlignmentBroken => "vector_alignment_broken"
   | .bufferSpanMismatch => "buffer_span_mismatch"
   | .outOfBoundsAccess => "out_of_bounds_access"

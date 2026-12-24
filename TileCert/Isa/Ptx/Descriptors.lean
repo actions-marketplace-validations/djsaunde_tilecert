@@ -1028,7 +1028,7 @@ partial def slicePtxKnownBits64M (k : ParsedPtxKernel) (cfg : PtxCfg)
                     pure (⟨baseKb.mask &&& 0xFFFFFFFFFFFF0000, baseKb.val &&& 0xFFFFFFFFFFFF0000⟩, okC)
                 else pure (KnownBits64.top, okC)
               else pure (KnownBits64.top, okC)
-          else if (ptxShflModeOf? dop).isSome && d.srcs.size > 0 then
+          else if (decodePtxShflB32? dop d.srcs).isSome && d.srcs.size > 0 then
             recTok d.srcs[0]!
           else if bop == "bfi" && d.srcs.size ≥ 4 then
             let (f, c0) ← recTok d.srcs[0]!

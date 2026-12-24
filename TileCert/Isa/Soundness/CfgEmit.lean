@@ -14,19 +14,6 @@ namespace TileCert.Isa
 
 open TileCert.Hardware
 
-private def parsePtxCmpOp? (op : String) : Option (PtxCmpOp × Bool) :=
-  let parts := op.splitOn "."
-  let cmp? :=
-    if parts.contains "eq" then some PtxCmpOp.eq
-    else if parts.contains "ne" then some PtxCmpOp.ne
-    else if parts.contains "lt" then some PtxCmpOp.lt
-    else if parts.contains "le" then some PtxCmpOp.le
-    else if parts.contains "gt" then some PtxCmpOp.gt
-    else if parts.contains "ge" then some PtxCmpOp.ge
-    else none
-  let signed := parts.contains "s32" || parts.contains "s64" || parts.contains "s16"
-  cmp?.map (fun c => (c, signed))
-
 private def parsePtxPredGuard? (pred? : Option String)
     (predIds : Std.HashMap String Nat) : Option (PtxCertPredGuard × Std.HashMap String Nat) :=
   match pred? with
@@ -114,13 +101,6 @@ private def collectUsedSmemSyms (k : ParsedPtxKernel) : Std.HashMap String PtxSm
     if let some d0 := ins.dst then
       used := checkTok d0 used
   return used
-
-private def isIntPreservingCvt (op : String) : Bool :=
-  let parts := op.splitOn "."
-  !(parts.any fun p =>
-    p == "f16" || p == "f32" || p == "f64" || p == "bf16" || p == "bf16x2" || p == "f16x2" ||
-    p == "e4m3x2" || p == "e5m2x2" || p == "rn" || p == "rz" || p == "rm" || p == "rp" ||
-    p == "rni" || p == "rzi" || p == "rmi" || p == "rpi" || p == "sat")
 
 private def addOperandReg (live : Std.HashSet Nat) : PtxCertOperand → Std.HashSet Nat
   | .reg r => live.insert r
@@ -230,18 +210,17 @@ private def computeHasDivergentCondBranch (k : ParsedPtxKernel) : Bool := Id.run
       if op.startsWith "ld.param" && ins.srcs.size > 0 then
         let (pname, _) := parseAddrBracket ins.srcs[0]!
         !pname.startsWith "%"
-      else if op.startsWith "mov." || (op.startsWith "cvt." && isIntPreservingCvt op) ||
-              op.startsWith "cvta.to.shared" then
-        ins.srcs.size ≥ 1 && ins.srcs.all (isUniformTok u)
-      else if op.startsWith "setp." then
-        let parts := op.splitOn "."
-        let isInt := parts.contains "u16" || parts.contains "s16" || parts.contains "b16" ||
-                     parts.contains "u32" || parts.contains "s32" || parts.contains "b32"
-        isInt && ins.srcs.size == 2 && ins.srcs.all (isUniformTok u)
-      else if op == "not.pred" || op == "and.pred" || op == "or.pred" || op == "xor.pred" then
+      else if (decodePtxMov? op ins.srcs).isSome || (decodePtxCvt? op ins.srcs).isSome ||
+              decodePtxCvtaShared? op ins.srcs then
         ins.srcs.all (isUniformTok u)
-      else if op.startsWith "mad.lo." || op.startsWith "lop3." ||
-              (!isUnsafe64BitPtxOp op ins.srcs && (ptxBinOpOf? op).isSome) then
+      else if (decodePtxSetp? op ins.srcs).isSome then
+        ins.srcs.all (isUniformTok u)
+      else if (op == "not.pred" && ins.srcs.size == 1) ||
+              ((op == "and.pred" || op == "or.pred" || op == "xor.pred") && ins.srcs.size == 2) ||
+              (op == "mov.pred" && ins.srcs.size == 1) then
+        ins.srcs.all (isUniformTok u)
+      else if (decodePtxMad? op ins.srcs).isSome || isExactPtxLop3B32 op ins.srcs ||
+              isExactPtxBfeU32 op ins.srcs || (decodePtxBinOp? op ins.srcs).isSome then
         ins.srcs.all (isUniformTok u)
       else false
   let mut changed := true
@@ -316,6 +295,34 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       regIds := r'
       uniformSmemRegs := uniformSmemRegs.insert sym uid
       uniformRegIds := uniformRegIds.push uid
+  let mut expectedSmemCount : Nat := 0
+  let mut hasGenericMem := false
+  for ins in k.insts do
+    if ins.isLabel then continue
+    let op := ins.opcode
+    if op.startsWith "call" || op.startsWith "st.param" || isUnmodeledSmemOpForCfg op then
+      return none
+    if (classifyExplicitSmemOp? op).isSome then
+      expectedSmemCount := expectedSmemCount + 1
+    else if isGenericMemOp op then
+      hasGenericMem := true
+  if expectedSmemCount == 0 then return none
+  -- Refuse whole-CFG emission if any generic-space memory op aliases `.shared` or cannot be
+  -- proven non-shared, so no shared-memory site can ever be silently omitted from a CFG proof.
+  if hasGenericMem then
+    let mut allDefs : Std.HashMap String (Array Nat) := {}
+    for pc in [0:k.insts.size] do
+      let ins := k.insts[pc]!
+      if ins.isLabel then continue
+      if let some d0 := ins.dst then
+        for r in parseAllDstRegs d0 do
+          allDefs := allDefs.insert r ((allDefs.getD r #[]).push pc)
+    for pc in [0:k.insts.size] do
+      let ins := k.insts[pc]!
+      if !ins.isLabel && isGenericMemOp ins.opcode then
+        match classifyGenericAddrSpace k cfg allDefs pc with
+        | .nonShared => pure ()
+        | .shared | .unresolved => return none
   let mut smemCount : Nat := 0
   let mut certBlocks : Array PtxCertCfgBlock := #[]
   for bbIdx in [0:cfg.blocks.size] do
@@ -325,16 +332,9 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       let ins := k.insts[pc]!
       if ins.isLabel then continue
       let op := ins.opcode
-      if op.startsWith "call" || op.startsWith "st.param" then
+      if op.startsWith "call" || op.startsWith "st.param" || isUnmodeledSmemOpForCfg op then
         return none
-      if op.startsWith "ld.shared" || op.startsWith "st.shared" ||
-         op.startsWith "atom.shared" || op.startsWith "red.shared" ||
-         op.startsWith "ldmatrix" || op.startsWith "stmatrix" ||
-         isCpAsyncSmem op then
-        let kind : AccessKind :=
-          if op.startsWith "atom." || op.startsWith "red." then .atomic
-          else if op.startsWith "st.shared" || op.startsWith "stmatrix" || isCpAsyncSmem op then .store
-          else .load
+      if let some kind := classifyExplicitSmemOp? op then
         let w := if isCpAsyncSmem op then (cpAsyncAccessInfo op ins.srcs).2 else ptxAccessWidth op
         let addrTok? := ins.srcs[0]?
         let some addrTok := addrTok? | return none
@@ -382,7 +382,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
               let (dstId, r1) := internId regIds r
               regIds := r1
               insOut := insOut.push (.invalidate dstId)
-      else if op.startsWith "elect.sync" then
+      else if isExactFullWarpElectSync op ins.srcs then
         if let some d0 := ins.dst then
           let parts := (trimS d0).splitOn "|"
           let dp := match parts with | [_, p] => trimS p | _ => trimS d0
@@ -397,11 +397,10 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
                 regIds := r1
                 insOut := insOut.push (.invalidate dstId)
       else if op.startsWith "setp." then
-        let partsOp := op.splitOn "."
-        let isIntCmp := partsOp.contains "u16" || partsOp.contains "s16" || partsOp.contains "b16" ||
-                        partsOp.contains "u32" || partsOp.contains "s32" || partsOp.contains "b32"
-        if let (some d0, some (cmpOp, sg)) := (ins.dst, parsePtxCmpOp? op) then
-          if isIntCmp && ins.srcs.size == 2 then
+        if let (some d0, some sp) := (ins.dst, decodePtxSetp? op ins.srcs) then
+          -- `PtxCertInstr.setp` compares 32-bit `UInt32` lanes; 16-bit comparisons (e.g. `setp.lt.s16`)
+          -- and 3-operand compound `setp.<cmp>.{and,or,xor}.*` soundly clear destination predicates.
+          if sp.width == 32 then
             let (aOp, r1) := lowerPtxOperand ins.srcs[0]! regIds primarySmem? uniformSmemRegs tidXOp
             let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
             regIds := r2
@@ -413,10 +412,8 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
                   (some p2, pm')
               | _ => (none, pm1)
             predIds := pm2
-            insOut := insOut.push (.setp cmpOp sg p1 dn? aOp bOp)
+            insOut := insOut.push (.setp sp.cmpOp sp.signed p1 dn? aOp bOp)
           else
-            -- Unmodeled `setp` (e.g., float comparison or 3-source compound setp): EVERY destination of `setp.*`
-            -- is a PTX predicate register regardless of register spelling (e.g. `%q`), so soundly clear all of them.
             for r in parseAllDstRegs d0 do
               let (pid, pm') := internId predIds r
               predIds := pm'
@@ -426,13 +423,13 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
             let (pid, pm') := internId predIds r
             predIds := pm'
             insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
-      else if op == "not.pred" && ins.srcs.size ≥ 1 then
+      else if op == "not.pred" && ins.srcs.size == 1 && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let (pd, pm1) := internId predIds (trimS d0)
           let (ps, pm2) := internId pm1 (trimS ins.srcs[0]!)
           predIds := pm2
           insOut := insOut.push (.notPred pd ps)
-      else if (op == "and.pred" || op == "or.pred" || op == "xor.pred") && ins.srcs.size ≥ 2 then
+      else if (op == "and.pred" || op == "or.pred" || op == "xor.pred") && ins.srcs.size == 2 && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let pOp : PtxPredBinOp :=
             if op == "and.pred" then .band else if op == "or.pred" then .bor else .bxor
@@ -441,7 +438,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           let (pb, pm3) := internId pm2 (trimS ins.srcs[1]!)
           predIds := pm3
           insOut := insOut.push (.predBinOp pOp pd pa pb)
-      else if op.startsWith "mov.pred" && ins.srcs.size ≥ 1 then
+      else if op == "mov.pred" && ins.srcs.size == 1 && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let (pd, pm1) := internId predIds (trimS d0)
           let s0 := trimS ins.srcs[0]!
@@ -452,18 +449,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           else
             let (ps, pm2) := internId pm1 s0
             predIds := pm2; insOut := insOut.push (.movPred pd ps)
-      else if isUnsafe64BitPtxOp op ins.srcs then
-        if let some d0 := ins.dst then
-          for r in parseAllDstRegs d0 do
-            if isPredRegName predDecls r then
-              let (pid, pm') := internId predIds r
-              predIds := pm'
-              insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
-            else
-              let (dstId, r1) := internId regIds r
-              regIds := r1
-              insOut := insOut.push (.invalidate dstId)
-      else if op.startsWith "cvta.to.shared" && ins.srcs.size ≥ 1 then
+      else if decodePtxCvtaShared? op ins.srcs && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let (dstId, r1) := internId regIds (trimS d0)
           regIds := r1
@@ -477,66 +463,73 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
             insOut := insOut.push .nop
           else
             insOut := insOut.push (.invalidate dstId)
-      else if op.startsWith "bfe.u32" && ins.srcs.size ≥ 3 then
+      else if isExactPtxBfeU32 op ins.srcs && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let dst := trimS d0
           if isPredRegName predDecls dst then return none
-          if dst.startsWith "%" then
-            let (dstId, r0) := internId regIds dst
-            let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
-            regIds := r1
-            match parseIntConst? ins.srcs[1]!, parseIntConst? ins.srcs[2]! with
-            | some pos, some len =>
-                if pos ≥ 0 && pos < 32 && len ≥ 0 && len < 32 then
-                  let msk : UInt32 := UInt32.ofNat ((1 <<< len.toNat) - 1)
-                  insOut := insOut.push (.binOp .shr dstId aOp (.lit (UInt32.ofNat pos.toNat)))
-                  insOut := insOut.push (.binOp .band dstId (.reg dstId) (.lit msk))
-                else
-                  insOut := insOut.push (.invalidate dstId)
-            | _, _ => insOut := insOut.push (.invalidate dstId)
-      else if (op.startsWith "mov." || (op.startsWith "cvt." && isIntPreservingCvt op && ins.srcs.size == 1)) && ins.srcs.size ≥ 1 then
+          let (dstId, r0) := internId regIds dst
+          let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
+          regIds := r1
+          match parseIntConst? ins.srcs[1]!, parseIntConst? ins.srcs[2]! with
+          | some pos, some len =>
+              if pos ≥ 0 && pos < 32 && len ≥ 0 && len < 32 then
+                let msk : UInt32 := UInt32.ofNat ((1 <<< len.toNat) - 1)
+                insOut := insOut.push (.binOp .shr dstId aOp (.lit (UInt32.ofNat pos.toNat)))
+                insOut := insOut.push (.binOp .band dstId (.reg dstId) (.lit msk))
+              else
+                insOut := insOut.push (.invalidate dstId)
+          | _, _ => insOut := insOut.push (.invalidate dstId)
+      else if (match decodePtxMov? op ins.srcs with | some 32 | some 64 => !(trimS ins.srcs[0]!).startsWith "{" | _ => false) &&
+              ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let dst := trimS d0
           if isPredRegName predDecls dst then return none
-          if dst.startsWith "%" then
-            let (dstId, r1) := internId regIds dst
-            let (sOp, r2) := lowerPtxOperand ins.srcs[0]! r1 primarySmem? uniformSmemRegs tidXOp
-            regIds := r2
-            insOut := insOut.push (.mov dstId sOp)
-      else if op.startsWith "mad.lo." && ins.srcs.size ≥ 3 then
+          let (dstId, r1) := internId regIds dst
+          let (sOp, r2) := lowerPtxOperand ins.srcs[0]! r1 primarySmem? uniformSmemRegs tidXOp
+          regIds := r2
+          insOut := insOut.push (.mov dstId sOp)
+      else if (match decodePtxCvt? op ins.srcs with | some c => c.cfgExact32Ident | none => false) &&
+              ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let dst := trimS d0
           if isPredRegName predDecls dst then return none
-          if dst.startsWith "%" then
-            let (dstId, r0) := internId regIds dst
-            let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
-            let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
-            let (cOp, r3) := lowerPtxOperand ins.srcs[2]! r2 primarySmem? uniformSmemRegs tidXOp
-            regIds := r3
-            insOut := insOut.push (.mad dstId aOp bOp cOp)
-      else if op.startsWith "lop3." && ins.srcs.size ≥ 4 then
+          let (dstId, r1) := internId regIds dst
+          let (sOp, r2) := lowerPtxOperand ins.srcs[0]! r1 primarySmem? uniformSmemRegs tidXOp
+          regIds := r2
+          insOut := insOut.push (.mov dstId sOp)
+      else if (match decodePtxMad? op ins.srcs with | some m => m.cfgExact32 | none => false) &&
+              ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let dst := trimS d0
           if isPredRegName predDecls dst then return none
-          if dst.startsWith "%" then
-            let (dstId, r0) := internId regIds dst
-            let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
-            let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
-            let (cOp, r3) := lowerPtxOperand ins.srcs[2]! r2 primarySmem? uniformSmemRegs tidXOp
-            regIds := r3
-            match parseIntConst? ins.srcs[3]! with
-            | some imm => insOut := insOut.push (.lop3 dstId aOp bOp cOp imm.toNat)
-            | none => insOut := insOut.push (.invalidate dstId)
-      else if let some bop := ptxBinOpOf? op then
+          let (dstId, r0) := internId regIds dst
+          let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
+          let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
+          let (cOp, r3) := lowerPtxOperand ins.srcs[2]! r2 primarySmem? uniformSmemRegs tidXOp
+          regIds := r3
+          insOut := insOut.push (.mad dstId aOp bOp cOp)
+      else if isExactPtxLop3B32 op ins.srcs && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
           let dst := trimS d0
           if isPredRegName predDecls dst then return none
-          if dst.startsWith "%" && ins.srcs.size ≥ 2 then
-            let (dstId, r0) := internId regIds dst
-            let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
-            let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
-            regIds := r2
-            insOut := insOut.push (.binOp bop dstId aOp bOp)
+          let (dstId, r0) := internId regIds dst
+          let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
+          let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
+          let (cOp, r3) := lowerPtxOperand ins.srcs[2]! r2 primarySmem? uniformSmemRegs tidXOp
+          regIds := r3
+          match parseIntConst? ins.srcs[3]! with
+          | some imm => insOut := insOut.push (.lop3 dstId aOp bOp cOp imm.toNat)
+          | none => insOut := insOut.push (.invalidate dstId)
+      else if (match decodePtxBinOp? op ins.srcs with | some b => b.cfgExact32 | none => false) &&
+              ins.dst.map isSinglePtxRegName == some true then
+        if let (some d0, some binInfo) := (ins.dst, decodePtxBinOp? op ins.srcs) then
+          let dst := trimS d0
+          if isPredRegName predDecls dst then return none
+          let (dstId, r0) := internId regIds dst
+          let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
+          let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
+          regIds := r2
+          insOut := insOut.push (.binOp binInfo.op dstId aOp bOp)
       else
         if let some d0 := ins.dst then
           for r in parseAllDstRegs d0 do
@@ -554,7 +547,9 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           defCounts := defCounts.insert d (defCounts.getD d 0 + 1)
       | _ => pure ()
     certBlocks := certBlocks.push { instrs := insOut.toList, succs := bb.succs.toList }
-  if smemCount == 0 then return none
+  -- Mandatory site-inventory parity gate: every explicit shared-memory site recognized in the
+  -- source kernel must be lowered and retained in the emitted CFG certificate.
+  if smemCount == 0 || smemCount != expectedSmemCount then return none
   -- Count entry live-in register bindings (`baseRegId?` and `uniformRegIds`) as an initial definition
   -- so overwriting a live-in uniform register on one branch of a divergent join marks it multi-def.
   if let some bid := baseRegId? then
@@ -565,7 +560,10 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   for (r, cnt) in defCounts.toList do
     if cnt ≥ 2 then multiDefRegs := multiDefRegs.insert r
   let (prunedBlocks, liveRegs, livePreds) := pruneDeadCertCfg certBlocks.toList
-  let prunedInstCount := prunedBlocks.foldl (fun acc b => acc + b.instrs.length) 0
+  let prunedSmemCount : Nat := prunedBlocks.foldl (fun (acc : Nat) b =>
+    acc + b.instrs.foldl (fun (n : Nat) i => match i with | .smemMem .. => n + 1 | _ => n) 0) 0
+  if prunedSmemCount != expectedSmemCount then return none
+  let prunedInstCount : Nat := prunedBlocks.foldl (fun (acc : Nat) b => acc + b.instrs.length) 0
   if prunedInstCount > 512 then return none
   let baseRegId'? := match baseRegId? with
     | some bid => if liveRegs.contains bid then some bid else none

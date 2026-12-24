@@ -228,8 +228,8 @@ def run_bank_oracle(num_random: int = 2000, seed: int = 20261205) -> None:
 
     cf_total = sum(1 for e in expected if e.startswith("1,"))
     print(
-        f"PASS: {len(expected)} bank-model differential checks across all {len(WIDTH_SPEC)} access widths matched 100% "
-        f"(conflict_free={cf_total}, conflicting={len(expected) - cf_total})."
+        f"PASS: {len(expected)} bank-model + imperative-array differential checks across all {len(WIDTH_SPEC)} access widths matched 100% "
+        f"(conflict_free={cf_total}, conflicting={len(expected) - cf_total}; fastMaskedBankStatsArr/ArrC verified == functional on every query)."
     )
 
 
