@@ -2037,6 +2037,158 @@ DONE:
     assert "ptx_cfg_cert_theorem" not in ctu
 
 
+def test_v14_multiwarp_envelope_padding_sass_soundness(tmp_path: Path):
+    """Regression suite for multi-warp PTX parametric/concrete soundness, consistent NVIDIA
+    applicability envelope across check/optimize/export/gf2, multi-vector SuggestFix gating,
+    complete cyclic-subgroup parametric padding (non-divisor elem_bytes=12), dual-CDNA b32
+    quantified certs, and SASS SR_TID.X multi-warp probing."""
+    # 1. Multi-warp parametric conflict (`parammix.ptx`: a + 4*l*(w+1) under .reqntid 64,1,1)
+    pm_ptx = tmp_path / "parammix.ptx"
+    pm_cert = tmp_path / "parammix.lean"
+    pm_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry parammix(.param .u32 arg)
+.reqntid 64, 1, 1
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 31;
+shr.u32 %r3, %r1, 5;
+add.u32 %r3, %r3, 1;
+mul.lo.u32 %r4, %r2, %r3;
+shl.b32 %r5, %r4, 2;
+ld.param.u32 %r6, [arg];
+and.b32 %r7, %r6, 124;
+add.u32 %r8, %r7, %r5;
+ld.volatile.shared.u32 %r9, [%r8];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_pm = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(pm_cert), str(pm_ptx))
+    assert r_pm.returncode == 1
+    d_pm = json.loads(r_pm.stdout)["kernels"][0]
+    assert d_pm["conflict_free"] is False
+    assert d_pm["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert d_pm["parametric_sites"][0]["worst_way"] >= 2
+    assert not pm_cert.exists() or "theorem " not in pm_cert.read_text(encoding="utf-8")
+
+    # 2. Unspecified launch later-warp conflict (`later.ptx`: warp 8 hits 2-way conflict)
+    lt_ptx = tmp_path / "later.ptx"
+    lt_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry later()
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 256;
+shr.u32 %r3, %r2, 8;
+and.b32 %r4, %r1, 31;
+add.u32 %r5, %r4, %r3;
+shl.b32 %r6, %r5, 2;
+mul.lo.u32 %r7, %r3, %r4;
+shl.b32 %r8, %r7, 2;
+add.u32 %r9, %r6, %r8;
+ld.volatile.shared.u32 %r0, [%r9];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_lt = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", str(lt_ptx))
+    d_lt = json.loads(r_lt.stdout)["kernels"][0]
+    assert d_lt["conflict_free"] is False
+    assert d_lt["smem_site_reports"][0]["bank_conflict_free"] is False
+    assert d_lt["smem_site_reports"][0]["max_way"] == 2
+
+    # 3. Consistent NVIDIA applicability envelope on check / optimize / export for paired broadcasts
+    r_chk = _run_lean("check", "--arch", "sm86", "--width", "b128", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_chk.returncode == 1 and "outside validated NVIDIA" in (r_chk.stdout + r_chk.stderr)
+    r_opt1 = _run_lean("optimize", "--arch", "sm86", "--width", "b128", "--ptx-expr", "(mul (shr l 1) 16)")
+    assert r_opt1.returncode == 1
+    p_lean = tmp_path / "Pairs.lean"
+    r_opt2 = _run_lean("optimize", "--arch", "sm90", "--width", "b128", "--ptx-expr", "(mul (shr l 1) 128)", "--name", "Pairs", "--out-lean", str(p_lean))
+    assert r_opt2.returncode == 1 and not p_lean.exists()
+    p_hpp = tmp_path / "Pairs.hpp"
+    r_exp = _run_lean("export", "--arch", "sm90", "--width", "b128", "--layout", "cute.make_layout((2, 16), stride=(0, 16))", "--name", "Pairs", "-o", str(p_hpp))
+    assert r_exp.returncode == 1 and not p_hpp.exists()
+
+    # 4. Multi-warp `--suggest-fix` rejection (`multifix.ptx`: Swizzle<3,4,3> fixes warp 0 but collides on warp 1)
+    mf_ptx = tmp_path / "multifix.ptx"
+    mf_cert = tmp_path / "multifix.lean"
+    mf_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry multifix()
+.reqntid 64, 1, 1
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 31;
+shr.u32 %r3, %r1, 5;
+add.u32 %r3, %r3, 1;
+mul.lo.u32 %r4, %r2, %r3;
+shl.b32 %r5, %r4, 7;
+ld.volatile.shared.v4.u32 {%r6,%r7,%r8,%r9}, [%r5];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_mf = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--suggest-fix", "--json", "--emit-cert", str(mf_cert), str(mf_ptx))
+    d_mf = json.loads(r_mf.stdout)
+    assert d_mf.get("suggested_fixes") == []
+    assert not mf_cert.exists() or "suggested_swizzle" not in mf_cert.read_text(encoding="utf-8")
+
+    # 5. Complete cyclic-subgroup parametric padding (elem_bytes=12) + dual CDNA b32 + semantic GF(2) certs
+    pad_lean = tmp_path / "Pad12.lean"
+    r_pad = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "12", "--json", "--name", "Pad12", "--emit-cert", str(pad_lean))
+    assert r_pad.returncode == 0
+    d_pad = json.loads(r_pad.stdout)
+    assert d_pad["bad_residues"] == list(range(0, 128, 8))
+    assert "ValidatedNvidiaBankConflictFree" in pad_lean.read_text(encoding="utf-8")
+
+    both_lean = tmp_path / "BothB32.lean"
+    r_both = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "cdna3And4", "--width", "b32", "--elem-bytes", "4", "--json", "--name", "BothB32", "--emit-cert", str(both_lean))
+    assert r_both.returncode == 0
+    assert "universal_bcf_cdna3_and_cdna4" in both_lean.read_text(encoding="utf-8")
+
+    gf2_lean = tmp_path / "GridSm90.lean"
+    r_gf2 = _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "7", "--max-log-row", "7", "--json", "--name", "GridSm90", "--emit-cert", str(gf2_lean))
+    assert r_gf2.returncode == 0
+    assert "checkParamGf2Rule_sound" in gf2_lean.read_text(encoding="utf-8")
+
+    # 6. SASS SR_TID.X multi-warp probing (`tid.sass`: warp 1 >= 32 hits 32-way conflict + probe_domain exposed)
+    tid_sass = tmp_path / "tid.sass"
+    tid_sass.write_text(
+        """    code for sm_90
+        Function : tid
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  ISETP.GE.U32.AND P0, PT, R0, 0x20, PT ;
+        /*0020*/  LEA R2, R0, RZ, 0x2 ;
+        /*0030*/  @P0 LEA R2, R0, RZ, 0x7 ;
+        /*0040*/  LDS R4, [R2] ;
+        /*0050*/  EXIT ;
+""",
+        encoding="utf-8",
+    )
+    r_tid = _run_lean("audit-sass", "--strict", "--json", str(tid_sass))
+    d_tid = json.loads(r_tid.stdout)["kernels"][0]
+    assert d_tid["conflict_free"] is False
+    assert d_tid["sites"][0]["bank_conflict_free"] is False
+    assert d_tid["sites"][0]["max_way"] == 32
+    assert 32 in d_tid["probe_domain"]["warp_x_bases"]
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

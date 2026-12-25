@@ -153,7 +153,7 @@ def test_unified_tilecert_layout_cli(tmp_path: Path):
     hdr_f.write_text("using Sw = Swizzle<3, 4, 3>;\n")
     hdr_sarif = tmp_path / "hdr.sarif"
     cmds = [
-        (["layout", "--layout", "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)", "--arch", "sm90", "--width", "b128"], 0),
+        (["layout", "--layout", "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,8),(128,16)>)", "--arch", "sm90", "--width", "b128"], 0),
         (["layout", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm100"], 0),
         (["layout", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm120"], 0),
         (["layout", "--tma", "SW128_64B", "--base", "1024", "--arch", "sm100"], 0),

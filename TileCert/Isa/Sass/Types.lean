@@ -39,6 +39,7 @@ structure SassSiteResult where
   idempotentRedMask   : Option Nat := none -- non-zero XOR symmetry mask when colliding STS is proved idempotent
   inValidatedEnvelope : Bool := true       -- false when partial wide-load broadcast exits validated NVIDIA envelope
   compacted           : Bool := false      -- true when conservative compacted phases were required (sparse/unknown guard or branch)
+  evaluatedVectors    : Array (Nat × Array Nat) := #[]
   sourceFile          : Option String := none
   sourceLine          : Option Nat := none
   deriving Repr
@@ -202,6 +203,9 @@ structure SassKernelResult where
   addrIrCertStatus : String := "none"
   loopWarFindings  : Array LoopWarFinding := #[]
   barrierCertStatus : String := "none"
+  probeWarpXBases  : List Nat := [0]
+  probeTidYs       : List Nat := [0]
+  probeWarpIds     : List Nat := [0]
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/

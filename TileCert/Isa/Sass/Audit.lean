@@ -21,6 +21,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   let mut pendingLabels : Array String := #[]
   let mut curFile : Option String := none
   let mut curLine : Option Nat := none
+  let mut hasTidX := false
   let mut hasTidY := false
   let mut hasWarpId := false
   for ln in lines do
@@ -37,7 +38,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         pendingLabels := #[]
       if (ins.baseOp == "S2R" || ins.baseOp == "S2UR") && ins.operands.size ≥ 2 then
         let sr := trimStr ins.operands[1]!
-        if sr == "SR_TID.Y" then hasTidY := true
+        if sr == "SR_TID.X" then hasTidX := true
+        else if sr == "SR_TID.Y" then hasTidY := true
         else if sr == "SR_WARPID" then hasWarpId := true
       instrs := instrs.push ins
   let (blocks, pcToBlk) := buildSassBlocks instrs labelToPc
@@ -204,6 +206,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               idempotentRedMask := ev.idempotentRedMask,
               inValidatedEnvelope := ev.inValidatedEnvelope,
               compacted := ev.useCompacted,
+              evaluatedVectors := #[(ev.activeMask, ev.addrsNat)],
               hasParamBase := ev.hasParamBase, resolved := true,
               sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
             }
@@ -397,11 +400,17 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
           if fallFeasible then
             feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! stFall)
 
-  -- Non-zero `(tid.y, warpid)` feasible-path probing when the kernel reads `SR_TID.Y` or `SR_WARPID`:
-  -- catches unpadded row/warp strides and resolves warpspecialized consumer blocks (`warpid ≥ 1`).
-  let probes : List (UInt32 × UInt32) :=
-    (if hasTidY then [(1, 0)] else []) ++ (if hasWarpId then [(0, 1)] else [])
-  for (pTidY, pWarpId) in probes do
+  -- Non-zero `(tid.x_base, tid.y, warpid)` feasible-path probing when the kernel reads
+  -- `SR_TID.X`, `SR_TID.Y`, or `SR_WARPID`: catches warp-x-dependent predicates/strides
+  -- (e.g. `tid.x >= 32` in warp 1/2/8), unpadded row/warp strides, and warpspecialized consumer blocks.
+  let probeWarpXBases : List Nat := if hasTidX then [0, 32, 64, 256] else [0]
+  let probeTidYs : List Nat := if hasTidY then [0, 1] else [0]
+  let probeWarpIds : List Nat := if hasWarpId then [0, 1] else [0]
+  let probes : List (UInt32 × UInt32 × UInt32) :=
+    (if hasTidX then [(32, 0, 0), (64, 0, 0), (256, 0, 0)] else []) ++
+    (if hasTidY then [(0, 1, 0)] else []) ++
+    (if hasWarpId then [(0, 0, 1)] else [])
+  for (pTidXBase, pTidY, pWarpId) in probes do
     if numBlks == 0 then break
     let mut pFeas : Array (Option SassState) := Array.replicate numBlks none
     pFeas := pFeas.set! 0 (some {})
@@ -420,7 +429,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
             let (s', c', u', e') :=
               mergeSecondarySiteEval sites siteIdxByPc ins.pc ev conflictSites unresolvedSites errorSites
             sites := s'; conflictSites := c'; unresolvedSites := u'; errorSites := e'
-        pst := stepSassState pst ins pTidY pWarpId
+        pst := stepSassState pst ins pTidY pWarpId pTidXBase
       let term? := if blk.isEmpty then none else analyzeTerminator labelToPc blk[blk.size - 1]!
       match term? with
       | none =>
@@ -641,7 +650,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     conflictSites, unresolvedSites, errorSites, warnings,
     overflowFindings, verifiedAddressBounds, verifiedAddrIr,
     addrIrCertStatus := ovRes.addrIrCertStatus,
-    loopWarFindings, barrierCertStatus
+    loopWarFindings, barrierCertStatus,
+    probeWarpXBases, probeTidYs, probeWarpIds
   }
 
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump in parallel. -/

@@ -44,7 +44,86 @@ structure PtxParamSiteResult where
   bvAllDistinct       : Bool := false
   bvLaneConst         : Bool := false
   bvShiftAligned4?    : Option (String × Nat × String) := none
+  multiWarpVaried     : Bool := false
   deriving Repr
+
+/-- Lower bound on a power-of-2 / constant divisor dividing every evaluation of `e`,
+    optionally using known alignment steps `varSteps` for runtime parameters. -/
+private def exprDivisor128 (varSteps : List (String × Nat)) : SymPtxExpr → Nat
+  | .const c => Nat.gcd c 128
+  | .var nm =>
+      match varSteps.find? (fun p => p.1 == nm) with
+      | some (_, st) => Nat.gcd st 128
+      | none => 1
+  | .bin .shl _ (.const s) => if s ≥ 7 then 128 else 1 <<< s
+  | .bin .mul a b => Nat.gcd (exprDivisor128 varSteps a * exprDivisor128 varSteps b) 128
+  | .bin .add a b => Nat.gcd (exprDivisor128 varSteps a) (exprDivisor128 varSteps b)
+  | .bin .sub a b => Nat.gcd (exprDivisor128 varSteps a) (exprDivisor128 varSteps b)
+  | _ => 1
+
+/-- Structural 128B-aligned lane-uniform shift equivalence between two symbolic warp expressions
+    `e0` and `e1`: returns `some k` (with `k ∣ 128`) only when `e1 - e0` is structurally guaranteed
+    to be lane-independent and divisible by `k` for EVERY parameter (respecting `varSteps`) and
+    loop-IV assignment. When `k = 128`, `e0` and `e1` have provably identical bank conflicts,
+    word-broadcasts, and `inValidatedNvidiaEnvelope` membership across all inputs
+    (`validatedNvidiaBankConflictFree_add_aligned128`). -/
+private def uniformShiftDiv128 (varSteps : List (String × Nat) := []) : SymPtxExpr → SymPtxExpr → Option Nat
+  | e0, e1 =>
+      if e0 == e1 then some 128
+      else match e0, e1 with
+      | .var "l", .bin .add (.var "l") (.const c) => some (Nat.gcd c 128)
+      | .bin .add (.var "l") (.const c), .var "l" => some (Nat.gcd c 128)
+      | .bin .add (.var "l") (.const c0), .bin .add (.var "l") (.const c1) =>
+          some (Nat.gcd (if c1 ≥ c0 then c1 - c0 else c0 - c1) 128)
+      | .bin .add a0 b0, .bin .add a1 b1 =>
+          match uniformShiftDiv128 varSteps a0 a1, uniformShiftDiv128 varSteps b0 b1 with
+          | some k1, some k2 => some (Nat.gcd k1 k2)
+          | _, _ => none
+      | .bin .sub a0 b0, .bin .sub a1 b1 =>
+          match uniformShiftDiv128 varSteps a0 a1, uniformShiftDiv128 varSteps b0 b1 with
+          | some k1, some k2 => some (Nat.gcd k1 k2)
+          | _, _ => none
+      | .bin .shl a0 (.const s0), .bin .shl a1 (.const s1) =>
+          if s0 == s1 && s0 < 32 then
+            (uniformShiftDiv128 varSteps a0 a1).map fun k => min 128 (k <<< s0)
+          else none
+      | .bin .bxor a0 b0, .bin .bxor a1 b1 =>
+          -- For `l ∈ [0, 32)`, `(l + 32*w) ^ u` differs from `l ^ u` by a lane-uniform multiple of 32.
+          if b0 == b1 && !b0.hasL then
+            match uniformShiftDiv128 varSteps a0 a1 with
+            | some k => if k % 32 == 0 && k > 0 then some 32 else none
+            | none => none
+          else if a0 == a1 && !a0.hasL then
+            match uniformShiftDiv128 varSteps b0 b1 with
+            | some k => if k % 32 == 0 && k > 0 then some 32 else none
+            | none => none
+          else none
+      | .bin .mul a0 b0, .bin .mul a1 b1 =>
+          if b0 == b1 && !b0.hasL then
+            (uniformShiftDiv128 varSteps a0 a1).map fun k =>
+              Nat.gcd (k * exprDivisor128 varSteps b0) 128
+          else if a0 == a1 && !a0.hasL then
+            (uniformShiftDiv128 varSteps b0 b1).map fun k =>
+              Nat.gcd (k * exprDivisor128 varSteps a0) 128
+          else none
+      | _, _ => none
+
+/-- True iff concrete 32-lane vectors `(m0, a0)` and `(m1, a1)` have identical active masks and
+    differ by a lane-uniform constant divisible by `align` across all active lanes. -/
+private def isUniformAlignedVecShift (m0 : Nat) (a0 : Array Nat) (m1 : Nat) (a1 : Array Nat)
+    (align : Nat) : Bool := Id.run do
+  if m0 != m1 || a0.size != 32 || a1.size != 32 || align == 0 then return false
+  let mut delta? : Option Int := none
+  for li in [0:32] do
+    if m0.testBit li then
+      let d : Int := Int.ofNat a1[li]! - Int.ofNat a0[li]!
+      match delta? with
+      | none =>
+          if d.natAbs % align != 0 then return false
+          delta? := some d
+      | some d0 =>
+          if d != d0 then return false
+  return true
 
 /-- Find the largest alignment divisor `s ∈ [16, 8, 4, 2, 1]` that divides EVERY aligned
     residue `r ∈ [0, min 128 period)` (returning `1` if no non-trivial divisor divides all
@@ -868,6 +947,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let mut writeRace := false
       let mut isLoopExhaustive := true
       let mut outsideEnvelope := false
+      let mut evalVecs : Array (Nat × Array Nat) := #[]
+      let mut evalVecsTruncated := false
+      let mut multiWarpVaried := false
+      let pushEvalVec (evs : Array (Nat × Array Nat)) (trunc : Bool) (m : Nat) (a : Array Nat) :
+          Array (Nat × Array Nat) × Bool :=
+        if evs.any (fun p => isUniformAlignedVecShift p.1 p.2 m a 1024) then (evs, trunc)
+        else if evs.size < 32 then (evs.push (m, a), trunc)
+        else (evs, true)
 
       if !hasExtraIv then
         let mut p1 :=
@@ -915,6 +1002,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+              let (evs', tr') := pushEvalVec evalVecs evalVecsTruncated activeMask addrs
+              evalVecs := evs'; evalVecsTruncated := tr'
               if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
                 outsideEnvelope := true
               if mw > worstWay then worstWay := mw
@@ -966,6 +1055,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 if ab > 1 && !misaligned && (a % ab != 0) then
                   misaligned := true
             let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+            let (evs', tr') := pushEvalVec evalVecs evalVecsTruncated activeMask addrs
+            evalVecs := evs'; evalVecsTruncated := tr'
             if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
               outsideEnvelope := true
             if mw > worstWay then worstWay := mw
@@ -979,21 +1070,24 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
       -- Multi-warp `%tid.x` / `%tid.y` / `%warpid` / predicate-mask soundness check:
       -- When a kernel has multiple warps (`explicitWarpsX? != some 1`) and either the address
-      -- or a guard/branch can vary across warps, evaluate all CTA warps (up to 32) with exact
-      -- launch-mask intersection so conflicts in later warps (e.g., warp 8 in `.reqntid 288`,
-      -- `row.ptx` `.reqntid 32,2,1`, or `distinct.ptx` warp-varying predicates) cannot escape.
+      -- or a guard/branch can vary across warps, evaluate ALL legal CTA warps (all 32 CUDA CTA
+      -- warps when `.reqntid`/`.maxntid` is absent, or `min nw 32` when explicit) with exact
+      -- launch-mask intersection so conflicts in later warps (e.g., warp 8 in `later.ptx` or
+      -- `.reqntid 288`, `row.ptx` `.reqntid 32,2,1`, or warp-varying predicates) cannot escape.
       let hasGuardOrBranch :=
         ins.pred.isSome ||
         !(dominatingPredExits k cfg pcI).isEmpty ||
         (bbId < cfg.blocks.size && !(dominatingCondBranches k cfg bbId).isEmpty)
       let is2d3dCta := k.ntidY?.getD 1 > 1 || k.ntidZ?.getD 1 > 1
+      let addrDependsOnWarp := usesTidXWarp || usesMultiWarp || usesUnmaskedTidX || is2d3dCta
       let mut hasOpaqueWarp := false
-      if (usesTidXWarp || usesMultiWarp || usesUnmaskedTidX || hasGuardOrBranch || is2d3dCta) &&
+      if (addrDependsOnWarp || hasGuardOrBranch) &&
          explicitWarpsX? != some 1 then
         let checkWarps : Nat :=
           match explicitWarpsX? with
           | some nw => min nw 32
-          | none    => if usesTidXWarp || usesMultiWarp then 4 else 2
+          | none    => 32
+        let mut seenMaskComp : Array (Nat × Bool) := #[(activeMask, useCompacted)]
         for wi in [0:checkWarps] do
           if wi == siteWarpIdx then continue
           let lmW := launchMaskForWarp wi
@@ -1004,8 +1098,13 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           if wMask == 0 then continue
           let wUnres := hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs wi
           let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)
-          let (wPaths, _) :=
-            extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+          if !addrDependsOnWarp then
+            if seenMaskComp.any (fun p => p.1 == wMask && p.2 == wComp) then continue
+            seenMaskComp := seenMaskComp.push (wMask, wComp)
+          let wPaths : Array SymPtxExpr :=
+            if addrDependsOnWarp then
+              (extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi).1
+            else paths
           if wPaths.isEmpty then hasOpaqueWarp := true
           for wExprRaw in wPaths do
             let wExpr := (normalizeRingStage wExprRaw).stripAligned128
@@ -1025,6 +1124,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   wAddrs := wAddrs.set! li a
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
+              if evalVecs.size > 0 && !isUniformAlignedVecShift evalVecs[0]!.1 evalVecs[0]!.2 wMask wAddrs 128 then
+                multiWarpVaried := true
+              let (evs', tr') := pushEvalVec evalVecs evalVecsTruncated wMask wAddrs
+              evalVecs := evs'; evalVecsTruncated := tr'
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w wComp wMask wAddrs
               if !fastInValidatedNvidiaEnvelopeArr kind w wMask wAddrs then
                 outsideEnvelope := true
@@ -1318,7 +1421,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         unresolvedGuardCause := guardCause,
         compactionTriggered := compTrig,
         inValidatedEnvelope := !outsideEnvelope,
-        hasUnresolvedPaths := hasOpaqueSibling || hasOpaqueWarp || !isLoopExhaustive || normPaths.size > 1
+        hasUnresolvedPaths := hasOpaqueSibling || hasOpaqueWarp || !isLoopExhaustive || normPaths.size > 1 || evalVecsTruncated,
+        evaluatedVectors := evalVecs,
+        multiWarpVaried := multiWarpVaried
       }
       if !bcf then
         -- Any concrete conflicting path immediately flags the site (even alongside opaque siblings).
@@ -1357,6 +1462,18 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         sites := sites.push siteRec
     if !didSlice && !k.hasParseError && !siteOutsideEnvelope && parametricSites.size < 64 then
       let multiPath := normPaths.size > 1
+      let pHasGuardOrBranch :=
+        ins.pred.isSome ||
+        !(dominatingPredExits k cfg pcI).isEmpty ||
+        (bbId < cfg.blocks.size && !(dominatingCondBranches k cfg bbId).isEmpty)
+      let pIs2d3dCta := k.ntidY?.getD 1 > 1 || k.ntidZ?.getD 1 > 1
+      let pAddrDependsOnWarp := usesTidXWarp || usesMultiWarp || usesUnmaskedTidX || pIs2d3dCta
+      let pCheckMultiWarp := (pAddrDependsOnWarp || pHasGuardOrBranch) && explicitWarpsX? != some 1
+      let pCheckWarps : Nat :=
+        match explicitWarpsX? with
+        | some nw => min nw 32
+        | none    => 32
+      let pUnboundedMultiDim := usesMultiWarp && explicitWarpsX?.isNone
       for expr in normPaths do
         -- Hard O(1) DAG-blowup guard: real parametric stride/offset expressions have
         -- tree size << 128; reject huge shared DAGs before running recursive AST passes!
@@ -1366,12 +1483,57 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             -- Skip lane-uniform partial branches from multi-path `selp`/CFG diamonds (e.g. clamping
             -- a data-dependent `ld.global` index against a uniform `ld.param` bound).
             if multiPath && !expr.hasL then continue
+            let alignReq := max 1 w.bytesPerAccess
+            let pvAlignStep : Nat :=
+              findExactAlignStep 128 fun pVal => Id.run do
+                for li in [0:32] do
+                  if activeMask.testBit li then
+                    if (expr.evalWithParam pv pVal li 0) % alignReq != 0 then return false
+                return true
+            let pvSteps : List (String × Nat) := [(pv, pvAlignStep)]
+            -- Collect distinct active-warp parametric expressions across ALL legal CTA warps
+            -- (up to 32 CUDA CTA warps when launch bounds are omitted) so warp-varying parametric
+            -- sites (e.g., `a + 4*l*(w+1)` in `parammix.ptx` or warp 8 in `param288.ptx`) can
+            -- never be falsely certified clean from warp 0 alone.
+            let mut otherWarpExprs : Array (Nat × Bool × SymPtxExpr) := #[]
+            let mut paramMultiWarpVaried := false
+            let mut paramMultiWarpOpaque := pUnboundedMultiDim
+            if pCheckMultiWarp && !paramMultiWarpOpaque then
+              let mut seenWMask : Array (Nat × Bool) := #[(activeMask, useCompacted)]
+              for wi in [0:pCheckWarps] do
+                if wi == siteWarpIdx then continue
+                let lmW := launchMaskForWarp wi
+                if lmW == 0 then continue
+                let (wMaskRaw, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+                bbMaskCache := bbcW
+                let wMask := wMaskRaw &&& lmW
+                if wMask == 0 then continue
+                let wUnres := hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs wi
+                let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)
+                if !pAddrDependsOnWarp then
+                  if seenWMask.any (fun p => p.1 == wMask && p.2 == wComp) then continue
+                  seenWMask := seenWMask.push (wMask, wComp)
+                  paramMultiWarpVaried := true
+                  otherWarpExprs := otherWarpExprs.push (wMask, wComp, expr)
+                else
+                  let (wPaths, _) :=
+                    extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+                  if wPaths.isEmpty then
+                    paramMultiWarpOpaque := true; break
+                  for wRaw in wPaths do
+                    let wE := (normalizeRingStage wRaw).stripAligned128
+                    if wMask == activeMask && wComp == useCompacted && uniformShiftDiv128 pvSteps expr wE == some 128 then continue
+                    paramMultiWarpVaried := true
+                    if wE.paramVars? != some [pv] || symExprSizeBounded 129 wE > 128 then
+                      paramMultiWarpOpaque := true; break
+                    if !otherWarpExprs.any (fun t => t.1 == wMask && t.2.1 == wComp && t.2.2 == wE) then
+                      otherWarpExprs := otherWarpExprs.push (wMask, wComp, wE)
+                  if paramMultiWarpOpaque then break
             let kIters :=
               if !expr.hasK then 1
               else match expr.affineKStride? with
                 | some st => min 8 (ptxPeriod128 st)
                 | none => 4
-            let alignReq := max 1 w.bytesPerAccess
             let cleanName := if pv.startsWith "param_" then (pv.drop 6).toString else pv
             let bvExpr? :=
               if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv then
@@ -1510,29 +1672,33 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   | _, _ => none
             match uniformAbs? with
             | some (analysis, preStr, origAlignStep) =>
-                let envOk := !analysis.outsideNvidiaEnvelope
-                if !envOk then
-                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
-                let finalPre := if envOk then preStr else preStr ++ " (outside validated NVIDIA wide-load envelope)"
-                parametricSites := parametricSites.push {
-                  pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
-                  isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
-                  inLoop := inLp, paramName := analysis.paramName,
-                  modulus := analysis.modulus, alignStep := origAlignStep,
-                  verdict := analysis.verdict, precondition := finalPre,
-                  goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
-                  worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
-                  sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
-                  kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
-                  periodicityProved := envOk, param2Name := none,
-                  proofMethod := if envOk then "uniform_abstracted" else "outside_nvidia_envelope",
-                  bvCertExpr? := bvExpr?,
-                  forceCompacted := useCompacted,
-                  inValidatedEnvelope := envOk,
-                  bvAllDistinct := analysis.allGoodBankDistinct,
-                  bvLaneConst := isLaneConst,
-                  bvShiftAligned4? := bvSh4?
-                }
+                if paramMultiWarpVaried || paramMultiWarpOpaque then
+                  warnings := warnings.push s!"Multi-warp varying parametric site at pc={pcI} ({op}): refusing warp-0-only uniform-abstraction certification"
+                else
+                  let envOk := !analysis.outsideNvidiaEnvelope
+                  if !envOk then
+                    warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
+                  let finalPre := if envOk then preStr else preStr ++ " (outside validated NVIDIA wide-load envelope)"
+                  parametricSites := parametricSites.push {
+                    pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
+                    isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
+                    inLoop := inLp, paramName := analysis.paramName,
+                    modulus := analysis.modulus, alignStep := origAlignStep,
+                    verdict := analysis.verdict, precondition := finalPre,
+                    goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
+                    worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
+                    sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
+                    kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
+                    periodicityProved := envOk, param2Name := none,
+                    proofMethod := if envOk then "uniform_abstracted" else "outside_nvidia_envelope",
+                    bvCertExpr? := bvExpr?,
+                    forceCompacted := useCompacted,
+                    inValidatedEnvelope := envOk,
+                    bvAllDistinct := analysis.allGoodBankDistinct,
+                    bvLaneConst := isLaneConst,
+                    bvShiftAligned4? := bvSh4?,
+                    multiWarpVaried := false
+                  }
             | none =>
                 let basePeriod := exactPeriod?.getD 128
                 let broadcastInvariant : Bool := !expr.hasL || expr.isAdditiveUniformInParam pv
@@ -1559,65 +1725,159 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 let neededSamples := max 1 (effPeriod / max 1 paramStep)
                 let fullGridTested := exactPeriod?.isSome && neededSamples ≤ 1024 && (neededSamples ≤ 32 || kIters ≤ 2)
                 let maxSamp := if fullGridTested then max 128 neededSamples else 16
-                let analysis := analyzeNvidiaSymbolicParamLoop cleanName kind w activeMask
+                let analysis0 := analyzeNvidiaSymbolicParamLoop cleanName kind w activeMask
                   (fun pVal kVal l => expr.evalWithParam pv pVal l.val kVal) paramStep kIters effPeriod maxSamp useCompacted
-                let envOk := !analysis.outsideNvidiaEnvelope
-                if !envOk then
-                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
-                let exactAff? : Option (Nat × Nat) :=
-                  if envOk && !useCompacted && !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && expr.hasL then
-                    expr.matchExactAffineCol? pv
-                  else none
-                let isPer :=
-                  envOk && fullGridTested &&
-                  (fullWordPeriodic || broadcastInvariant ||
-                   (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct) ||
-                   (analysis.verdict == .alwaysConflict && exactAff?.isSome))
-                let proofMeth :=
-                  if !envOk then "outside_nvidia_envelope"
-                  else if isPer then "periodic_exact"
-                  else "bounded_sample"
-                let preStr :=
+                -- Intersect parameter admissibility across all distinct active CTA warps.
+                let mut mVerdict := analysis0.verdict
+                let mut mGood := analysis0.goodResidues
+                let mut mBad := analysis0.badResidues
+                let mut mWorstWay := analysis0.worstWay
+                let mut mWorstWit := analysis0.worstWitness
+                let mut mOutEnv := analysis0.outsideNvidiaEnvelope
+                let mut mAllDist := analysis0.allGoodBankDistinct
+                let mut mAllPer := fullGridTested
+                for (wMask, wComp, wExpr) in otherWarpExprs do
+                  let wFullPer : Bool := (wExpr.reqParamBits 32).map (fun b => decide (b ≤ 10)) |>.getD false
+                  let wBankPer : Bool := (wExpr.reqParamBits 7).map (fun b => decide (b ≤ 10)) |>.getD false
+                  let wBcastInv := !wExpr.hasL || wExpr.isAdditiveUniformInParam pv
+                  let wAnalysis := analyzeNvidiaSymbolicParamLoop cleanName kind w wMask
+                    (fun pVal kVal l => wExpr.evalWithParam pv pVal l.val kVal) paramStep kIters effPeriod maxSamp wComp
+                  if wAnalysis.outsideNvidiaEnvelope then mOutEnv := true
+                  if !wAnalysis.allGoodBankDistinct then mAllDist := false
+                  if wAnalysis.worstWay > mWorstWay then
+                    mWorstWay := wAnalysis.worstWay
+                    mWorstWit := wAnalysis.worstWitness
+                  if !wBankPer || !(wFullPer || wBcastInv || (wAnalysis.verdict != .alwaysConflict && wAnalysis.allGoodBankDistinct)) then
+                    mAllPer := false
+                  match wAnalysis.verdict with
+                  | .alwaysConflict =>
+                      mVerdict := .alwaysConflict
+                      mGood := []
+                      for r in wAnalysis.badResidues do
+                        if !mBad.contains r then mBad := mBad ++ [r]
+                  | .conditionalBcf =>
+                      for r in wAnalysis.badResidues do
+                        if !mBad.contains r then mBad := mBad ++ [r]
+                      if mVerdict == .alwaysBcf then
+                        mGood := wAnalysis.goodResidues
+                        mVerdict := if mGood.isEmpty then .alwaysConflict else .conditionalBcf
+                      else if mVerdict == .conditionalBcf then
+                        mGood := mGood.filter (fun r => wAnalysis.goodResidues.contains r)
+                        if mGood.isEmpty then mVerdict := .alwaysConflict
+                  | .alwaysBcf => pure ()
+                -- If another warp was opaque and we did not already prove an unconditional conflict,
+                -- refuse to emit a clean parametric verdict so strict mode fails closed as unresolved.
+                if paramMultiWarpOpaque && mVerdict != .alwaysConflict then
+                  warnings := warnings.push s!"Multi-warp opaque parametric site at pc={pcI} ({op}): refusing warp-0-only certification"
+                else
+                  let envOk := !mOutEnv
                   if !envOk then
-                    analysis.precondition ++ " (outside validated NVIDIA wide-load envelope: partial wide-load broadcast)"
-                  else if !isPer then
-                    analysis.precondition ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
-                  else if analysis.verdict == .alwaysConflict && !fullWordPeriodic && !broadcastInvariant && exactAff?.isSome then
-                    "unsatisfiable in Nat without overflow (conflicts for every non-zero stride)"
-                  else
-                    analysis.precondition
-                -- Structurally recognize exact affine column-stride form `base + l * (p * scale)`
-                -- without finite sampling, so emitted universal `∀ p` theorems match the AST identically.
-                let affCol? : Option (Nat × Nat) :=
-                  if isPer && effPeriod ≤ 128 then exactAff? else none
-                let goodSample? : Option (Nat × Array Nat) :=
-                  if !envOk then none
-                  else match analysis.goodResidues.head? with
-                  | some r0 =>
-                      let p0 := r0 + analysis.modulus
-                      some (p0, mapLanes32 fun l => expr.evalWithParam pv p0 l 0)
-                  | none => none
-                parametricSites := parametricSites.push {
-                  pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
-                  isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
-                  inLoop := inLp, paramName := analysis.paramName,
-                  modulus := analysis.modulus, alignStep := analysis.alignStep,
-                  verdict := analysis.verdict, precondition := preStr,
-                  goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
-                  worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
-                  sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
-                  kind := kind, affineColBase? := affCol?, sampleGoodAddrs? := goodSample?,
-                  periodicityProved := isPer, param2Name := none,
-                  proofMethod := proofMeth, bvCertExpr? := bvExpr?,
-                  forceCompacted := useCompacted,
-                  inValidatedEnvelope := envOk,
-                  bvAllDistinct := analysis.allGoodBankDistinct,
-                  bvLaneConst := isLaneConst,
-                  bvShiftAligned4? := bvSh4?
-                }
+                    warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
+                  let exactAff? : Option (Nat × Nat) :=
+                    if !paramMultiWarpVaried && envOk && !useCompacted && !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && expr.hasL then
+                      expr.matchExactAffineCol? pv
+                    else none
+                  let isPer :=
+                    envOk && mAllPer && !paramMultiWarpOpaque &&
+                    (fullWordPeriodic || broadcastInvariant ||
+                     (mVerdict != .alwaysConflict && mAllDist) ||
+                     (mVerdict == .alwaysConflict && (exactAff?.isSome || paramMultiWarpVaried)))
+                  let proofMeth :=
+                    if !envOk then "outside_nvidia_envelope"
+                    else if isPer then "periodic_exact"
+                    else "bounded_sample"
+                  let basePreStr :=
+                    if !paramMultiWarpVaried then analysis0.precondition
+                    else match mVerdict with
+                      | .alwaysBcf => s!"∀ {cleanName}: always bank-conflict-free across all CTA warps"
+                      | .alwaysConflict => s!"unsatisfiable (multi-warp conflict across CTA warps, worst={mWorstWay}-way)"
+                      | .conditionalBcf => s!"{cleanName} % {analysis0.modulus} ∈ {mGood} (multi-warp intersection)"
+                  let preStr :=
+                    if !envOk then
+                      basePreStr ++ " (outside validated NVIDIA wide-load envelope: partial wide-load broadcast)"
+                    else if !isPer then
+                      basePreStr ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
+                    else if mVerdict == .alwaysConflict && !fullWordPeriodic && !broadcastInvariant && exactAff?.isSome then
+                      "unsatisfiable in Nat without overflow (conflicts for every non-zero stride)"
+                    else
+                      basePreStr
+                  -- Structurally recognize exact affine column-stride form `base + l * (p * scale)`
+                  -- without finite sampling, so emitted universal `∀ p` theorems match the AST identically.
+                  let affCol? : Option (Nat × Nat) :=
+                    if !paramMultiWarpVaried && isPer && effPeriod ≤ 128 then exactAff? else none
+                  let goodSample? : Option (Nat × Array Nat) :=
+                    if !envOk || paramMultiWarpVaried then none
+                    else match mGood.head? with
+                    | some r0 =>
+                        let p0 := r0 + analysis0.modulus
+                        some (p0, mapLanes32 fun l => expr.evalWithParam pv p0 l 0)
+                    | none => none
+                  parametricSites := parametricSites.push {
+                    pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
+                    isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
+                    inLoop := inLp, paramName := analysis0.paramName,
+                    modulus := analysis0.modulus, alignStep := analysis0.alignStep,
+                    verdict := mVerdict, precondition := preStr,
+                    goodResidues := mGood, badResidues := mBad,
+                    worstWay := mWorstWay, worstWitness := mWorstWit,
+                    sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
+                    kind := kind, affineColBase? := affCol?, sampleGoodAddrs? := goodSample?,
+                    periodicityProved := isPer, param2Name := none,
+                    proofMethod := proofMeth,
+                    bvCertExpr? := if paramMultiWarpVaried then none else bvExpr?,
+                    forceCompacted := useCompacted,
+                    inValidatedEnvelope := envOk,
+                    bvAllDistinct := mAllDist,
+                    bvLaneConst := if paramMultiWarpVaried then false else isLaneConst,
+                    bvShiftAligned4? := if paramMultiWarpVaried then none else bvSh4?,
+                    multiWarpVaried := paramMultiWarpVaried
+                  }
             break
         | some [pv1, pv2] =>
             if multiPath && !expr.hasL then continue
+            let alignReq2 := max 1 w.bytesPerAccess
+            let pv1Step : Nat :=
+              findExactAlignStep 128 fun v => Id.run do
+                for li in [0:32] do
+                  if activeMask.testBit li then
+                    if (expr.evalWithParam2 pv1 pv2 v 128 li 0) % alignReq2 != 0 then return false
+                return true
+            let pv2Step : Nat :=
+              findExactAlignStep 128 fun v => Id.run do
+                for li in [0:32] do
+                  if activeMask.testBit li then
+                    if (expr.evalWithParam2 pv1 pv2 128 v li 0) % alignReq2 != 0 then return false
+                return true
+            let pv2Steps : List (String × Nat) := [(pv1, pv1Step), (pv2, pv2Step)]
+            -- Soundness guard for 2-param sites: verify all legal CTA warps share the same
+            -- normalized expression (up to 128B lane-uniform shift) and mask; otherwise refuse warp-0-only certification.
+            let mut param2MultiWarpDiff := pUnboundedMultiDim
+            if pCheckMultiWarp && !param2MultiWarpDiff then
+              for wi in [0:pCheckWarps] do
+                if wi == siteWarpIdx then continue
+                let lmW := launchMaskForWarp wi
+                if lmW == 0 then continue
+                let (wMaskRaw, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+                bbMaskCache := bbcW
+                let wMask := wMaskRaw &&& lmW
+                if wMask == 0 then continue
+                let wUnres := hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs wi
+                let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)
+                if wMask != activeMask || wComp != useCompacted then
+                  param2MultiWarpDiff := true; break
+                if pAddrDependsOnWarp then
+                  let (wPaths, _) :=
+                    extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+                  let wNorm := wPaths.map (fun e => (normalizeRingStage e).stripAligned128)
+                  let allShifted128 :=
+                    wNorm.size == normPaths.size &&
+                    (List.range wNorm.size).all fun idx =>
+                      uniformShiftDiv128 pv2Steps normPaths[idx]! wNorm[idx]! == some 128
+                  if !allShifted128 then
+                    param2MultiWarpDiff := true; break
+            if param2MultiWarpDiff then
+              warnings := warnings.push s!"Multi-warp varying 2-param site at pc={pcI} ({op}): refusing warp-0-only certification"
+              continue
             let kIters :=
               if !expr.hasK then 1
               else match expr.affineKStride? with

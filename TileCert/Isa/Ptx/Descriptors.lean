@@ -72,6 +72,8 @@ structure PtxSiteResult where
   compactionTriggered   : Bool := false
   inValidatedEnvelope   : Bool := true
   hasUnresolvedPaths    : Bool := false
+  evaluatedVectors      : Array (Nat × Array Nat) := #[]
+  multiWarpVaried       : Bool := false
   deriving Repr
 
 instance : Inhabited PtxSiteResult where

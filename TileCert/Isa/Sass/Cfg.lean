@@ -486,6 +486,8 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
               misaligned := ev.misaligned, writeRace := ev.writeRace,
               idempotentRedMask := ev.idempotentRedMask,
               inValidatedEnvelope := ev.inValidatedEnvelope,
+              compacted := ev.useCompacted,
+              evaluatedVectors := #[(ev.activeMask, ev.addrsNat)],
               hasParamBase := ev.hasParamBase, resolved := true
             }
             let c' := if !ev.bankConflictFree then conflictSites + 1 else conflictSites
@@ -493,6 +495,23 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
             let e' := if ev.misaligned || ev.writeRace then errorSites + 1 else errorSites
             (sites.set! sIdx updated, c', u', e')
           else
+            let isUniform1024Shift (m0 : Nat) (a0 : Array Nat) (m1 : Nat) (a1 : Array Nat) : Bool := Id.run do
+              if m0 != m1 || a0.size != 32 || a1.size != 32 then return false
+              let mut delta? : Option Int := none
+              for li in [0:32] do
+                if m0.testBit li then
+                  let d : Int := Int.ofNat a1[li]! - Int.ofNat a0[li]!
+                  match delta? with
+                  | none =>
+                      if d.natAbs % 1024 != 0 then return false
+                      delta? := some d
+                  | some d0 =>
+                      if d != d0 then return false
+              return true
+            let evs0 := if prev.evaluatedVectors.isEmpty then #[(prev.activeMask, prev.sampleAddrs)] else prev.evaluatedVectors
+            let evs' :=
+              if evs0.any (fun p => isUniform1024Shift p.1 p.2 ev.activeMask ev.addrsNat) || evs0.size ≥ 32 then evs0
+              else evs0.push (ev.activeMask, ev.addrsNat)
             let worseConf := (!ev.bankConflictFree && prev.bankConflictFree) ||
               (!ev.inValidatedEnvelope && prev.inValidatedEnvelope) ||
               ev.maxWay > prev.maxWay || ev.excessWavefronts > prev.excessWavefronts
@@ -500,7 +519,7 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
             let newWr := prev.writeRace || ev.writeRace
             let prevErr := prev.misaligned || prev.writeRace
             let newErr := newMis || newWr
-            if !worseConf && newErr == prevErr then
+            if !worseConf && newErr == prevErr && evs'.size == prev.evaluatedVectors.size then
               (sites, conflictSites, unresolvedSites, errorSites)
             else
               let updated : SassSiteResult := {
@@ -511,6 +530,8 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
                 excessWavefronts := max prev.excessWavefronts ev.excessWavefronts,
                 misaligned := newMis, writeRace := newWr,
                 inValidatedEnvelope := prev.inValidatedEnvelope && ev.inValidatedEnvelope,
+                compacted := prev.compacted || ev.useCompacted,
+                evaluatedVectors := evs',
                 idempotentRedMask := if newWr then none
                   else if worseConf || (!prevErr && newErr) then ev.idempotentRedMask
                   else prev.idempotentRedMask

@@ -397,10 +397,17 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let loopWarErrs := k.loopWarFindings.toList.map fun lw =>
     s!"LOOP-WAR-RACE pc=0x{toHexStr lw.readPc} ({lw.readLoc}): `{lw.readOp}` at end of loop (hdr pc=0x{toHexStr lw.hdrPc}) races across back-edge with `{lw.writeOp}` at pc=0x{toHexStr lw.writePc} ({lw.writeLoc}) on `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi}) without trailing `BAR.SYNC 0x0` (proved by `BarrierSoundness.checkLoopWarRaceFree_false_implies_race`)"
   let allErrs := errList ++ loopWarErrs
+  let probeDomainJson :=
+    s!"\{\"warp_x_bases\":{jsonNatList k.probeWarpXBases},\"tid_y\":{jsonNatList k.probeTidYs},\"warp_id\":{jsonNatList k.probeWarpIds}}"
+  let conflictFree := k.conflictSites == 0 && !(k.parametricSites.any fun p => p.verdict == .alwaysConflict)
+  let coverageOk := k.unresolvedSites == 0
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
     s!"\"arch\":{jsonStr k.arch}," ++
     s!"\"ok\":{allErrs.isEmpty}," ++
+    s!"\"conflict_free\":{conflictFree}," ++
+    s!"\"coverage_ok\":{coverageOk}," ++
+    s!"\"probe_domain\":{probeDomainJson}," ++
     s!"\"total_instrs\":{k.totalInstrs}," ++
     s!"\"conflicts\":{k.conflictSites}," ++
     s!"\"hot_conflicts\":{hotConflicts}," ++

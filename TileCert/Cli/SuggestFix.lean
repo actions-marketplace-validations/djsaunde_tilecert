@@ -86,34 +86,55 @@ def accessKindName : AccessKind → String
 
 def suggestPtxFix? (archStr : String) (w : AccessWidth) (sampleAddrs : Array Nat)
     (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32)
-    (forceCompacted : Bool := false) : Option SuggestedPtxFix := Id.run do
+    (forceCompacted : Bool := false)
+    (evalVectors : Array (Nat × Array Nat) := #[]) : Option SuggestedPtxFix := Id.run do
   if sampleAddrs.size < 32 then return none
+  let vecs : Array (Nat × Array Nat) :=
+    if evalVectors.isEmpty then #[(activeMask, sampleAddrs)] else evalVectors
+  if vecs.any (fun (_, a) => a.size < 32) then return none
   let addrs : Fin 32 → Nat := fun l => sampleAddrs[l.val]?.getD 0
   let arch : GpuArch :=
     if archStr.startsWith "sm_10" || archStr.startsWith "sm_11" || archStr.startsWith "sm_12" then .sm100
     else if archStr.startsWith "sm_9" then .sm90
     else .sm80
-  let useComp := w.loadCompacts kind activeMask || (forceCompacted && w.canCompact kind)
-  let passesHardwareModel (cand : Array Nat) : Bool :=
-    fastInValidatedNvidiaEnvelopeArr kind w activeMask cand &&
-    (fastMaskedBankStatsArrC kind w useComp activeMask cand).1
-  let rep := optimizeWarpSwizzle arch w addrs none
+  let passesHardwareModelVec (m : Nat) (cand : Array Nat) : Bool :=
+    let useComp := w.loadCompacts kind m || (forceCompacted && w.canCompact kind)
+    fastInValidatedNvidiaEnvelopeArr kind w m cand &&
+    (fastMaskedBankStatsArrC kind w useComp m cand).1
+  let swizzlePassesAll (sw : Swizzle) : Bool :=
+    vecs.all fun (m, aArr) =>
+      let swArr : Array Nat := Array.ofFn (fun l : Fin 32 => sw.applyNat (aArr[l.val]?.getD 0))
+      passesHardwareModelVec m swArr
+  let rep := optimizeWarpSwizzle arch w addrs none kind
   if rep.verifiedBcf then
     match rep.strategy with
     | .swizzle sw _ =>
-        let swAddrs : Array Nat := Array.ofFn (fun l : Fin 32 => sw.applyNat (addrs l))
-        if passesHardwareModel swAddrs then
+        if swizzlePassesAll sw then
           return some (.swizzle sw rep.origMaxWay rep.newMaxWay rep.origExcess rep.newExcess)
     | _ => pure ()
+  -- Check row-stride padding across EVERY evaluated vector (requiring all vectors to share
+  -- the same affine row-stride structure so padding never clears only a single sampled warp).
   if let some (a0, stride) := detectAffineStride? (by decide) addrs then
-    let origMw := warpMaxWay w addrs
-    let minAlign := max 4 w.bytesPerAccess
-    for pad in [4, 8, 16] do
-      if pad % minAlign == 0 then
-        let newAddr : Fin 32 → Nat := fun l => a0 + l.val * (stride + pad)
-        let newArr : Array Nat := Array.ofFn newAddr
-        if checkBankConflictFree w newAddr && passesHardwareModel newArr then
-          return some (.padRowStride a0 stride pad origMw)
+    let allAffineSameStride := vecs.all fun (_, aArr) =>
+      let fn : Fin 32 → Nat := fun l => aArr[l.val]?.getD 0
+      match detectAffineStride? (by decide) fn with
+      | some (_, st) => st == stride
+      | none => false
+    if allAffineSameStride then
+      let origMw := warpMaxWay w addrs
+      let minAlign := max 4 w.bytesPerAccess
+      for pad in [4, 8, 16] do
+        if pad % minAlign == 0 then
+          let padPassesAll := vecs.all fun (m, aArr) =>
+            let fn : Fin 32 → Nat := fun l => aArr[l.val]?.getD 0
+            match detectAffineStride? (by decide) fn with
+            | some (baseI, stI) =>
+                let newAddr : Fin 32 → Nat := fun l => baseI + l.val * (stI + pad)
+                let newArr : Array Nat := Array.ofFn newAddr
+                checkBankConflictFree w newAddr && passesHardwareModelVec m newArr
+            | none => false
+          if padPassesAll then
+            return some (.padRowStride a0 stride pad origMw)
   return none
 
 def formatSuggestedPtxFix : SuggestedPtxFix → String
@@ -124,8 +145,9 @@ def formatSuggestedPtxFix : SuggestedPtxFix → String
 
 def suggestPtxFixStr (archStr : String) (w : AccessWidth) (sampleAddrs : Array Nat)
     (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32)
-    (forceCompacted : Bool := false) : Option String :=
-  (suggestPtxFix? archStr w sampleAddrs kind activeMask forceCompacted).map formatSuggestedPtxFix
+    (forceCompacted : Bool := false)
+    (evalVectors : Array (Nat × Array Nat) := #[]) : Option String :=
+  (suggestPtxFix? archStr w sampleAddrs kind activeMask forceCompacted evalVectors).map formatSuggestedPtxFix
 
 def injectJsonFixes (baseJson : String) (fixes : List (String × Nat × String × String)) : String :=
   let fixObjs := fixes.map fun (kn, pc, op, fx) =>
@@ -136,82 +158,97 @@ def injectJsonFixes (baseJson : String) (fixes : List (String × Nat × String �
   else baseJson
 
 def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
-    (items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat)) : String := Id.run do
+    (items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat × Array (Nat × Array Nat))) : String := Id.run do
   let mut thms : Array String := #[]
-  for (kIdx, kName, arch, pc, opcode, kind, effW, activeMask, forceComp, sampleAddrs) in items do
-    if let some fx := suggestPtxFix? arch effW sampleAddrs kind activeMask forceComp then
+  for (kIdx, kName, arch, pc, opcode, kind, effW, activeMask, forceComp, sampleAddrs, evalVecs) in items do
+    if let some fx := suggestPtxFix? arch effW sampleAddrs kind activeMask forceComp evalVecs then
+      let vecs : Array (Nat × Array Nat) :=
+        if evalVecs.isEmpty then #[(activeMask, sampleAddrs)] else evalVecs
       let wStr := accessWidthName effW
       let kStr := accessKindName kind
-      let maskExpr := if activeMask == fullWarpMask32 then "fullWarpMask32" else toString activeMask
-      let useComp := effW.loadCompacts kind activeMask || (forceComp && effW.canCompact kind)
       let kDoc := sanitizeCommentStr kName
       let opDoc := sanitizeCommentStr opcode
       match fx with
       | .swizzle sw _ _ _ _ =>
-          let addrList := (List.finRange 32).map (fun l => toString (sampleAddrs[l.val]?.getD 0))
-          let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
-          let nm := s!"k{kIdx}_pc{pc}_suggested_swizzle"
+          let nmBase := s!"k{kIdx}_pc{pc}_suggested_swizzle"
           let kLog : Nat := min sw.M (match effW with
             | .b8 => 0 | .b16 => 1 | .b32 => 2 | .b64 => 3 | .b256 => 5 | _ => 4)
-          thms := thms.push s!"/-- Verified hardware-envelope-qualified suggested {label}fix for `{kDoc}` pc={pc} (`{opDoc}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
-          thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
-          if useComp then
-            thms := thms.push s!"theorem {nm}_bcf :"
-            thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
-            thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
-          else
-            thms := thms.push s!"theorem {nm}_bcf :"
-            thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
-            thms := thms.push s!"  (validatedNvidiaBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
-          thms := thms.push s!"/-- Certified hardware-envelope-qualified rewrite soundness (`ValidatedNvidiaBankConflictFree` + coordinated RAW semantics + 2^{kLog}-byte alignment + window-aligned footprint). -/"
-          let swLit := s!"(⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle)"
-          let addrFn := s!"(fun l : Fin 32 => BitVec.ofNat 32 ({arrStr}[l.val]!))"
-          thms := thms.push ("theorem " ++ nm ++ "_rewrite_sound {Val : Type} :")
-          thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => ({swLit}.apply ({addrFn} l)).toNat) ∧"
-          thms := thms.push s!"    (∀ (writes : List (BitVec 32 × Val)) (mem mem' : TileCert.Hardware.SmemState (BitVec 32) Val),"
-          thms := thms.push s!"      (∀ a, mem' ({swLit}.apply a) = mem a) →"
-          thms := thms.push s!"      ∀ b, TileCert.Hardware.writeBatch mem' (TileCert.Hardware.mapWrites {swLit}.apply writes) ({swLit}.apply b) = TileCert.Hardware.writeBatch mem writes b) ∧"
-          thms := thms.push s!"    (∀ l : Fin 32, 2 ^ {kLog} ∣ ({swLit}.apply ({addrFn} l)).toNat ↔ 2 ^ {kLog} ∣ ({addrFn} l).toNat) ∧"
-          thms := thms.push s!"    (∀ (m : Nat) (l : Fin 32), ({addrFn} l).toNat < m * 2 ^ {swLit}.windowBits →"
-          thms := thms.push s!"      ({swLit}.apply ({addrFn} l)).toNat < m * 2 ^ {swLit}.windowBits) :="
-          thms := thms.push s!"  TileCert.Hardware.certified_swizzle_rewrite_sound_validated (w := 32) (k := {kLog}) (Val := Val)"
-          thms := thms.push s!"    ⟨{sw.B}, {sw.M}, {sw.S}⟩ (by decide) (by decide) .{kStr} .{wStr} {maskExpr}"
-          thms := thms.push s!"    {addrFn} (by decide)"
-          thms := thms.push ""
-      | .padRowStride base stride pad _ =>
-          let nm := s!"k{kIdx}_pc{pc}_suggested_pad"
-          thms := thms.push s!"/-- Verified hardware-envelope-qualified suggested {label}row-stride padding fix for `{kDoc}` pc={pc} (`{opDoc}`): +{pad}B. -/"
-          if useComp then
-            thms := thms.push s!"theorem {nm}_bcf :"
-            thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) :="
-            thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
-          else
-            thms := thms.push s!"theorem {nm}_bcf :"
-            thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) :="
-            thms := thms.push s!"  (validatedNvidiaBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
-          thms := thms.push ""
+          thms := thms.push s!"/-- Verified hardware-envelope-qualified suggested {label}fix for `{kDoc}` pc={pc} (`{opDoc}`): `Swizzle<{sw.B},{sw.M},{sw.S}>` ({vecs.size} evaluated vector(s)). -/"
+          thms := thms.push s!"theorem {nmBase}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
+          let mut vi := 0
+          for (vMask, vAddrs) in vecs do
+            let sfx := if vecs.size == 1 then "" else s!"_v{vi}"
+            let nm := nmBase ++ sfx
+            let maskExpr := if vMask == fullWarpMask32 then "fullWarpMask32" else toString vMask
+            let useComp := effW.loadCompacts kind vMask || (forceComp && effW.canCompact kind)
+            let addrList := (List.finRange 32).map (fun l => toString (vAddrs[l.val]?.getD 0))
+            let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
+            if useComp then
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
+              thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            else
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
+              thms := thms.push s!"  (validatedNvidiaBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            thms := thms.push s!"/-- Certified hardware-envelope-qualified rewrite soundness (`ValidatedNvidiaBankConflictFree` + coordinated RAW semantics + 2^{kLog}-byte alignment + window-aligned footprint). -/"
+            let swLit := s!"(⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle)"
+            let addrFn := s!"(fun l : Fin 32 => BitVec.ofNat 32 ({arrStr}[l.val]!))"
+            thms := thms.push ("theorem " ++ nm ++ "_rewrite_sound {Val : Type} :")
+            thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => ({swLit}.apply ({addrFn} l)).toNat) ∧"
+            thms := thms.push s!"    (∀ (writes : List (BitVec 32 × Val)) (mem mem' : TileCert.Hardware.SmemState (BitVec 32) Val),"
+            thms := thms.push s!"      (∀ a, mem' ({swLit}.apply a) = mem a) →"
+            thms := thms.push s!"      ∀ b, TileCert.Hardware.writeBatch mem' (TileCert.Hardware.mapWrites {swLit}.apply writes) ({swLit}.apply b) = TileCert.Hardware.writeBatch mem writes b) ∧"
+            thms := thms.push s!"    (∀ l : Fin 32, 2 ^ {kLog} ∣ ({swLit}.apply ({addrFn} l)).toNat ↔ 2 ^ {kLog} ∣ ({addrFn} l).toNat) ∧"
+            thms := thms.push s!"    (∀ (m : Nat) (l : Fin 32), ({addrFn} l).toNat < m * 2 ^ {swLit}.windowBits →"
+            thms := thms.push s!"      ({swLit}.apply ({addrFn} l)).toNat < m * 2 ^ {swLit}.windowBits) :="
+            thms := thms.push s!"  TileCert.Hardware.certified_swizzle_rewrite_sound_validated (w := 32) (k := {kLog}) (Val := Val)"
+            thms := thms.push s!"    ⟨{sw.B}, {sw.M}, {sw.S}⟩ (by decide) (by decide) .{kStr} .{wStr} {maskExpr}"
+            thms := thms.push s!"    {addrFn} (by decide)"
+            thms := thms.push ""
+            vi := vi + 1
+      | .padRowStride _ stride pad _ =>
+          let nmBase := s!"k{kIdx}_pc{pc}_suggested_pad"
+          thms := thms.push s!"/-- Verified hardware-envelope-qualified suggested {label}row-stride padding fix for `{kDoc}` pc={pc} (`{opDoc}`): +{pad}B ({vecs.size} evaluated vector(s)). -/"
+          let mut vi := 0
+          for (vMask, vAddrs) in vecs do
+            let sfx := if vecs.size == 1 then "" else s!"_v{vi}"
+            let nm := nmBase ++ sfx
+            let maskExpr := if vMask == fullWarpMask32 then "fullWarpMask32" else toString vMask
+            let useComp := effW.loadCompacts kind vMask || (forceComp && effW.canCompact kind)
+            let baseI := vAddrs[0]?.getD 0
+            if useComp then
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {baseI} + l.val * {stride + pad}) :="
+              thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            else
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {baseI} + l.val * {stride + pad}) :="
+              thms := thms.push s!"  (validatedNvidiaBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            thms := thms.push ""
+            vi := vi + 1
   if thms.isEmpty then return certTxt
   let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\nimport TileCert.Hardware.RewritePreservation\n"
   let body := String.intercalate "\n" thms.toList
   withImport.replace endMarker (body ++ endMarker)
 
 def appendPtxSuggestedFixCerts (certTxt : String) (kernels : Array PtxKernelResult) (hotOnly : Bool) : String := Id.run do
-  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat) := #[]
+  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat × Array (Nat × Array Nat)) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
       if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!hotOnly || s.inLoop) then
-        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.effectiveWidth, s.activeMask, s.hasUnresolvedGuard, s.sampleAddrs)
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.effectiveWidth, s.activeMask, s.hasUnresolvedGuard, s.sampleAddrs, s.evaluatedVectors)
     kIdx := kIdx + 1
   appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Ptx" "" items
 
 def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array SassKernelResult) : String := Id.run do
-  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat) := #[]
+  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat × Array (Nat × Array Nat)) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
       if s.resolved && !s.bankConflictFree && s.kind != .atomic && s.sampleAddrs.size == 32 then
-        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.accessWidth, s.activeMask, s.compacted, s.sampleAddrs)
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.accessWidth, s.activeMask, s.compacted, s.sampleAddrs, s.evaluatedVectors)
     kIdx := kIdx + 1
   appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Sass" "SASS " items
 

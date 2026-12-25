@@ -169,6 +169,8 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"smem_sites_sliced\":{k.smemSitesSliced}",
     s!"\"smem_sites_verified_bcf\":{k.smemSitesBcf}",
     s!"\"smem_sites_bank_conflicts\":{k.smemSitesConf}",
+    s!"\"conflict_free\":{k.smemSitesConf == 0 && !(k.parametricSites.any fun p => p.verdict == .alwaysConflict)}",
+    s!"\"coverage_ok\":{k.smemSitesSliced + k.parametricSites.size ≥ k.smemSitesTotal && k.unresolvedGenericMemOps == 0}",
     s!"\"smem_sites_hot_loop_conflicts\":{k.smemSitesHotConf}",
     s!"\"smem_layout_conflicts\":{k.smemLayoutConflicts}",
     s!"\"smem_atomic_contention\":{k.smemAtomicContention}",
@@ -340,7 +342,25 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 lines := lines.push ""
           | _ => pure ()
         else
-          if s.hasUnresolvedGuard && w.canCompact kind then
+          if s.multiWarpVaried && s.evaluatedVectors.size > 1 then
+            let mut vi := 0
+            for (vMask, vAddrs) in s.evaluatedVectors do
+              if vAddrs.size == 32 && inValidatedNvidiaEnvelope kind w vMask (fun l => vAddrs[l.val]!) then
+                let vArrStr := String.intercalate ", " (vAddrs.toList.map toString)
+                if s.hasUnresolvedGuard && w.canCompact kind then
+                  lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (evaluated warp vector #{vi}, unresolved dynamic guard: compacted-phase soundness). -/"
+                  lines := lines.push s!"theorem {thmName}_v{vi}{userAssumeBinders} :"
+                  lines := lines.push s!"    CompactedBankConflictFree {kindCtor} {wCtor} {vMask} (fun l => (#[{vArrStr}] : Array Nat)[l.val]!) :="
+                  lines := lines.push s!"  (fastCompactedBankConflictFree_iff {kindCtor} {wCtor} {vMask} _).mp (by decide)"
+                  lines := lines.push ""
+                else
+                  lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (evaluated warp vector #{vi}, mask=0x{toHexStr vMask}). -/"
+                  lines := lines.push s!"theorem {thmName}_v{vi}{userAssumeBinders} :"
+                  lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {vMask} (fun l => (#[{vArrStr}] : Array Nat)[l.val]!) :="
+                  lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {vMask} _).mp (by decide)"
+                  lines := lines.push ""
+                vi := vi + 1
+          else if s.hasUnresolvedGuard && w.canCompact kind then
             lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (unresolved dynamic guard: compacted-phase soundness for all dynamic subset masks). -/"
             lines := lines.push s!"theorem {thmName}{userAssumeBinders} :"
             lines := lines.push s!"    CompactedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
@@ -353,6 +373,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
             lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
             lines := lines.push ""
         -- Emit AST-linked string-free `PtxCertInstr` soundness theorem via `ptx_ast_cert_theorem`
+        -- (skipped for multi-warp-varying sites whose `.laneId`-only AST covers only a single warp).
+        if !s.multiWarpVaried then
         let useShifted := s.hasAlignedBase && s.sampleAddrs.all (fun a => a < 2 ^ 31)
         let compiled? := match s.certExpr? with
           | some e => compileSymExprToCert e 1
@@ -495,7 +517,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
     let mut paramEmitted := 0
     for ps in k.parametricSites do
       if paramEmitted ≥ maxCertSites then break
-      if !ps.inValidatedEnvelope then continue
+      if !ps.inValidatedEnvelope || ps.multiWarpVaried then continue
       let pTag := sanitizeIdent ps.paramName
       let pVar := s!"p_{pTag}"
       let pDoc := sanitizeCommentStr ps.paramName
