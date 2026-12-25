@@ -22,17 +22,22 @@ open TileCert
 
 /-- Verification certificate metadata embedded into exported C++20 CUTLASS headers. -/
 structure ExportCert where
-  arch              : String := "SM90"
-  swizzleValid      : Bool   := true
-  bankConflictFree  : Bool   := true
-  accessWidth       : String := "ldmatrix_x4"
-  tmaMode           : String := "SW128"
-  maxAlignmentBytes : Nat    := 16
+  arch                : String := "SM90"
+  swizzleValid        : Bool   := true
+  bankConflictChecked : Bool   := true
+  bankConflictFree    : Bool   := true
+  accessWidth         : String := "ldmatrix_x4"
+  tmaMode             : String := "SW128"
+  maxAlignmentBytes   : Nat    := 16
   deriving Repr, BEq, DecidableEq
 
-/-- True iff all required verification obligations in the certificate passed. -/
+/-- True iff static algebraic/swizzle validity checks passed (width-agnostic). -/
+def ExportCert.isStaticValid (cert : ExportCert) : Bool :=
+  cert.swizzleValid
+
+/-- True iff both static validity AND an explicit width-specific BCF + envelope check passed. -/
 def ExportCert.isVerified (cert : ExportCert) : Bool :=
-  cert.swizzleValid && cert.bankConflictFree
+  cert.swizzleValid && cert.bankConflictChecked && cert.bankConflictFree
 
 /-- Emit a CUTLASS `cute::Int<N>` static natural constant. -/
 def emitNatInt (n : Nat) : String :=
@@ -89,7 +94,7 @@ private def emitSwizzleAbsExpr (s : Int) : String :=
 
 /-- Build the serialized certificate string embedded as `<Name>_certificate`. -/
 def formatCertificateString (name : String) (L : SwizzledLayout) (cert : ExportCert) : String :=
-  let bcfStr := if cert.accessWidth == "static" then "unchecked" else boolStr cert.bankConflictFree
+  let bcfStr := if !cert.bankConflictChecked || cert.accessWidth == "static" then "unchecked" else boolStr cert.bankConflictFree
   "TileCert-v1" ++
   "|name=" ++ name ++
   "|arch=" ++ cert.arch ++
@@ -102,16 +107,19 @@ def formatCertificateString (name : String) (L : SwizzledLayout) (cert : ExportC
   "|maxAlignmentBytes=" ++ toString cert.maxAlignmentBytes
 
 /-- Generate a self-contained C++20 CUTLASS header defining `cute_lean::<name>` with
-    compile-time `static_assert` swizzle validity and TileCert verification certificates. -/
+    compile-time `static_assert` swizzle validity and separate static vs. width-checked BCF traits. -/
 def exportHeader (name : String) (L : SwizzledLayout) (cert : ExportCert) : String :=
   let swType := emitSwizzle L.swizzle
   let layoutType := emitLayoutType L
   let absExpr := emitSwizzleAbsExpr L.swizzle.S
   let certStr := formatCertificateString name L cert
-  let traitBase := if cert.isVerified then "std::true_type" else "std::false_type"
+  let staticTraitBase := if cert.isStaticValid then "std::true_type" else "std::false_type"
+  let bcfTraitBase := if cert.isVerified then "std::true_type" else "std::false_type"
   let certAssert :=
     if cert.isVerified then
-      "static_assert(cute_lean::verified_layout_v<" ++ name ++ ">, \"TileCert certificate\");"
+      "static_assert(cute_lean::static_layout_valid_v<" ++ name ++ "> && cute_lean::verified_layout_v<" ++ name ++ ">, \"TileCert certificate: width-checked BCF verified\");"
+    else if cert.isStaticValid && !cert.bankConflictChecked then
+      "static_assert(cute_lean::static_layout_valid_v<" ++ name ++ "> && !cute_lean::verified_layout_v<" ++ name ++ ">, \"TileCert certificate: static-only (BCF unchecked; pass --width)\");"
     else
       "static_assert(!cute_lean::verified_layout_v<" ++ name ++ ">, \"TileCert certificate: UNVERIFIED\");"
   let lines : List String := [
@@ -131,6 +139,12 @@ def exportHeader (name : String) (L : SwizzledLayout) (cert : ExportCert) : Stri
     "namespace cute_lean {",
     "",
     "template <class T>",
+    "struct static_layout_valid : std::false_type {};",
+    "",
+    "template <class T>",
+    "inline constexpr bool static_layout_valid_v = static_layout_valid<T>::value;",
+    "",
+    "template <class T>",
     "struct verified_layout : std::false_type {};",
     "",
     "template <class T>",
@@ -144,7 +158,10 @@ def exportHeader (name : String) (L : SwizzledLayout) (cert : ExportCert) : Stri
     "using " ++ name ++ " = " ++ layoutType ++ ";",
     "",
     "template <>",
-    "struct verified_layout<" ++ name ++ "> : " ++ traitBase ++ " {};",
+    "struct static_layout_valid<" ++ name ++ "> : " ++ staticTraitBase ++ " {};",
+    "",
+    "template <>",
+    "struct verified_layout<" ++ name ++ "> : " ++ bcfTraitBase ++ " {};",
     "",
     "static_assert(" ++ swType ++ "::num_bits <= " ++ absExpr ++ ", \"TileCert: invalid swizzle\");",
     certAssert,

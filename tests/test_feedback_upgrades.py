@@ -2644,6 +2644,66 @@ def test_v17_pad_pattern_amd_multiwave_and_cpp_exports(tmp_path: Path):
     assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(p2_bad)], text=True, capture_output=True).returncode != 0
 
 
+def test_v19_export_traits_and_shared_symbol_base(tmp_path: Path):
+    """Regressions for v19 P1 items:
+    1. CppExporter separates `static_layout_valid_v` from width-checked `verified_layout_v`
+       (never emitting `verified_layout_v = true` when `--width` is omitted).
+    2. Non-additive shared-symbol arithmetic (`B + lane*(4 + ((B & 128) >> 5))`) and sub-word
+       `.shared .align 1` fail closed (`conflict_free = false`, `obligations = unknown`,
+       zero CFG/AST/BCF certificates)."""
+    # 1. CppExporter traits: static-only vs width-checked vs refused paired broadcast
+    r_stat = _run_lean("export", "--name", "Pair", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_stat.returncode == 0
+    assert "struct static_layout_valid<Pair> : std::true_type" in r_stat.stdout
+    assert "struct verified_layout<Pair> : std::false_type" in r_stat.stdout
+    assert "bankConflictFree=unchecked|accessWidth=static" in r_stat.stdout
+
+    r_pair_b128 = _run_lean("export", "--name", "Pair", "--width", "b128", "--elem-bytes", "1", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_pair_b128.returncode == 1
+
+    r_clean = _run_lean("export", "--name", "Clean", "--width", "b32", "--elem-bytes", "4", "--layout", "cute.make_layout((32, 2), stride=(1, 33))")
+    assert r_clean.returncode == 0
+    assert "struct static_layout_valid<Clean> : std::true_type" in r_clean.stdout
+    assert "struct verified_layout<Clean> : std::true_type" in r_clean.stdout
+    assert "bankConflictFree=true|accessWidth=b32" in r_clean.stdout
+
+    # 2. Non-additive shared-symbol base (`base.ptx`) and sub-word `.align 1` fail closed
+    base_ptx = tmp_path / "base.ptx"
+    base_lean = tmp_path / "base.lean"
+    base_ptx.write_text(
+        ".version 8.7\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry base_test() .reqntid 32, 1, 1 {\n"
+        ".shared .align 128 .b8 buf[512];\n.reg .b32 %r<10>;\n"
+        "mov.u32 %r0, %laneid;\nmov.u32 %r1, buf;\n"
+        "and.b32 %r2, %r1, 128;\nshr.u32 %r3, %r2, 5;\nadd.u32 %r4, %r3, 4;\n"
+        "mad.lo.u32 %r5, %r0, %r4, %r1;\nld.volatile.shared.u32 %r6, [%r5];\nret;\n}\n",
+        encoding="utf-8",
+    )
+    rb = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(base_lean), str(base_ptx))
+    assert rb.returncode == 1
+    kb = json.loads(rb.stdout)["kernels"][0]
+    assert kb["conflict_free"] is False and kb["obligations"]["bank_conflicts"] == "unknown"
+    btxt = base_lean.read_text(encoding="utf-8") if base_lean.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in btxt and "ptx_ast_cert_theorem" not in btxt and "ValidatedNvidiaBankConflictFree" not in btxt
+
+    al1_ptx = tmp_path / "align1.ptx"
+    al1_lean = tmp_path / "align1.lean"
+    al1_ptx.write_text(
+        ".version 8.7\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry al1() .reqntid 32, 1, 1 {\n"
+        ".shared .align 1 .b8 buf[256];\n.reg .b32 %r<6>;\n"
+        "mov.u32 %r0, %laneid;\nmov.u32 %r1, buf;\n"
+        "shl.b32 %r2, %r0, 2;\nadd.u32 %r3, %r1, %r2;\nld.volatile.shared.u32 %r4, [%r3];\nret;\n}\n",
+        encoding="utf-8",
+    )
+    ra1 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(al1_lean), str(al1_ptx))
+    assert ra1.returncode == 1
+    ka1 = json.loads(ra1.stdout)["kernels"][0]
+    assert ka1["conflict_free"] is False and ka1["obligations"]["bank_conflicts"] == "unknown"
+    a1txt = al1_lean.read_text(encoding="utf-8") if al1_lean.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in a1txt and "ValidatedNvidiaBankConflictFree" not in a1txt
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

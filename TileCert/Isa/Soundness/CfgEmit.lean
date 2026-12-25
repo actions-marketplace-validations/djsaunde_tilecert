@@ -366,6 +366,9 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   let mut baseRegId? : Option Nat := none
   -- Choose the largest referenced `.shared` symbol as primary `.zero`; bind any extra `.shared`
   -- symbols to independent initial `.uniform` registers (100% sound for scalar/broadcast buffers).
+  -- Refuse `.zero` normalization if the primary symbol has `< 4B` alignment or flows into any
+  -- non-additive operation (where Theorem 1's word-aligned translation invariance does not apply).
+  let nonAddSmemSyms := findNonAdditiveSmemSyms k
   let mut primarySmem? : Option String := none
   let mut bestSize : Nat := 0
   for (sym, decl) in smemSyms.toList do
@@ -373,6 +376,10 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
     if primarySmem?.isNone || sz > bestSize then
       primarySmem? := some sym
       bestSize := sz
+  if let some pSym := primarySmem? then
+    let pAlign := (smemSyms[pSym]?.map (·.alignBytes)).getD 0
+    if pAlign < 4 || nonAddSmemSyms.contains pSym then
+      return none
   let mut uniformSmemRegs : Std.HashMap String Nat := {}
   let mut uniformRegIds : Array Nat := #[]
   for (sym, _) in smemSyms.toList do

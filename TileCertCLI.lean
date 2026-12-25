@@ -105,6 +105,7 @@ private structure VerifySummary where
   passed : Bool
   swizzleValid : Bool
   archCompatible : Bool
+  bankConflictChecked : Bool := false
   bankConflictFree : Bool
   swizzle : Swizzle
   byteSwizzle : Swizzle
@@ -196,16 +197,16 @@ private def verifyExpr (expr : LayoutExpr) (arch : GpuArch) (elemBytesOpt : Opti
           | some wit => s!"bank conflict ({widthName w}, maxWay={mw}): {wit}"
       return {
         passed := bcf, swizzleValid := true, archCompatible := true,
-        bankConflictFree := bcf, swizzle := sw, byteSwizzle := byteSw,
+        bankConflictChecked := true, bankConflictFree := bcf, swizzle := sw, byteSwizzle := byteSw,
         tmaMode := tma, maxWay := mw, diagnostic := diag
       }
   | _, _ =>
       let tmaStr := match tma with | some m => tmaModeName m | none => "custom"
       return {
         passed := true, swizzleValid := true, archCompatible := true,
-        bankConflictFree := true, swizzle := sw, byteSwizzle := byteSw,
+        bankConflictChecked := false, bankConflictFree := false, swizzle := sw, byteSwizzle := byteSw,
         tmaMode := tma, maxWay := 1,
-        diagnostic := s!"valid {formatSwizzle sw} (arch={archName arch}, tma={tmaStr}, align={byteSw.maxAlignment}B)"
+        diagnostic := s!"valid {formatSwizzle sw} (static-only, BCF unchecked; arch={archName arch}, tma={tmaStr}, align={byteSw.maxAlignment}B)"
       }
 
 private def tilecertVersion : String := "0.5.5"
@@ -518,12 +519,13 @@ private def cmdExport (args : List String) : IO UInt32 := do
                 (match res.tmaMode with | some m => tmaModeName m | none => "CUSTOM")
               let wStr := match opts.width with | some w => widthName w | none => "static"
               let cert : ExportCert := {
-                arch              := archName opts.arch
-                swizzleValid      := res.swizzleValid && res.archCompatible
-                bankConflictFree  := res.bankConflictFree
-                accessWidth       := wStr
-                tmaMode           := tmaStr
-                maxAlignmentBytes := res.byteSwizzle.maxAlignment
+                arch                := archName opts.arch
+                swizzleValid        := res.swizzleValid && res.archCompatible
+                bankConflictChecked := res.bankConflictChecked
+                bankConflictFree    := res.bankConflictFree
+                accessWidth         := wStr
+                tmaMode             := tmaStr
+                maxAlignmentBytes   := res.byteSwizzle.maxAlignment
               }
               let safeName := sanitizeIdent name "ExportedLayout"
               let header := exportHeader safeName L cert

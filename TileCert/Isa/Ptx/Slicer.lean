@@ -334,10 +334,110 @@ def symHasPhi : SymPtxExpr → Bool
   | .prmt a b s => symHasPhi a || symHasPhi b || symHasPhi s
   | .shfl _ a _ _ => symHasPhi a
 
+/-- Sound static taint scan identifying any `.shared` symbol whose address flows into a
+    non-additive operation (e.g., `and`, `or`, `xor`, `shl`, `shr`, `mul`, `mad` multiplier,
+    `div`, `rem`, `setp`, `bfe`, `bfi`, `lop3`, `shf`, `prmt`, `shfl`, or stored data).
+    For purely additive uses of a `>= 4`-byte-aligned `.shared` symbol (`mov`, `cvta.shared`,
+    `add`, `sub base, off`, `mad` accumulator, or `[reg+imm]` address), Theorem 1
+    (`nvidiaRelConflictEquiv_add_wordAligned`) guarantees placement invariance across every
+    aligned base `B`; non-additive uses must remain symbolic (`argAligned`) rather than
+    substituting `B = 0`. -/
+def findNonAdditiveSmemSyms (k : ParsedPtxKernel) : Std.HashSet String := Id.run do
+  if k.smemDecls.isEmpty then return {}
+  let mut taint : Std.HashMap String (List String) := {}
+  let mut bad : Std.HashSet String := {}
+  let addSyms (cur : List String) (extra : List String) : List String :=
+    extra.foldl (fun acc s => if acc.contains s then acc else s :: acc) cur
+  let symsOf (tmap : Std.HashMap String (List String)) (rawTok : String) : List String :=
+    let t := trimS rawTok
+    let inner :=
+      if t.startsWith "[" && t.endsWith "]" then (parseAddrBracket t).1 else t
+    let direct := if k.smemDecls.contains inner then [inner] else []
+    addSyms direct (tmap.getD inner [])
+  -- Two forward passes handle straight-line code and back-edge loop-carried dependencies.
+  for _ in [0:2] do
+    for ins in k.insts do
+      if ins.isLabel then continue
+      let op := ins.opcode
+      -- If a predicate derived from a `.shared` symbol guards any non-branch instruction
+      -- (e.g., predicated address arithmetic or predicated SMEM), mark its symbols non-additive.
+      if let some ptok := ins.pred then
+        if !op.startsWith "bra" then
+          let pClean := if ptok.startsWith "!" then (ptok.drop 1).toString else ptok
+          for sym in symsOf taint pClean do bad := bad.insert sym
+      let isShiftZero :=
+        (op.startsWith "shr." || op.startsWith "shl.") &&
+        ins.srcs.size == 2 && parseIntConst? ins.srcs[1]! == some 0
+      let isMovOrCvt :=
+        op.startsWith "mov." || op.startsWith "cvta.shared" || op.startsWith "cvta.to.shared" ||
+        op == "cvt.u64.u32" || op == "cvt.u32.u64" || op == "cvt.s64.s32" || op == "cvt.u32.u32" ||
+        isShiftZero
+      let isPredProp :=
+        op.startsWith "setp." || op == "and.pred" || op == "or.pred" || op == "xor.pred" || op == "not.pred"
+      let isAdd := op.startsWith "add."
+      let isSub := op.startsWith "sub."
+      let isMad := op.startsWith "mad." || op.startsWith "fma."
+      let isMem :=
+        op.startsWith "ld." || op.startsWith "st." || op.startsWith "atom." ||
+        op.startsWith "red." || op.startsWith "cp.async"
+      let mut dstSyms : List String := []
+      if isMovOrCvt then
+        if ins.srcs.size ≥ 1 then
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[0]!)
+      else if isPredProp then
+        -- Propagate taint into predicate register; safe if only consumed by `bra` (CFG explores both targets),
+        -- but flagged above if consumed by predicated non-branch instructions or below by `selp`.
+        for s in ins.srcs do
+          dstSyms := addSyms dstSyms (symsOf taint s)
+      else if isAdd then
+        let mut hitCnt : Nat := 0
+        for s in ins.srcs do
+          let ss := symsOf taint s
+          if !ss.isEmpty then hitCnt := hitCnt + 1
+          dstSyms := addSyms dstSyms ss
+        if hitCnt ≥ 2 then
+          for sym in dstSyms do bad := bad.insert sym
+      else if isSub then
+        if ins.srcs.size ≥ 1 then
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[0]!)
+        for i in [1:ins.srcs.size] do
+          for s in symsOf taint ins.srcs[i]! do
+            bad := bad.insert s
+      else if isMad then
+        if ins.srcs.size ≥ 3 then
+          for s in symsOf taint ins.srcs[0]! do bad := bad.insert s
+          for s in symsOf taint ins.srcs[1]! do bad := bad.insert s
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[2]!)
+        else
+          for s in ins.srcs do
+            for sym in symsOf taint s do bad := bad.insert sym
+      else if isMem then
+        -- Only the `[addr]` bracket operand is a translation-invariant address consumer;
+        -- any tainted non-bracket operand (e.g., storing a pointer value) is non-additive.
+        for s in ins.srcs do
+          let ts := trimS s
+          if !(ts.startsWith "[" && ts.endsWith "]") then
+            for sym in symsOf taint ts do bad := bad.insert sym
+      else if op.startsWith "bra" then
+        pure ()
+      else
+        -- Any bitwise, shift, multiply, selp, shuffle, or unrecognized op marks tainted syms non-additive.
+        for s in ins.srcs do
+          for sym in symsOf taint s do bad := bad.insert sym
+      if !dstSyms.isEmpty then
+        if let some d0 := ins.dst then
+          let cleaned := d0.replace "{" " " |>.replace "}" " " |>.replace "," " " |>.replace "|" " "
+          for r in cleaned.splitOn " " do
+            let rt := trimS r
+            if !rt.isEmpty then
+              taint := taint.insert rt (addSyms (taint.getD rt []) dstSyms)
+  return bad
+
 structure PtxSliceState where
-  memo    : Std.HashMap (String × Nat) (Array SymPtxExpr) := {}
-  defMemo : Std.HashMap Nat (Array SymPtxExpr) := {}
-  budget  : Nat := 2048
+  memo          : Std.HashMap (String × Nat) (Array SymPtxExpr) := {}
+  defMemo       : Std.HashMap Nat (Array SymPtxExpr) := {}
+  budget        : Nat := 2048
+  nonAddSmem?   : Option (Std.HashSet String) := none
 
 partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat))
@@ -361,7 +461,19 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
   match k.smemDecls[tok]? with
   | some d =>
       if d.isExtern then return #[.argAligned d.name (max d.alignBytes 128)]
-      else return #[.const d.baseOffset]
+      else
+        let stCur ← get
+        let nonAdd := match stCur.nonAddSmem? with
+          | some s => s
+          | none =>
+              let s := findNonAdditiveSmemSyms k
+              s
+        if stCur.nonAddSmem?.isNone then
+          set { stCur with nonAddSmem? := some nonAdd }
+        if d.alignBytes < 4 || nonAdd.contains d.name then
+          return #[.argAligned d.name (max 1 d.alignBytes)]
+        else
+          return #[.const d.baseOffset]
   | none => pure ()
   if tok.startsWith "[" && tok.endsWith "]" then
     let (r2, o2) := parseAddrBracket tok
