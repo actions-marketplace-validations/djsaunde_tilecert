@@ -133,6 +133,18 @@ private theorem mod32_b128_inj (a b u v r : Nat) (ha : a < 8) (hb : b < 8)
   have hmul : (a * (r / 4)) % 8 = (b * (r / 4)) % 8 := by omega
   exact mod_pow2_mul_odd_inj 3 a b (r / 4) ha hb (by omega) hmul
 
+private theorem mod32_b256_inj (a b u v r : Nat) (ha : a < 4) (hb : b < 4)
+    (hu : u < 8) (hv : v < 8) (_hr : r < 32) (hrmod : r % 16 = 8)
+    (heq : (a * r + u) % 32 = (b * r + v) % 32) : a = b ∧ u = v := by
+  have hr8 : r = 8 * (r / 8) := by omega
+  have ha8 : a * r = 8 * (a * (r / 8)) := (congrArg (a * ·) hr8).trans (by ac_rfl)
+  have hb8 : b * r = 8 * (b * (r / 8)) := (congrArg (b * ·) hr8).trans (by ac_rfl)
+  have huv : u = v := by omega
+  refine ⟨?_, huv⟩
+  rw [huv] at heq
+  have hmul : (a * (r / 8)) % 4 = (b * (r / 8)) % 4 := by omega
+  exact mod_pow2_mul_odd_inj 2 a b (r / 8) ha hb (by omega) hmul
+
 private theorem div4_add_mul_aligned (base l stride : Nat) (h : stride % 4 = 0) :
     (base + l * stride) / 4 = base / 4 + l * (stride / 4) := by
   have hs : stride = 4 * (stride / 4) := by omega
@@ -250,6 +262,66 @@ theorem nvidia_col_stride_b128_bcf (base stride : Nat) (hmod : stride % 32 = 16)
   have hkj : k1.val = k2.val ∧ j1.val = j2.val :=
     mod32_b128_inj k1.val k2.val j1.val j2.val ((stride / 4) % 32) hk1 hk2 hj1 hj2 (Nat.mod_lt _ (by decide)) (by omega) hw'
   rw [hkj.1, hkj.2]
+
+/-- **Universal NVIDIA `b256` Column-Stride Theorem (`∀ base stride : Nat`):**
+    For *any* base address and *any* stride with `stride % 64 = 32` (odd multiple of 32 bytes),
+    `base + l * stride` is bank-conflict-free under 256-bit (`b256`) accesses. -/
+theorem nvidia_col_stride_b256_bcf (base stride : Nat) (hmod : stride % 64 = 32) :
+    BankConflictFree .b256 (fun l : Fin 32 => base + l.val * stride) := by
+  intro p k1 k2 j1 j2 hbank
+  have hk1 : k1.val < 4 := k1.isLt
+  have hk2 : k2.val < 4 := k2.isLt
+  have hj1 : j1.val < 8 := j1.isLt
+  have hj2 : j2.val < 8 := j2.isLt
+  simp only [AccessWidth.phaseLane, AccessWidth.lanesPerPhase, bankOf, wordAddr, bankWidthBytes, numBanks] at hbank ⊢
+  have hd1 := div4_add_mul_aligned base (p.val * 4 + k1.val) stride (by omega)
+  have hd2 := div4_add_mul_aligned base (p.val * 4 + k2.val) stride (by omega)
+  rw [hd1, hd2] at hbank ⊢
+  have hw : ((p.val * 4 + k1.val) * (stride / 4) + j1.val) % 32 =
+      ((p.val * 4 + k2.val) * (stride / 4) + j2.val) % 32 := by omega
+  have h4 : (p.val * 4 * (stride / 4)) % 32 = 0 := by
+    have h8 : stride / 4 = 8 * ((stride / 4) / 8) := by omega
+    have hm : p.val * 4 * (stride / 4) = 32 * (p.val * ((stride / 4) / 8)) := by
+      rw [congrArg (p.val * 4 * ·) h8]
+      calc p.val * 4 * (8 * ((stride / 4) / 8))
+          = (4 * 8) * (p.val * ((stride / 4) / 8)) := by ac_rfl
+        _ = 32 * (p.val * ((stride / 4) / 8)) := rfl
+    omega
+  have hw' : (k1.val * ((stride / 4) % 32) + j1.val) % 32 =
+      (k2.val * ((stride / 4) % 32) + j2.val) % 32 := by
+    rw [Nat.add_mul, Nat.add_mul] at hw
+    have hmod1 : (k1.val * (stride / 4)) % 32 = (k1.val * ((stride / 4) % 32)) % 32 := by
+      rw [Nat.mul_mod, Nat.mul_mod k1.val ((stride / 4) % 32), Nat.mod_mod]
+    have hmod2 : (k2.val * (stride / 4)) % 32 = (k2.val * ((stride / 4) % 32)) % 32 := by
+      rw [Nat.mul_mod, Nat.mul_mod k2.val ((stride / 4) % 32), Nat.mod_mod]
+    omega
+  have hkj : k1.val = k2.val ∧ j1.val = j2.val :=
+    mod32_b256_inj k1.val k2.val j1.val j2.val ((stride / 4) % 32) hk1 hk2 hj1 hj2 (Nat.mod_lt _ (by decide)) (by omega) hw'
+  rw [hkj.1, hkj.2]
+
+/-- Hardware-validated NVIDIA `b256` column-stride theorem (`ValidatedNvidiaBankConflictFree`). -/
+theorem validatedNvidiaBankConflictFree_col_stride_b256 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (base stride : Nat) (hmod : stride % 64 = 32) :
+    ValidatedNvidiaBankConflictFree kind .b256 fullWarpMask32 (fun l : Fin 32 => base + l.val * stride) := by
+  refine ⟨by cases kind <;> rfl, ?_⟩
+  rw [maskedBankConflictFree_full_iff]
+  have hbcf := nvidia_col_stride_b256_bcf base stride hmod
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store => exact hbcf
+
+/-- Hardware-validated NVIDIA sub-word (`b8`/`b16`) column-stride theorem for 4B-aligned odd-word strides. -/
+theorem validatedNvidiaBankConflictFree_col_stride_subword (kind : AccessKind) (hk : kind ≠ .atomic)
+    (w : AccessWidth) (hw : w = .b8 ∨ w = .b16)
+    (base stride : Nat) (hge : stride ≥ 4) (halign : stride % 4 = 0) (hodd : (stride / 4) % 2 = 1) :
+    ValidatedNvidiaBankConflictFree kind w fullWarpMask32 (fun l : Fin 32 => base + l.val * stride) := by
+  have hbcf32 := (nvidia_col_stride_b32_bcf_iff base stride hge halign).mpr hodd
+  rcases hw with rfl | rfl <;> (
+    refine ⟨by cases kind <;> rfl, ?_⟩
+    rw [maskedBankConflictFree_full_iff]
+    cases kind with
+    | atomic => exact absurd rfl hk
+    | load | store => exact hbcf32)
 
 /-- Hardware-validated NVIDIA `b32` column-stride theorem (`ValidatedNvidiaBankConflictFree`). -/
 theorem validatedNvidiaBankConflictFree_col_stride_b32 (kind : AccessKind) (hk : kind ≠ .atomic)
@@ -2172,8 +2244,8 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
 /-- Single-iteration NVIDIA symbolic parameter analysis (`kIters = 1`). -/
 def analyzeNvidiaSymbolicParam (pname : String) (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (evalAt : Nat → Fin 32 → Nat) (alignStep : Nat := 4)
-    (effPeriod : Nat := 0) : SymbolicParamAnalysis :=
-  analyzeNvidiaSymbolicParamLoop pname kind w mask (fun p _ => evalAt p) alignStep 1 effPeriod (max 128 effPeriod)
+    (effPeriod : Nat := 0) (forceCompacted : Bool := false) : SymbolicParamAnalysis :=
+  analyzeNvidiaSymbolicParamLoop pname kind w mask (fun p _ => evalAt p) alignStep 1 effPeriod (max 128 effPeriod) forceCompacted
 
 /-- 2-parameter symbolic analysis result (e.g., `(row_stride, col_offset)` or `(N, K)`). -/
 structure SymbolicParamAnalysis2 where
@@ -2783,6 +2855,14 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
       s!"exact {thmBase} base _ (by omega)" s!"exact {thmBase} base _ (by omega)"
   let universalThm :=
     match rule.arch, rule.width with
+    | .sm90, .b8 | .sm100, .b8 =>
+        mkNvidia 8 4 "b8"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_subword .load (by decide) .b8 (Or.inl rfl) base (cols * {eb} + {pb}) (by omega) (by omega) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_subword .load (by decide) .b8 (Or.inl rfl) base (cols * {eb}) (by omega) halign (by omega)"
+    | .sm90, .b16 | .sm100, .b16 =>
+        mkNvidia 8 4 "b16"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_subword .load (by decide) .b16 (Or.inr rfl) base (cols * {eb} + {pb}) (by omega) (by omega) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_subword .load (by decide) .b16 (Or.inr rfl) base (cols * {eb}) (by omega) halign (by omega)"
     | .sm90, .b32 | .sm100, .b32 =>
         mkNvidia 8 4 "b32"
           s!"exact validatedNvidiaBankConflictFree_col_stride_b32 .load (by decide) base (cols * {eb} + {pb}) (by omega) (by omega) (by omega)"
@@ -2797,6 +2877,10 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
         mkNvidia 32 16 "b128"
           s!"exact validatedNvidiaBankConflictFree_col_stride_b128 .load (by decide) base (cols * {eb} + {pb}) (by omega)"
           s!"exact validatedNvidiaBankConflictFree_col_stride_b128 .load (by decide) base (cols * {eb}) (by omega)"
+    | .sm90, .b256 | .sm100, .b256 =>
+        mkNvidia 64 32 "b256"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b256 .load (by decide) base (cols * {eb} + {pb}) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b256 .load (by decide) base (cols * {eb}) (by omega)"
     | .cdna3, .b32  => mkAmd "cdna3" "b32"  "amd_cdna3_col_stride_b32_bcf"  8  4
     | .cdna3, .b64  => mkAmd "cdna3" "b64"  "amd_cdna3_col_stride_b64_bcf"  16 8
     | .cdna3, .b128 => mkAmd "cdna3" "b128" "amd_cdna3_col_stride_b128_bcf" 32 16
@@ -2842,9 +2926,10 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
 def emitParametricPadCpp (fnName : String) (rule : ParamPadRule) : String :=
   let cond :=
     match rule.width with
-    | .b32  => s!"((Cols * {rule.elemBytes}) % 8 == 0)"
+    | .b8 | .b16 | .b32 => s!"((Cols * {rule.elemBytes}) % 8 == 0)"
     | .b64  => s!"((Cols * {rule.elemBytes}) % 16 == 0)"
     | .b128 => s!"((Cols * {rule.elemBytes}) % 32 == 0)"
+    | .b256 => s!"((Cols * {rule.elemBytes}) % 64 == 0)"
     | _ =>
         let checks := rule.badResidues.map fun r => s!"((Cols * {rule.elemBytes}) % {rule.periodBytes} == {r})"
         if checks.isEmpty then "false" else String.intercalate " || " checks

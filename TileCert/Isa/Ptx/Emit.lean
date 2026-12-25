@@ -372,48 +372,39 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
             lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
             lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
             lines := lines.push ""
-        -- Emit AST-linked string-free `PtxCertInstr` soundness theorem via `ptx_ast_cert_theorem`
-        -- (skipped for multi-warp-varying sites whose `.laneId`-only AST covers only a single warp).
+        -- Emit expression-backed AST soundness certificate (`PtxCertInstr` -> `AllPtxSitesBcf`)
+        -- ONLY when `compileSymExprToCert` lowers the actual sliced expression (never falling back
+        -- to a precomputed constant register vector, and skipped for multi-warp-varying sites).
         if !s.multiWarpVaried then
-        let useShifted := s.hasAlignedBase && s.sampleAddrs.all (fun a => a < 2 ^ 31)
-        let compiled? := match s.certExpr? with
-          | some e => compileSymExprToCert e 1
-          | none => none
-        let (stateExpr, progList) : (String × List String) :=
-          match compiled? with
-          | some (insList, addrOp, nextR) =>
-              let baseSt :=
-                if useShifted then "(PtxCertAbsState.init 7).withBaseReg 0"
-                else "PtxCertAbsState.init 7"
-              let (stE, gStr) :=
-                if s.hasUnresolvedGuard && w.canCompact kind then (baseSt, "(.pos 0)")
-                else if s.activeMask == fullWarpMask32 then (baseSt, ".none")
-                else (s!"({baseSt}).setPred 0 (some {s.activeMask})", "(.pos 0)")
-              let (allIns, finalOp) :=
-                if useShifted then
-                  (insList ++ [s!".binOp .add {nextR} {addrOp} (.reg 0)"], s!"(.reg {nextR})")
-                else
-                  (insList, addrOp)
-              (stE, allIns ++ [s!".smemMem {wCtor} {kindCtor} {gStr} {finalOp} 0"])
-          | none =>
-              let valCtor := if useShifted then ".shifted" else ".exact"
-              let baseSt := s!"(PtxCertAbsState.init 7).setReg 1 ({valCtor} (fun l => UInt32.ofNat ((#[{arrStr}] : Array Nat)[l.val]!)))"
-              let (stE, gStr) :=
-                if s.hasUnresolvedGuard && w.canCompact kind then (baseSt, "(.pos 0)")
-                else if s.activeMask == fullWarpMask32 then (baseSt, ".none")
-                else (s!"({baseSt}).setPred 0 (some {s.activeMask})", "(.pos 0)")
-              (stE, [s!".smemMem {wCtor} {kindCtor} {gStr} (.reg 1) 0"])
-        lines := lines.push s!"/-- End-to-end AST soundness certificate (`PtxCertInstr` → `AllPtxSitesBcf`) for `{s.opcode}` at pc={s.pc}. -/"
-        lines := lines.push s!"def {thmName}_ast_state : PtxCertAbsState :="
-        lines := lines.push s!"  {stateExpr}"
-        lines := lines.push ""
-        lines := lines.push s!"def {thmName}_ast_prog : List PtxCertInstr :="
-        lines := lines.push s!"  [ {String.intercalate ", " progList} ]"
-        lines := lines.push ""
-        lines := lines.push s!"theorem {thmName}_ast_sound{userAssumeBinders} :"
-        lines := lines.push s!"    PtxCertAstSound {thmName}_ast_state {thmName}_ast_prog :="
-        lines := lines.push s!"  ptx_ast_cert_theorem {thmName}_ast_state {thmName}_ast_prog (by decide) (by decide) (by decide)"
-        lines := lines.push ""
+          let useShifted := s.hasAlignedBase && s.sampleAddrs.all (fun a => a < 2 ^ 31)
+          let compiled? := match s.certExpr? with
+            | some e => compileSymExprToCert e 1
+            | none => none
+          if let some (insList, addrOp, nextR) := compiled? then
+            let baseSt :=
+              if useShifted then "(PtxCertAbsState.init 7).withBaseReg 0"
+              else "PtxCertAbsState.init 7"
+            let (stE, gStr) :=
+              if s.hasUnresolvedGuard && w.canCompact kind then (baseSt, "(.pos 0)")
+              else if s.activeMask == fullWarpMask32 then (baseSt, ".none")
+              else (s!"({baseSt}).setPred 0 (some {s.activeMask})", "(.pos 0)")
+            let (allIns, finalOp) :=
+              if useShifted then
+                (insList ++ [s!".binOp .add {nextR} {addrOp} (.reg 0)"], s!"(.reg {nextR})")
+              else
+                (insList, addrOp)
+            let progList := allIns ++ [s!".smemMem {wCtor} {kindCtor} {gStr} {finalOp} 0"]
+            lines := lines.push s!"/-- Expression-backed AST soundness certificate (`PtxCertInstr` -> `AllPtxSitesBcf`) for `{s.opcode}` at pc={s.pc}. -/"
+            lines := lines.push s!"def {thmName}_ast_state : PtxCertAbsState :="
+            lines := lines.push s!"  {stE}"
+            lines := lines.push ""
+            lines := lines.push s!"def {thmName}_ast_prog : List PtxCertInstr :="
+            lines := lines.push s!"  [ {String.intercalate ", " progList} ]"
+            lines := lines.push ""
+            lines := lines.push s!"theorem {thmName}_ast_sound{userAssumeBinders} :"
+            lines := lines.push s!"    PtxCertAstSound {thmName}_ast_state {thmName}_ast_prog :="
+            lines := lines.push s!"  ptx_ast_cert_theorem {thmName}_ast_state {thmName}_ast_prog (by decide) (by decide) (by decide)"
+            lines := lines.push ""
         emitted := emitted + 1
       else if s.hasLoopIv && s.ivStrides.length ≥ 3 && s.affineStageStride?.isNone then
         let prod := s.ivStrides.foldl (fun acc st => acc * ptxPeriod128 st) 1

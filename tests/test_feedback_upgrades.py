@@ -2189,6 +2189,124 @@ ret;
     assert 32 in d_tid["probe_domain"]["warp_x_bases"]
 
 
+def test_v15_shfl_launch_sass_guard_and_b256_pad(tmp_path: Path):
+    """Regression suite for exact PTX ISA §9.7.8.20 shfl.sync clamp+segment semantics
+    (`shuffle.ptx`, `segmented.ptx`), unconstrained-launch `blockDim.x % 32 == 0` assumption
+    emission (`shape.ptx`), guarded symbolic SASS compaction (`guard.sass`), and universal
+    `b256`/`b8`/`b16` parametric padding certificates."""
+    # 1. shfl.sync.down clamp=0 (`shuffle.ptx`) -> maxLane=0, lanes keep own id -> 2-way conflict
+    sh1 = tmp_path / "shuffle.ptx"
+    sh1_c = tmp_path / "shuffle.lean"
+    sh1.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shuffle()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[320];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+shfl.sync.down.b32 %r2, %r1, 16, 0, 0xffffffff;
+and.b32 %r3, %r2, 16;
+shl.b32 %r5, %r1, 2;
+mad.lo.u32 %r6, %r3, 12, %r5;
+st.volatile.shared.u32 [%r6], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r1 = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(sh1_c), str(sh1))
+    d1 = json.loads(r1.stdout)["kernels"][0]
+    assert d1["conflict_free"] is False and d1["smem_site_reports"][0]["max_way"] == 2
+    assert not sh1_c.exists() or "theorem " not in sh1_c.read_text(encoding="utf-8")
+
+    # 2. shfl.sync.down segmented clamp=0x100f (`segmented.ptx`) -> upper half maxLane=31 -> 2-way conflict
+    sh2 = tmp_path / "segmented.ptx"
+    sh2_c = tmp_path / "segmented.lean"
+    sh2.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry segmented()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[256];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+shfl.sync.down.b32 %r2, %r1, 1, 0x100f, 0xffffffff;
+sub.u32 %r3, %r2, %r1;
+and.b32 %r4, %r1, 16;
+mad.lo.u32 %r5, %r3, %r4, %r1;
+shl.b32 %r6, %r5, 2;
+st.volatile.shared.u32 [%r6], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r2 = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(sh2_c), str(sh2))
+    d2 = json.loads(r2.stdout)["kernels"][0]
+    assert d2["conflict_free"] is False and d2["smem_site_reports"][0]["max_way"] == 2
+    assert not sh2_c.exists() or "theorem " not in sh2_c.read_text(encoding="utf-8")
+
+    # 3. Unconstrained launch (`shape.ptx`) exposes `blockDim.x % 32 == 0` assumption in JSON
+    shp = tmp_path / "shape.ptx"
+    shp.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shape()
+{
+.shared .align 128 .b8 buf[256];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+mov.u32 %r2, %tid.x;
+and.b32 %r3, %r2, 31;
+sub.u32 %r4, %r1, %r3;
+add.u32 %r5, %r1, %r4;
+shl.b32 %r6, %r5, 2;
+ld.volatile.shared.u32 %r7, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    d3 = json.loads(_run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", str(shp)).stdout)["kernels"][0]
+    assert any("blockDim.x % 32 == 0" in a for a in d3["assumptions"])
+
+    # 4. Guarded symbolic SASS (`guard.sass`) enforces conservative compaction on symbolic `c[0x0][0x168]`
+    gs = tmp_path / "guard.sass"
+    gs.write_text(
+        """\tcode for sm_90
+\t\tFunction : param_guard
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.NE.AND P0, PT, R1, RZ, PT ;
+        /*0030*/  LDC R9, c[0x0][0x168] ;
+        /*0040*/  IMAD R4, R0, R9, RZ ;
+        /*0050*/  LEA R4, R4, RZ, 0x7 ;
+        /*0060*/  LEA R4, R0, R4, 0x4 ;
+        /*0070*/  @P0 LDS.128 R12, [R4] ;
+        /*0080*/  EXIT ;
+""",
+        encoding="utf-8",
+    )
+    d4 = json.loads(_run_lean("audit-sass", "--strict", "--json", str(gs)).stdout)["kernels"][0]
+    assert d4["conflict_free"] is False
+    assert d4["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert d4["parametric_sites"][0]["worst_way"] >= 2
+
+    # 5. Universal `b256` / `b8` / `b16` padding certificates (no `= some true` fallback)
+    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16")):
+        pc = tmp_path / f"pad_{w}.lean"
+        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{w}", "--emit-cert", str(pc), "--json")
+        assert rp.returncode == 0
+        ptxt = pc.read_text(encoding="utf-8")
+        assert f"ValidatedNvidiaBankConflictFree .load .{w}" in ptxt and f"Pad_{w}_universal_bcf" in ptxt
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

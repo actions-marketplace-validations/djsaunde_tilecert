@@ -2356,9 +2356,16 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   for lw in loopWarFindings do
     errors := errors.push s!"LOOP-WAR-RACE ({lw.readLoc} `{lw.readOp}` vs {lw.writeLoc} `{lw.writeOp}`, loop hdr pc={lw.hdrPc}, `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})): cross-warp SMEM write-after-read race across loop back-edge; add `__syncthreads()` (`bar.sync 0`) before loop end"
 
+  let kernelReadsTidX : Bool :=
+    k.insts.any fun ins => ins.srcs.any fun s => trimS s == "%tid.x"
+  let launchAssumptions : List String :=
+    if k.ntidX?.isNone && kernelReadsTidX then
+      ["blockDim.x % 32 == 0 (assumed: no .reqntid/.maxntid)"]
+    else []
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
-     alignedArgs.map (fun p => s!"{p.1}%{p.2}=0")).toArray
+     alignedArgs.map (fun p => s!"{p.1}%{p.2}=0") ++
+     launchAssumptions).toArray
 
   let (verifiedBarrierOps, barrierCertStatus) : List BarrierOp × String :=
     let opsL := barrierOps.toList

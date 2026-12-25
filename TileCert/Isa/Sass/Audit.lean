@@ -248,7 +248,9 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                       let effPeriod :=
                         if allCoeffUniform then max paramStep (128 / coeffGcd)
                         else max paramStep (128 / coeffGcd)
-                      let analysis := analyzeNvidiaSymbolicParam pname kind width mask evalAt paramStep effPeriod
+                      let guardUnknown := (st.evalGuardMask ins.guard).isNone || st.hasUnknownBranchMask
+                      let useComp := width.loadCompacts kind mask || (guardUnknown && width.canCompact kind)
+                      let analysis := analyzeNvidiaSymbolicParam pname kind width mask evalAt paramStep effPeriod useComp
                       let envOk := !analysis.outsideNvidiaEnvelope
                       if !envOk then
                         warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc=0x{Nat.toDigits 16 ins.pc |> String.ofList} ({op}): refusing clean parametric certification"
