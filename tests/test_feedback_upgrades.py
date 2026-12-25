@@ -1540,6 +1540,82 @@ ret;
     _, ks, ct = _audit_all("bfi2", _wrap("bfi.b32 %r3, %r2, 0, 0, 32;", addr="%r3"))
     assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_ast_cert_theorem" not in ct
 
+    # 8. Same-line `.loc <f> <l> <c> <instr>` must NEVER drop the trailing instruction
+    for nm, mem_op in [("loc_ld", "ld.volatile.shared.u32 %r5, [%r2];"), ("loc_st", "st.volatile.shared.u32 [%r2], %r1;")]:
+        _, ks, ct = _audit_all(nm, f""".version 8.7
+.target sm_90a
+.address_size 64
+.file 1 "test.cu"
+.visible .entry probe() .reqntid 32,1,1 {{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+mov.u32 %r1, %tid.x;
+mov.u32 %r2, 0;
+.loc 1 5 1 shl.b32 %r2, %r1, 7;
+mov.u32 %r9, buf;
+add.u32 %r2, %r9, %r2;
+{mem_op}
+ret;
+}}
+""")
+        assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ct and "ptx_ast_cert_theorem" not in ct
+
+    # 9. Scope capture (`%addr__sc1`), shadowed bare predicate (`pred`), and shadowed bare register (`addr`)
+    for nm, body, mem_op in [
+        ("capture", "shl.b32 %addr__sc1, %r1, 7;\n{ .reg .b32 %addr;\nmov.u32 %addr, 0; }\nmov.u32 %r2, %addr__sc1;", "st.volatile.shared.u32 [%r2], %r1;"),
+        ("shadowpred", "shl.b32 %r2, %r1, 7;\nsetp.ge.u32 pred, %r1, 0;\n{ .reg .pred pred;\nsetp.eq.u32 pred, %r1, 0; }", "@pred st.volatile.shared.u32 [%r2], %r1;"),
+        ("bare", "shl.b32 addr, %r1, 7;\n{ .reg .b32 addr;\nmov.u32 addr, 0; }\nmov.u32 %r2, addr;", "st.volatile.shared.u32 [%r2], %r1;"),
+    ]:
+        _, ks, ct = _audit_all(nm, f""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry probe() .reqntid 32,1,1 {{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>, addr, %addr__sc1;
+.reg .pred %p<3>, pred;
+mov.u32 %r1, %tid.x;
+{body}
+mov.u32 %r9, buf;
+add.u32 %r2, %r9, %r2;
+{mem_op}
+ret;
+}}
+""")
+        assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ct and "ptx_ast_cert_theorem" not in ct
+
+    # 10. Non-exhaustive loop sampling (`lane * (k & 128)` for k=0..128) must NOT be advertised clean,
+    #     while `loop64` (`lane * (k & 64)` for k=0..64) still witnesses the 16-way conflict!
+    def _loop_ptx(bound: int) -> str:
+        return f""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry probe() .reqntid 32,1,1 {{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+.reg .pred %p<3>;
+mov.u32 %r1, %tid.x;
+mov.u32 %r8, 0;
+LOOP:
+and.b32 %r3, %r8, {bound};
+mul.lo.u32 %r2, %r1, %r3;
+mov.u32 %r9, buf;
+add.u32 %r2, %r9, %r2;
+ld.volatile.shared.u32 %r5, [%r2];
+add.u32 %r8, %r8, 1;
+setp.lt.u32 %p1, %r8, {bound + 1};
+@%p1 bra.uni LOOP;
+ret;
+}}
+"""
+    rc128, ks128, ct128 = _audit_all("loop128", _loop_ptx(128))
+    assert (ks128[0]["conflicts"] >= 1 or (rc128 != 0 and ks128[0]["cert_coverage"]["sites_unresolved"] == 1))
+    assert "ptx_cfg_cert_theorem" not in ct128 and "ptx_ast_cert_theorem" not in ct128
+
+    _, ks64, ct64 = _audit_all("loop64", _loop_ptx(64))
+    assert ks64[0]["conflicts"] == 1 and ks64[0]["smem_site_reports"][0]["max_way"] == 16
+
 
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
