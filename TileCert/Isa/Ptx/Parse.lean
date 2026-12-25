@@ -449,6 +449,9 @@ structure ParsedPtxKernel where
   rawSmemOpCount    : Nat := 0
   /-- Parsed `.branchtargets` jump tables (`label ↦ target labels`) for `brx.idx` CFG edges. -/
   branchTargets     : Std.HashMap String (Array String) := {}
+  /-- True if any unrecognized or malformed statement was encountered during parsing (forces
+      fail-closed refusal of clean verdicts and whole-CFG/AST certificates). -/
+  hasParseError     : Bool := false
 
 /-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
     Uses full PTX ISA §4.5.1 integer literal decoding (`0x` hex, `0b` binary, `0...` octal, decimal).
@@ -665,6 +668,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut regScopes : Array (Std.HashMap String (String × Option Nat)) := #[{}]
   let mut hasInnerRegRenames : Nat := 0
   let mut nextScopeId : Nat := 1
+  let mut nextRegUid : Nat := 0
+  let mut hasParseError : Bool := false
   let mut branchTargets : Std.HashMap String (Array String) := {}
   let mut lastLabel? : Option String := none
   let mut smemDecls : Std.HashMap String PtxSmemDecl := {}
@@ -703,22 +708,21 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let scopePrefix := s!"%__tc{salt}_sc"
   let mut pos : Nat := 0
 
-  let skipHorizWs (p0 : Nat) : Nat := Id.run do
+  let skipAllWs (p0 : Nat) : Nat := Id.run do
     let mut p := p0
-    while p < bn do
-      let b := fastByteAt bodyText p
-      if b == 32 || b == 9 || b == 13 then p := p + 1 else break
+    while p < bn && isAsciiWs (fastByteAt bodyText p) do
+      p := p + 1
     return p
 
   let readIntTokAt (p0 : Nat) : Option Nat := Id.run do
-    let p := skipHorizWs p0
+    let p := skipAllWs p0
     let mut e := p
     while e < bn && isPtxIdentByte (fastByteAt bodyText e) do e := e + 1
     if e > p && (parsePtxNat? (fastSlice bodyText p e)).isSome then return some e
     return none
 
   let readQuotedAt (p0 : Nat) : Option Nat := Id.run do
-    let p := skipHorizWs p0
+    let p := skipAllWs p0
     if p ≥ bn || fastByteAt bodyText p != 34 then return none
     let mut e := p + 1
     while e < bn do
@@ -728,9 +732,9 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
       else e := e + 1
     return some e
 
-  -- Grammar-bounded scanner for `.loc`, `.file`, `.reqntid`, `.maxntid` so a valid instruction
-  -- appearing after a directive on the same line (e.g. `.loc 1 5 1 shl.b32 %r2, %r1, 7;`)
-  -- is NEVER consumed or dropped.
+  -- Grammar-bounded scanner for `.loc`, `.file`, `.reqntid`, `.maxntid` across arbitrary
+  -- whitespace (including newlines, e.g. `.loc 1\n 2 0\n shl.b32 ...;`) so neither same-line
+  -- nor multiline directives ever consume or corrupt a following instruction.
   let scanDirectiveEnd (startPos : Nat) : Nat := Id.run do
     let mut p := startPos
     while p < bn && (isPtxIdentByte (fastByteAt bodyText p) || fastByteAt bodyText p == 46) do
@@ -744,20 +748,20 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
         | none => break
       let mut more := true
       while more do
-        let pComma := skipHorizWs p
+        let pComma := skipAllWs p
         if pComma < bn && fastByteAt bodyText pComma == 44 then
-          let pKw := skipHorizWs (pComma + 1)
+          let pKw := skipAllWs (pComma + 1)
           let mut pKwEnd := pKw
           while pKwEnd < bn && isPtxIdentByte (fastByteAt bodyText pKwEnd) do pKwEnd := pKwEnd + 1
           let subKw := fastSlice bodyText pKw pKwEnd
           if subKw == "function_name" then
-            let pSym := skipHorizWs pKwEnd
+            let pSym := skipAllWs pKwEnd
             let mut pSymEnd := pSym
             while pSymEnd < bn && (isPtxIdentByte (fastByteAt bodyText pSymEnd) || fastByteAt bodyText pSymEnd == 46) do
               pSymEnd := pSymEnd + 1
             if pSymEnd > pSym then
               p := pSymEnd
-              let pPlus := skipHorizWs p
+              let pPlus := skipAllWs p
               if pPlus < bn && fastByteAt bodyText pPlus == 43 then
                 if let some pOff := readIntTokAt (pPlus + 1) then p := pOff
             else more := false
@@ -779,7 +783,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
       if let some p1 := readIntTokAt p then p := p1
       if let some p2 := readQuotedAt p then p := p2
       for _ in [0:2] do
-        let pC := skipHorizWs p
+        let pC := skipAllWs p
         if pC < bn && fastByteAt bodyText pC == 44 then
           if let some pN := readIntTokAt (pC + 1) then p := pN else break
         else break
@@ -788,7 +792,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
       -- `.reqntid` / `.maxntid <x> [, <y> [, <z>]]`
       if let some p1 := readIntTokAt p then p := p1
       for _ in [0:2] do
-        let pC := skipHorizWs p
+        let pC := skipAllWs p
         if pC < bn && fastByteAt bodyText pC == 44 then
           if let some pN := readIntTokAt (pC + 1) then p := pN else break
         else break
@@ -835,7 +839,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     if isLineDirectiveAt bodyText pos then
       let start := pos
       pos := scanDirectiveEnd start
-      let stmt := fastTrimSlice bodyText start pos
+      let stmt := (fastTrimSlice bodyText start pos).replace "\n" " " |>.replace "\r" " "
       if pos < bn && fastByteAt bodyText pos == 59 then
         pos := pos + 1
       if stmt.startsWith ".reqntid" || stmt.startsWith ".maxntid" then
@@ -870,13 +874,15 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
               curLine? := some lno
       continue
 
-    -- Check for a leading label `ident:` at statement start (never mistaking PTX 8.x `::` qualifiers)
+    -- Check for a leading label `ident:` (with optional whitespace before `:`, e.g. `L :`)
+    -- at statement start (never mistaking PTX 8.x `::` qualifiers)
     if b0 != 46 && b0 != 64 && b0 != 37 && isPtxIdentByte b0 then
       let mut li := pos
       while li < bn && isPtxIdentByte (fastByteAt bodyText li) do
         li := li + 1
-      if li > pos && li < bn && fastByteAt bodyText li == 58 &&
-         !(li + 1 < bn && fastByteAt bodyText (li + 1) == 58) then
+      let colonPos := skipAllWs li
+      if li > pos && colonPos < bn && fastByteAt bodyText colonPos == 58 &&
+         !(colonPos + 1 < bn && fastByteAt bodyText (colonPos + 1) == 58) then
         let lbl := fastSlice bodyText pos li
         if curScope > 0 then
           scopedLabels := scopedLabels.insert (curScope, lbl) insts.size
@@ -888,7 +894,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           sourceFile := curFile?, sourceLine := curLine?, scopeId := curScope
         }
         lastLabel? := some lbl
-        pos := li + 1
+        pos := colonPos + 1
         continue
 
     -- Scan one complete semicolon-terminated statement across arbitrary newlines,
@@ -941,8 +947,12 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           let wasEmpty := regScopes[topIdx]!.isEmpty
           let mut topM := regScopes[topIdx]!
           for (base, cnt?) in entries do
+            let uid := nextRegUid
+            nextRegUid := nextRegUid + 1
             let bareBase := if base.startsWith "%" then (base.drop 1).toString else base
-            let scopedName := s!"{scopePrefix}{curScope}_{bareBase}"
+            -- Distinct monotonic `uid` per declaration guarantees injectivity even when
+            -- distinct legal spellings share a stem (e.g. `.reg .b32 tmp, %tmp;`).
+            let scopedName := s!"{scopePrefix}{curScope}_{uid}_{bareBase}"
             topM := topM.insert base (scopedName, cnt?)
             if isPred && !predDecls.contains scopedName then
               predDecls := predDecls.push scopedName
@@ -951,12 +961,15 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
             hasInnerRegRenames := hasInnerRegRenames + 1
         else if !entries.isEmpty then
           -- Scope 0: alpha-rename bare (non-`%`) registers to collision-free `%`-prefixed names
-          -- so downstream slicers/uniformity/CFG passes never confuse bare registers with symbols.
+          -- with a unique monotonic `uid` so downstream passes never confuse bare registers with
+          -- symbols or collide them with `%`-prefixed declarations.
           let wasEmpty := regScopes[0]!.isEmpty
           let mut topM := regScopes[0]!
           for (base, cnt?) in entries do
             if !base.startsWith "%" then
-              let scopedName := s!"{scopePrefix}0_{base}"
+              let uid := nextRegUid
+              nextRegUid := nextRegUid + 1
+              let scopedName := s!"{scopePrefix}0_{uid}_{base}"
               topM := topM.insert base (scopedName, cnt?)
               if isPred && !predDecls.contains scopedName then
                 predDecls := predDecls.push scopedName
@@ -1000,6 +1013,12 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
         stmt := rest
     let (op, tail) := splitOpcodeAndTail stmt
     if op.isEmpty then continue
+    let op0 := fastByteAt op 0
+    let validOpStart :=
+      (65 ≤ op0 && op0 ≤ 90) || (97 ≤ op0 && op0 ≤ 122) || op0 == 95 || op0 == 36
+    if !validOpStart then
+      hasParseError := true
+      continue
     lastLabel? := none
     let opsRaw := (splitPtxOperands tail).toArray
     let (predFin, ops) :=
@@ -1039,7 +1058,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
     ntidX? := ntidX?, ntidY? := ntidY?, ntidZ? := ntidZ?, maxThreadsPerCta? := maxThreadsPerCta?,
-    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount, branchTargets := branchTargets
+    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount, branchTargets := branchTargets,
+    hasParseError := hasParseError
   }
 
 /-- Extract `.reqntid` / `.maxntid` directives from a normalized (single-line) `.entry` header. -/

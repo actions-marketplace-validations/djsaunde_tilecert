@@ -1617,6 +1617,115 @@ ret;
     assert ks64[0]["conflicts"] == 1 and ks64[0]["smem_site_reports"][0]["max_way"] == 16
 
 
+def test_ptx_v10_edge_case_soundness_and_envelope_regressions(tmp_path):
+    """Regressions for injective bare/`%`-prefixed scoped renaming (both decl orders & ranges),
+    whitespace before label `:`, multiline `.loc`, post-use cyclic loop-carried recurrences,
+    reaching-definition path truncation fail-closed, multi-path `shf`/`prmt`/`shfl`/`bfe`/`bfi`/`lop3`,
+    and the silicon-validated NVIDIA partial wide-load broadcast envelope (`sm86_paired16/32`)."""
+    bin_path = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+    if not bin_path.is_file():
+        pytest.skip("tilecert-lean binary not built")
+
+    def _audit(name: str, body: str, arch: str = "sm_90a"):
+        p = tmp_path / f"{name}.ptx"
+        c = tmp_path / f"{name}.lean"
+        p.write_text(body, encoding="utf-8")
+        r = subprocess.run(
+            [str(bin_path), "audit-ptx", str(p), "--arch", arch, "--strict", "--json", "--emit-cert", str(c)],
+            capture_output=True, text=True, check=False,
+        )
+        ct = c.read_text(encoding="utf-8") if c.exists() else ""
+        return r.returncode, json.loads(r.stdout)["kernels"][0], ct
+
+    def _kwrap(body: str, arch: str = "sm_90a") -> str:
+        return f""".version 8.7
+.target {arch}
+.address_size 64
+.file 1 "demo.cu"
+.visible .entry k() .reqntid 32,1,1 {{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %i, %base, %a, %t, %j;
+.reg .pred %p;
+mov.u32 %i, %laneid;
+mov.u32 %base, buf;
+shl.b32 %a, %i, 2;
+{body}
+ret;
+}}
+"""
+
+    # 1. Injective bare vs `%`-prefixed scoped register renaming (both decl orders + parameterized ranges)
+    for nm, inner in [
+        ("alias_bare_first", "{ .reg .b32 tmp, %tmp; shl.b32 tmp,%i,7; shl.b32 %tmp,%i,2; add.u32 %t,%base,tmp; st.volatile.shared.u32 [%t],%i; }"),
+        ("alias_pct_first", "{ .reg .b32 %tmp, tmp; shl.b32 tmp,%i,7; shl.b32 %tmp,%i,2; add.u32 %t,%base,tmp; st.volatile.shared.u32 [%t],%i; }"),
+        ("alias_ranges", "{ .reg .b32 tmp<2>, %tmp<2>; shl.b32 tmp1,%i,7; shl.b32 %tmp1,%i,2; add.u32 %t,%base,tmp1; st.volatile.shared.u32 [%t],%i; }"),
+    ]:
+        _, k, ct = _audit(nm, _kwrap(inner))
+        assert k["conflicts"] == 1 and k["smem_site_reports"][0]["max_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ct and "ptx_ast_cert_theorem" not in ct
+
+    # 2. Whitespace before label colon (`L : shl.b32 ...`) and multiline `.loc 1\n 2 0\n shl.b32 ...`
+    for nm, body in [
+        ("space_label", "L : shl.b32 %a, %i, 7;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;"),
+        ("multiline_loc", ".loc 1\n2 0\nshl.b32 %a, %i, 7;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;"),
+    ]:
+        _, k, ct = _audit(nm, _kwrap(body))
+        assert k["conflicts"] == 1 and k["smem_site_reports"][0]["max_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ct and "ptx_ast_cert_theorem" not in ct
+
+    # 3. Post-use cyclic loop-carried geometric / nonlinear recurrences fail closed (never clean)
+    for nm, upd in [("loop_shl", "shl.b32 %a, %a, 1;"), ("loop_mul", "mul.lo.u32 %a, %a, %j;")]:
+        rc, k, ct = _audit(nm, _kwrap(
+            f"mov.u32 %j, 1;\nL:\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;\n{upd}\nadd.u32 %j, %j, 1;\nsetp.lt.u32 %p, %j, 4;\n@%p bra L;"
+        ))
+        assert rc != 0 and k["smem_sites_sliced"] == 0 and k["conflicts"] == 0
+        assert "ptx_cfg_cert_theorem" not in ct and "ptx_ast_cert_theorem" not in ct
+
+    # 4. Path truncation at >4 reaching definitions fails closed (never clean); 4th path still flags 32-way
+    paths_hdr = "mov.u32 %j, %ctaid.x;\n"
+    paths5_body = paths_hdr + "".join(
+        f"setp.eq.u32 %p, %j, {n};\n@%p bra.uni p{n};\n" for n in range(4)
+    ) + "bra.uni last;\n" + "".join(
+        f"p{n}: shl.b32 %a, %i, 2;\nbra.uni end;\n" for n in range(4)
+    ) + "last: shl.b32 %a, %i, 7;\nend:\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;"
+    rc5, k5, ct5 = _audit("paths5", _kwrap(paths5_body))
+    assert rc5 != 0 and k5["smem_sites_sliced"] == 0
+    assert "ptx_cfg_cert_theorem" not in ct5 and "ptx_ast_cert_theorem" not in ct5
+
+    paths4_body = paths_hdr + "".join(
+        f"setp.eq.u32 %p, %j, {n};\n@%p bra.uni p{n};\n" for n in range(3)
+    ) + "bra.uni last;\n" + "".join(
+        f"p{n}: shl.b32 %a, %i, 2;\nbra.uni end;\n" for n in range(3)
+    ) + "last: shl.b32 %a, %i, 7;\nend:\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;"
+    _, k4, ct4 = _audit("paths4", _kwrap(paths4_body))
+    assert k4["conflicts"] == 1 and k4["smem_site_reports"][0]["max_way"] == 32
+
+    # 5. Multi-path register shift in `shf.l.clamp.b32` (CTA 0 shifts by 2, CTA 1 shifts by 7 -> 32-way)
+    shf_body = (
+        "mov.u32 %j, 2;\nmov.u32 %t, %ctaid.x;\nsetp.eq.u32 %p, %t, 0;\n@%p bra.uni B;\n"
+        "mov.u32 %j, 7;\nB: shf.l.clamp.b32 %a, 0, %i, %j;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;"
+    )
+    _, kshf, ctshf = _audit("shf_multipath", _kwrap(shf_body))
+    assert kshf["conflicts"] == 1 and kshf["smem_site_reports"][0]["max_way"] == 32
+    assert "ptx_cfg_cert_theorem" not in ctshf and "ptx_ast_cert_theorem" not in ctshf
+
+    # 6. RTX 3090 paired-broadcast wide-load boundary (`16*floor(l/2)` and `32*floor(l/2)` under ld.v4.u32):
+    #    both MUST fail closed outside `inValidatedNvidiaEnvelope` with explicit warning and zero clean certs!
+    for nm, sh in [("sm86_paired16", 4), ("sm86_paired32", 5)]:
+        rcp, kp, ctp = _audit(
+            nm,
+            _kwrap(
+                f".reg .b32 %r4, %r5, %r6, %r7;\nshr.u32 %j, %i, 1;\nshl.b32 %a, %j, {sh};\n"
+                f"add.u32 %t, %base, %a;\nld.volatile.shared.v4.u32 {{%r4,%r5,%r6,%r7}}, [%t];",
+                arch="sm_86",
+            ),
+            arch="sm_86",
+        )
+        assert rcp != 0 and kp["smem_sites_sliced"] == 0
+        assert any("Outside silicon-validated NVIDIA envelope" in w for w in kp.get("warnings", []))
+        assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "MaskedBankConflictFree" not in ctp
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

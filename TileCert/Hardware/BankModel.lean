@@ -833,11 +833,42 @@ def MaskedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) : Prop :=
   MaskedBankConflictFreeC kind w (w.loadCompacts kind mask) mask addr
 
-/-- Worst-case compacted bank-conflict-free specification: evaluates `.load .b64`/`.b128` using
-    merged phases (`1×32` / `2×16`) regardless of mask density. Soundly over-approximates
-    `MaskedBankConflictFree` for **EVERY** unknown dynamic predicate mask `m1 ⊆ mask`. -/
+/-- True iff every pair of active lanes under `mask` accesses the same starting 32-bit word
+    (warp-wide uniform broadcast, which coalesces to 1 conflict-free wavefront). -/
+def isUniformActiveWord32 (mask : Nat) (addr : Fin 32 → Nat) : Bool :=
+  (List.finRange 32).all fun l1 =>
+    (List.finRange 32).all fun l2 =>
+      if laneActive32 mask l1 && laneActive32 mask l2 then
+        wordAddr (addr l1) 0 == wordAddr (addr l2) 0
+      else true
+
+/-- True iff no two distinct active lanes under `mask` share the same starting 32-bit word
+    (no intra-warp paired-broadcast address deduplication). -/
+def allDistinctActiveWords32 (mask : Nat) (addr : Fin 32 → Nat) : Bool :=
+  (List.finRange 32).all fun l1 =>
+    (List.finRange 32).all fun l2 =>
+      if l1 != l2 && laneActive32 mask l1 && laneActive32 mask l2 then
+        wordAddr (addr l1) 0 != wordAddr (addr l2) 0
+      else true
+
+/-- Silicon-validated NVIDIA hardware applicability envelope for bank-conflict certification:
+    excludes partial intra-warp broadcasts on wide compactable loads (`.load .b64`/`.b128`),
+    where paired broadcasts such as `16*floor(l/2)` or `32*floor(l/2)` trigger address-dependent
+    LSU full-warp merging outside the fixed and quad-compacted phase models (measured on RTX 3090). -/
+@[inline] def inValidatedNvidiaEnvelope (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Bool :=
+  if w.canCompact kind then
+    isUniformActiveWord32 mask addr || allDistinctActiveWords32 mask addr
+  else true
+
+/-- Worst-case compacted bank-conflict-free specification: requires membership in the
+    silicon-validated NVIDIA envelope (`inValidatedNvidiaEnvelope`) and evaluates `.load .b64`/`.b128`
+    using merged phases (`1×32` / `2×16`) regardless of mask density. Soundly over-approximates
+    both `MaskedBankConflictFree` and `inValidatedNvidiaEnvelope` for **EVERY** unknown dynamic
+    predicate mask `m1 ⊆ mask`. -/
 def CompactedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) : Prop :=
+  inValidatedNvidiaEnvelope kind w mask addr = true ∧
   MaskedBankConflictFreeC kind w (w.canCompact kind) mask addr
 
 /-- Boolean decision function mirroring `MaskedPhaseConflictFreeC`. -/
@@ -934,7 +965,113 @@ instance instDecidableMaskedBankConflictFree (kind : AccessKind) (w : AccessWidt
 
 instance instDecidableCompactedBankConflictFree (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat) : Decidable (CompactedBankConflictFree kind w mask addr) :=
-  instDecidableMaskedBankConflictFreeC kind w (w.canCompact kind) mask addr
+  @instDecidableAnd _ _ (inferInstance)
+    (instDecidableMaskedBankConflictFreeC kind w (w.canCompact kind) mask addr)
+
+theorem isUniformActiveWord32_subset (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : isUniformActiveWord32 m2 addr = true) :
+    isUniformActiveWord32 m1 addr = true := by
+  unfold isUniformActiveWord32 at h ⊢
+  simp only [List.all_eq_true, List.mem_finRange, forall_const] at h ⊢
+  intro l1 l2
+  by_cases ha : (laneActive32 m1 l1 && laneActive32 m1 l2) = true
+  · simp only [ha, ite_true]
+    rw [Bool.and_eq_true] at ha
+    have h2 := h l1 l2
+    simp only [hsub l1 ha.1, hsub l2 ha.2, Bool.and_self, ite_true] at h2
+    exact h2
+  · simp [ha]
+
+theorem allDistinctActiveWords32_subset (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : allDistinctActiveWords32 m2 addr = true) :
+    allDistinctActiveWords32 m1 addr = true := by
+  unfold allDistinctActiveWords32 at h ⊢
+  simp only [List.all_eq_true, List.mem_finRange, forall_const] at h ⊢
+  intro l1 l2
+  by_cases ha : ((l1 != l2) && laneActive32 m1 l1 && laneActive32 m1 l2) = true
+  · simp only [ha, ite_true]
+    simp only [Bool.and_eq_true] at ha
+    have h2 := h l1 l2
+    simp only [ha.1.1, hsub l1 ha.1.2, hsub l2 ha.2, Bool.and_self, ite_true] at h2
+    exact h2
+  · simp [ha]
+
+theorem inValidatedNvidiaEnvelope_subset (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : inValidatedNvidiaEnvelope kind w m2 addr = true) :
+    inValidatedNvidiaEnvelope kind w m1 addr = true := by
+  unfold inValidatedNvidiaEnvelope at h ⊢
+  cases hc : w.canCompact kind
+  · rfl
+  · simp only [hc, ite_true, Bool.or_eq_true] at h ⊢
+    rcases h with hu | hd
+    · exact Or.inl (isUniformActiveWord32_subset m1 m2 addr hsub hu)
+    · exact Or.inr (allDistinctActiveWords32_subset m1 m2 addr hsub hd)
+
+theorem inValidatedNvidiaEnvelope_congr_mask (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (heq : ∀ l : Fin 32, laneActive32 m1 l = laneActive32 m2 l) :
+    inValidatedNvidiaEnvelope kind w m1 addr = inValidatedNvidiaEnvelope kind w m2 addr := by
+  cases h1 : inValidatedNvidiaEnvelope kind w m1 addr
+  · cases h2 : inValidatedNvidiaEnvelope kind w m2 addr
+    · rfl
+    · exfalso
+      have := inValidatedNvidiaEnvelope_subset kind w m1 m2 addr (fun l hl => by rw [← heq l]; exact hl) h2
+      rw [h1] at this; cases this
+  · symm
+    exact inValidatedNvidiaEnvelope_subset kind w m2 m1 addr (fun l hl => by rw [heq l]; exact hl) h1
+
+theorem inValidatedNvidiaEnvelope_const (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (c : Nat) :
+    inValidatedNvidiaEnvelope kind w mask (fun _ => c) = true := by
+  unfold inValidatedNvidiaEnvelope isUniformActiveWord32
+  cases w.canCompact kind <;> simp
+
+theorem inValidatedNvidiaEnvelope_empty (kind : AccessKind) (w : AccessWidth)
+    (addr : Fin 32 → Nat) :
+    inValidatedNvidiaEnvelope kind w 0 addr = true := by
+  unfold inValidatedNvidiaEnvelope isUniformActiveWord32
+  cases w.canCompact kind <;> simp [laneActive32]
+
+theorem inValidatedNvidiaEnvelope_single_lane (kind : AccessKind) (w : AccessWidth)
+    (c : Fin 32) (addr : Fin 32 → Nat) :
+    inValidatedNvidiaEnvelope kind w (1 <<< c.val) addr = true := by
+  unfold inValidatedNvidiaEnvelope
+  cases w.canCompact kind
+  · rfl
+  · simp only [ite_true, Bool.or_eq_true]
+    left
+    unfold isUniformActiveWord32
+    simp only [List.all_eq_true, List.mem_finRange, forall_const]
+    intro l1 l2
+    by_cases ha : (laneActive32 (1 <<< c.val) l1 && laneActive32 (1 <<< c.val) l2) = true
+    · simp only [ha, ite_true, beq_iff_eq]
+      rw [Bool.and_eq_true] at ha
+      have hsingle : ∀ (c l : Fin 32), laneActive32 (1 <<< c.val) l = true → l = c := by decide
+      rw [hsingle c l1 ha.1, hsingle c l2 ha.2]
+    · simp [ha]
+
+theorem inValidatedNvidiaEnvelope_add_const_mul_128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (c : Nat) :
+    inValidatedNvidiaEnvelope kind w mask (fun l => addr l + 128 * c) =
+      inValidatedNvidiaEnvelope kind w mask addr := by
+  have hwEq : ∀ l1 l2 : Fin 32,
+      (wordAddr (addr l1 + 128 * c) 0 == wordAddr (addr l2 + 128 * c) 0) =
+      (wordAddr (addr l1) 0 == wordAddr (addr l2) 0) := by
+    intro l1 l2
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq, wordAddr, bankWidthBytes]
+    omega
+  have hwNe : ∀ l1 l2 : Fin 32,
+      (wordAddr (addr l1 + 128 * c) 0 != wordAddr (addr l2 + 128 * c) 0) =
+      (wordAddr (addr l1) 0 != wordAddr (addr l2) 0) := by
+    intro l1 l2
+    simp only [bne, hwEq l1 l2]
+  unfold inValidatedNvidiaEnvelope isUniformActiveWord32 allDistinctActiveWords32
+  simp only [hwEq, hwNe]
 
 /-- Under the full 32-lane mask (`0xFFFFFFFF`), every lane `l ∈ Fin 32` is active. -/
 theorem laneActive32_full (l : Fin 32) : laneActive32 fullWarpMask32 l = true := by
@@ -1048,10 +1185,10 @@ theorem maskedBankConflictFree_of_compacted (kind : AccessKind) (w : AccessWidth
     (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
     (h : CompactedBankConflictFree kind w m2 addr) :
     MaskedBankConflictFree kind w m1 addr := by
-  unfold CompactedBankConflictFree at h
+  rcases h with ⟨_, hbcf⟩
   unfold MaskedBankConflictFree
   have hm : MaskedBankConflictFreeC kind w (w.canCompact kind) m1 addr :=
-    maskedBankConflictFreeC_mono kind w (w.canCompact kind) m1 m2 addr hsub h
+    maskedBankConflictFreeC_mono kind w (w.canCompact kind) m1 m2 addr hsub hbcf
   unfold AccessWidth.loadCompacts
   cases hc : w.canCompact kind
   · rw [hc] at hm; simpa using hm
@@ -1059,6 +1196,13 @@ theorem maskedBankConflictFree_of_compacted (kind : AccessKind) (w : AccessWidth
     cases hq : allQuadsLe2 m1
     · simpa using maskedBankConflictFreeC_true_imp_false kind w m1 addr hm
     · simpa using hm
+
+theorem inValidatedNvidiaEnvelope_of_compacted (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : CompactedBankConflictFree kind w m2 addr) :
+    inValidatedNvidiaEnvelope kind w m1 addr = true :=
+  inValidatedNvidiaEnvelope_subset kind w m1 m2 addr hsub h.1
 
 /-- Mask congruence: masks with identical low-32 active bits have identical compaction state
     and identical bank-conflict freedom. -/
@@ -1322,7 +1466,10 @@ theorem compactedBankConflictFree_add_aligned128 (kind : AccessKind) (w : Access
       CompactedBankConflictFree kind w mask addr := by
   have h : base = 128 * (base / 128) := by omega
   rw [h]
-  exact maskedBankConflictFreeC_add_const_mul_128 kind w (w.canCompact kind) mask addr (base / 128)
+  unfold CompactedBankConflictFree
+  rw [inValidatedNvidiaEnvelope_add_const_mul_128]
+  exact and_congr_right fun _ =>
+    maskedBankConflictFreeC_add_const_mul_128 kind w (w.canCompact kind) mask addr (base / 128)
 
 /-- Shifting every lane's byte address by any 128-byte-aligned base (`base % 128 = 0`)
     preserves bank-conflict-freedom under any active-lane mask. -/
@@ -1864,7 +2011,34 @@ def fastMaskedBankStats (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     predicate mask is unknown and may dynamically trigger Hopper sparse-mask compaction). -/
 def fastCompactedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) : Bool :=
+  inValidatedNvidiaEnvelope kind w mask addr &&
   (fastMaskedBankStatsC kind w (w.canCompact kind) mask addr).1
+
+/-- Zero-`List` imperative equivalent of `inValidatedNvidiaEnvelope` for pre-evaluated 32-lane
+    byte-address arrays `addrs`. Returns `false` iff `(kind, w)` is a compactable wide load
+    (`.load .b64`/`.b128`) whose active lanes exhibit a partial intra-warp broadcast
+    (neither uniform broadcast nor pairwise word-distinct). -/
+def fastInValidatedNvidiaEnvelopeArr (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addrs : Array Nat) : Bool := Id.run do
+  if !w.canCompact kind then return true
+  let mut firstW? : Option Nat := none
+  let mut allSame := true
+  let mut hasDup := false
+  let mut seen : Array Nat := Array.mkEmpty 32
+  for lane in [0:32] do
+    if mask.testBit lane then
+      let a0 := if lane < addrs.size then addrs[lane]! else 0
+      let w0 := a0 >>> 2
+      match firstW? with
+      | none => firstW? := some w0
+      | some fw => if w0 != fw then allSame := false
+      if !hasDup then
+        for sw in seen do
+          if sw == w0 then
+            hasDup := true
+            break
+        seen := seen.push w0
+  return allSame || !hasDup
 
 /-- Zero-`List` imperative runtime equivalent of `fastMaskedBankStatsC` under explicit
     compaction flag `compacts` taking a pre-evaluated 32-lane byte-address array `addrs`. -/
@@ -2161,8 +2335,20 @@ theorem fastMaskedBankStats_bcf_iff (kind : AccessKind) (w : AccessWidth) (mask 
 theorem fastCompactedBankConflictFree_iff (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) :
     fastCompactedBankConflictFree kind w mask addr = true ↔
-      CompactedBankConflictFree kind w mask addr :=
-  fastMaskedBankStatsC_bcf_iff kind w (w.canCompact kind) mask addr
+      CompactedBankConflictFree kind w mask addr := by
+  unfold fastCompactedBankConflictFree CompactedBankConflictFree
+  rw [Bool.and_eq_true, fastMaskedBankStatsC_bcf_iff]
+
+/-- **RTX 3090 Paired-Broadcast Applicability Boundary Theorems:**
+    Both measured paired-broadcast wide-load counterexamples (`32*floor(l/2)` and `16*floor(l/2)`
+    under `ld.shared.b128`) are provably excluded from `inValidatedNvidiaEnvelope` and therefore
+    cannot satisfy `CompactedBankConflictFree`. -/
+theorem paired_broadcast_b128_excluded :
+    inValidatedNvidiaEnvelope .load .b128 fullWarpMask32 (fun l => 32 * (l.val / 2)) = false ∧
+    inValidatedNvidiaEnvelope .load .b128 fullWarpMask32 (fun l => 16 * (l.val / 2)) = false ∧
+    ¬ CompactedBankConflictFree .load .b128 fullWarpMask32 (fun l => 32 * (l.val / 2)) ∧
+    ¬ CompactedBankConflictFree .load .b128 fullWarpMask32 (fun l => 16 * (l.val / 2)) := by
+  decide
 
 /-- **Hopper (`sm_90a`) Sparse-Mask LSU Compaction Separation Theorem (Silicon-Validated on H100):**
     Demonstrates the non-monotonicity and load/store asymmetry of Hopper's warp-wide 4-lane-quad

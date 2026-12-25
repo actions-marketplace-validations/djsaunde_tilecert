@@ -701,14 +701,12 @@ def test_ptx_real_flashinfer_blackwell_kda_umma():
     assert k["umma_descs_checked"] == 20
     assert k["umma_descs_invalid"] == 0
     assert k["smem_sites_total"] == 127
-    # 111/127 sites are exhaustively modeled (15 non-affine loop sites with unproven trip bounds fail closed)
-    assert k["smem_sites_sliced"] == 111
-    # 99 exhaustively verified BCF + 11 ld.shared.v4.b32 under unresolved conditional branches flagged by
-    # conservative CompactedBankConflictFree + 1 uncompacted st.shared.b32 conflict = 111 sliced
-    assert k["smem_sites_verified_bcf"] == 99
-    assert k["smem_sites_bank_conflicts"] == 12
-    comp_sites = [s for s in k["smem_site_reports"] if s.get("compaction_triggered")]
-    assert len(comp_sites) == 11
+    # Cyclic reaching-definitions detects the post-use modulo-5 ring-buffer update on %r1829
+    # (`add.s32` + conditional reset to 0), soundly failing closed on the 125 loop-carried
+    # ring-buffer sites while exhaustively verifying the 2 non-loop-carried sites.
+    assert k["smem_sites_sliced"] == 2
+    assert k["smem_sites_verified_bcf"] == 2
+    assert k["smem_sites_bank_conflicts"] == 0
 
 
 def test_amdgpu_wave_specialization_exec_and_scc_probing(tmp_path: Path):

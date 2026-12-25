@@ -445,6 +445,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
   let mut errors : Array String := #[]
   let mut warnings : Array String := #[]
+  if k.hasParseError then
+    warnings := warnings.push "Unrecognized or malformed PTX statement encountered; failing closed (refusing clean certification)"
   for se in syncErrors do
     errors := errors.push se
   if !checkTmemCtaGroupConsistent ctaSummary then
@@ -830,6 +832,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       normPaths := normPaths.push expr
     let hasOpaqueSibling := normPaths.any (fun e => !e.onlyLK)
     let mut cleanCandidate? : Option PtxSiteResult := none
+    let mut siteOutsideEnvelope := false
+    let mut siteNonExhaustive := false
     for pi in [0:paths.size] do
       let exprRaw := paths[pi]!
       let exprNorm := normalizeRingStage exprRaw
@@ -859,6 +863,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let mut misaligned := false
       let mut writeRace := false
       let mut isLoopExhaustive := true
+      let mut outsideEnvelope := false
 
       if !hasExtraIv then
         let mut p1 :=
@@ -906,6 +911,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+              if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
+                outsideEnvelope := true
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
               if useCompacted && mw > 1 then
@@ -955,6 +962,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 if ab > 1 && !misaligned && (a % ab != 0) then
                   misaligned := true
             let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+            if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
+              outsideEnvelope := true
             if mw > worstWay then worstWay := mw
             if ex > worstExcess then worstExcess := ex
             if useCompacted && mw > 1 then
@@ -1013,6 +1022,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w wComp wMask wAddrs
+              if !fastInValidatedNvidiaEnvelopeArr kind w wMask wAddrs then
+                outsideEnvelope := true
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
               if wComp && mw > 1 then
@@ -1322,7 +1333,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         sites := sites.push siteRec
         cleanCandidate? := none
         break
-      else if !hasOpaqueSibling && !hasOpaqueWarp && isLoopExhaustive && cleanCandidate?.isNone then
+      else if outsideEnvelope then
+        siteOutsideEnvelope := true
+        warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean certification"
+        cleanCandidate? := none
+      else if !isLoopExhaustive then
+        siteNonExhaustive := true
+        cleanCandidate? := none
+      else if !k.hasParseError && !hasOpaqueSibling && !hasOpaqueWarp && !siteOutsideEnvelope && !siteNonExhaustive && cleanCandidate?.isNone then
         cleanCandidate? := some siteRec
     if !didSlice then
       if let some siteRec := cleanCandidate? then
@@ -1331,7 +1349,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         if activeLanes < 32 then maskedSites := maskedSites + 1
         sitesBcf := sitesBcf + 1
         sites := sites.push siteRec
-    if !didSlice && parametricSites.size < 64 then
+    if !didSlice && !k.hasParseError && !siteOutsideEnvelope && parametricSites.size < 64 then
       let multiPath := normPaths.size > 1
       for expr in normPaths do
         -- Hard O(1) DAG-blowup guard: real parametric stride/offset expressions have

@@ -443,12 +443,39 @@ theorem maskedBankConflictFree_iff_of_relEquiv (kind : AccessKind) (w : AccessWi
       · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
         exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb)
 
+/-- `NvidiaRelConflictEquiv` preserves `inValidatedNvidiaEnvelope` (since uniform/distinct
+    starting-word equality depends solely on `wordAddr (addr l) 0` for `w.wordsPerLane > 0`). -/
+theorem inValidatedNvidiaEnvelope_iff_of_relEquiv (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr₁ addr₂ : Fin 32 → Nat)
+    (hrel : NvidiaRelConflictEquiv w addr₁ addr₂) :
+    inValidatedNvidiaEnvelope kind w mask addr₁ = true ↔
+      inValidatedNvidiaEnvelope kind w mask addr₂ = true := by
+  rcases hrel with ⟨_, hword⟩
+  have h0lt : 0 < w.wordsPerLane := by cases w <;> decide
+  let j0 : Fin w.wordsPerLane := ⟨0, h0lt⟩
+  have hwEq : ∀ l1 l2 : Fin 32,
+      (wordAddr (addr₁ l1) 0 == wordAddr (addr₁ l2) 0) =
+      (wordAddr (addr₂ l1) 0 == wordAddr (addr₂ l2) 0) := by
+    intro l1 l2
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq]
+    exact hword l1 l2 j0 j0
+  have hwNe : ∀ l1 l2 : Fin 32,
+      (wordAddr (addr₁ l1) 0 != wordAddr (addr₁ l2) 0) =
+      (wordAddr (addr₂ l1) 0 != wordAddr (addr₂ l2) 0) := by
+    intro l1 l2
+    simp only [bne, hwEq l1 l2]
+  unfold inValidatedNvidiaEnvelope isUniformActiveWord32 allDistinctActiveWords32
+  simp only [hwEq, hwNe]
+
 /-- **Unified Abstraction-Preservation Theorem (NVIDIA Compacted):**
     `NvidiaRelConflictEquiv` likewise preserves conservative `CompactedBankConflictFree`. -/
 theorem compactedBankConflictFree_iff_of_relEquiv (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr₁ addr₂ : Fin 32 → Nat)
     (hrel : NvidiaRelConflictEquiv w addr₁ addr₂) :
     CompactedBankConflictFree kind w mask addr₁ ↔ CompactedBankConflictFree kind w mask addr₂ := by
+  unfold CompactedBankConflictFree
+  apply and_congr (inValidatedNvidiaEnvelope_iff_of_relEquiv kind w mask addr₁ addr₂ hrel)
   rcases hrel with ⟨hbank, hword⟩
   cases kind with
   | load | store =>
@@ -519,6 +546,31 @@ theorem compactedBankConflictFree_add_mod32_singleWord_aligned4 (kind : AccessKi
     CompactedBankConflictFree kind w mask (fun l => (addr l + shift) % 2 ^ 32) ↔
       CompactedBankConflictFree kind w mask addr := by
   apply compactedBankConflictFree_iff_of_relEquiv
+  refine ⟨?_, ?_⟩
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold bankOf wordAddr numBanks bankWidthBytes; omega
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold wordAddr bankWidthBytes; omega
+
+theorem inValidatedNvidiaEnvelope_add_wordAligned (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat) (halign : shift % 4 = 0) :
+    inValidatedNvidiaEnvelope kind w mask (fun l => addr l + shift) = true ↔
+      inValidatedNvidiaEnvelope kind w mask addr = true :=
+  inValidatedNvidiaEnvelope_iff_of_relEquiv kind w mask _ _
+    (nvidiaRelConflictEquiv_add_wordAligned w addr shift halign)
+
+theorem inValidatedNvidiaEnvelope_add_mod32_singleWord_aligned4 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat)
+    (hw : w.wordsPerLane = 1) (halign : shift % 4 = 0) (hlt : ∀ l, addr l < 2 ^ 32) :
+    inValidatedNvidiaEnvelope kind w mask (fun l => (addr l + shift) % 2 ^ 32) = true ↔
+      inValidatedNvidiaEnvelope kind w mask addr = true := by
+  apply inValidatedNvidiaEnvelope_iff_of_relEquiv
   refine ⟨?_, ?_⟩
   · intro l1 l2 j1 j2
     have hj1 : j1.val = 0 := by have := j1.isLt; omega
@@ -967,6 +1019,17 @@ theorem maskedBankConflictFree_of_isAtMostOneLane32 (kind : AccessKind) (w : Acc
   rcases h with hz | ⟨c, hc⟩
   · rw [hz]; exact maskedBankConflictFree_empty kind w addr
   · rw [hc]; exact maskedBankConflictFree_single_lane kind w c addr
+
+theorem inValidatedNvidiaEnvelope_of_isAtMostOneLane32 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (h : isAtMostOneLane32 mask = true) :
+    inValidatedNvidiaEnvelope kind w mask addr = true := by
+  rw [← inValidatedNvidiaEnvelope_congr_mask kind w (mask &&& fullWarpMask32) mask addr
+        (laneActive32_and_full mask)]
+  unfold isAtMostOneLane32 at h
+  simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true, List.mem_finRange, true_and] at h
+  rcases h with hz | ⟨c, hc⟩
+  · rw [hz]; exact inValidatedNvidiaEnvelope_empty kind w addr
+  · rw [hc]; exact inValidatedNvidiaEnvelope_single_lane kind w c addr
 
 /-- Fast `O(64)` check that a 64-bit `EXEC` mask activates at most one wavefront lane. -/
 def isAtMostOneLane64 (mask : Nat) : Bool :=
@@ -2015,14 +2078,18 @@ def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
   | some absMask =>
       if isAtMostOneLane32 absMask then true
       else match absAddr with
-        | .exact va => (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1
+        | .exact va =>
+            inValidatedNvidiaEnvelope kind w absMask (ptxSiteAddrFn va off) &&
+            (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1
         | .shifted va =>
+            inValidatedNvidiaEnvelope kind w absMask (ptxSiteAddrFn va off) &&
             (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
             (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
         | .aligned k va =>
             if isConstLaneVec va then kind != .atomic
             else
               decide (2 ≤ k ∧ k ≤ 32) &&
+              inValidatedNvidiaEnvelope kind w absMask (ptxSiteAddrFn va off) &&
               (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
               (decide (w.wordsPerLane = 1) ||
                 (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ k)))
@@ -2056,7 +2123,9 @@ def checkPtxAstBcf : AbsPtxState → List PtxInstr → Bool
 
 private def ptxSiteGoal (kind : AccessKind) (w : AccessWidth) (off : Int)
     (dynMask : Nat) : Option LaneVec32 → Prop
-  | some v => MaskedBankConflictFree kind w dynMask (ptxSiteAddrFn v off)
+  | some v =>
+      inValidatedNvidiaEnvelope kind w dynMask (ptxSiteAddrFn v off) = true ∧
+      MaskedBankConflictFree kind w dynMask (ptxSiteAddrFn v off)
   | none => True
 
 theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
@@ -2074,9 +2143,11 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
       cases absMask? with
       | some absMask =>
           dsimp only at hhere ⊢
+          rw [inValidatedNvidiaEnvelope_congr_mask kind w dynMask absMask _ (hmaskExact absMask rfl)]
           rw [maskedBankConflictFree_congr_mask kind w dynMask absMask _ (hmaskExact absMask rfl)]
           by_cases hone : isAtMostOneLane32 absMask = true
-          · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w _ _ hone
+          · exact ⟨inValidatedNvidiaEnvelope_of_isAtMostOneLane32 kind w _ _ hone,
+                   maskedBankConflictFree_of_isAtMostOneLane32 kind w _ _ hone⟩
           · simp only [hone, Bool.false_eq_true, ite_false] at hhere
             cases absAddr with
             | top => cases hhere
@@ -2090,19 +2161,28 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                 have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => u) off ⟨0, by decide⟩ := by
                   funext l; simp [ptxSiteAddrFn, hu l]
                 rw [hfun]
-                exact maskedBankConflictFreeC_const kind w _ hkind absMask _
+                exact ⟨inValidatedNvidiaEnvelope_const kind w absMask _,
+                       maskedBankConflictFreeC_const kind w _ hkind absMask _⟩
             | exact va =>
                 rw [funext hop]
-                exact (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere
-            | shifted va =>
                 rw [Bool.and_eq_true] at hhere
-                have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere.1
+                exact ⟨hhere.1, (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere.2⟩
+            | shifted va =>
+                simp only [Bool.and_eq_true] at hhere
+                rcases hhere with ⟨⟨henv, hbcfB⟩, hltB⟩
+                have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hbcfB
                 have hlt : ∀ l, ptxSiteAddrFn va off l < 2 ^ 31 := by
-                  have h' := hhere.2
-                  simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at h'
-                  exact h'
+                  simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at hltB
+                  exact hltB
                 rw [funext hop]
-                exact (maskedBankConflictFree_ptxSite_shifted kind w _ va off base h128 hbase hlt).mpr hbcf
+                have hfun : ptxSiteAddrFn (fun l => va l + base) off = fun l => ptxSiteAddrFn va off l + base.toNat := by
+                  funext l
+                  rw [ptxSiteAddrFn_add_shift]
+                  exact Nat.mod_eq_of_lt (by have := hlt l; omega)
+                have h4 : base.toNat % 4 = 0 := by omega
+                refine ⟨?_, (maskedBankConflictFree_ptxSite_shifted kind w _ va off base h128 hbase hlt).mpr hbcf⟩
+                rw [hfun]
+                exact (inValidatedNvidiaEnvelope_add_wordAligned kind w _ _ base.toNat h4).mpr henv
             | aligned k va =>
                 rcases hop with ⟨hk32, u, huAl, hu⟩
                 by_cases hc : isConstLaneVec va = true
@@ -2115,16 +2195,19 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                   have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => c + u) off ⟨0, by decide⟩ := by
                     funext l; simp [ptxSiteAddrFn, hu l, hca l]
                   rw [hfun]
-                  exact maskedBankConflictFreeC_const kind w _ hkind absMask _
+                  exact ⟨inValidatedNvidiaEnvelope_const kind w absMask _,
+                         maskedBankConflictFreeC_const kind w _ hkind absMask _⟩
                 · simp only [hc, Bool.false_eq_true, ite_false, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hhere
-                  rcases hhere with ⟨⟨⟨hk2, _⟩, hbcfB⟩, hw1 | hltK⟩
+                  rcases hhere with ⟨⟨⟨⟨hk2, _⟩, henv⟩, hbcfB⟩, hw1 | hltK⟩
                   · have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hbcfB
                     have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
                     have hfun : ptxSiteAddrFn d off = fun l => (ptxSiteAddrFn va off l + u.toNat) % 2 ^ 32 := by
                       funext l; rw [funext hu]; exact ptxSiteAddrFn_add_shift va u off l
                     rw [hfun]
-                    exact (maskedBankConflictFree_add_mod32_singleWord_aligned4 kind w _ _ u.toNat hw1 hu4
-                      (ptxSiteAddrFn_lt_2pow32 va off)).mpr hbcf
+                    exact ⟨(inValidatedNvidiaEnvelope_add_mod32_singleWord_aligned4 kind w _ _ u.toNat hw1 hu4
+                            (ptxSiteAddrFn_lt_2pow32 va off)).mpr henv,
+                           (maskedBankConflictFree_add_mod32_singleWord_aligned4 kind w _ _ u.toNat hw1 hu4
+                            (ptxSiteAddrFn_lt_2pow32 va off)).mpr hbcf⟩
                   · have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hbcfB
                     have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
                     simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at hltK
@@ -2134,10 +2217,15 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                       exact Nat.mod_eq_of_lt (by
                         have := aligned_add_lt_2pow32 u.toNat_lt huAl hk32 (hltK l); omega)
                     rw [hfun]
-                    exact (maskedBankConflictFree_add_wordAligned kind w _ _ u.toNat hu4).mpr hbcf
+                    exact ⟨(inValidatedNvidiaEnvelope_add_wordAligned kind w _ _ u.toNat hu4).mpr henv,
+                           (maskedBankConflictFree_add_wordAligned kind w _ _ u.toNat hu4).mpr hbcf⟩
       | none =>
           dsimp only at hhere
-          apply maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _ (fun l _ => laneActive32_full l)
+          have hsub : ∀ l : Fin 32, laneActive32 dynMask l = true → laneActive32 fullWarpMask32 l = true :=
+            fun l _ => laneActive32_full l
+          suffices hc : CompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn d off) by
+            exact ⟨inValidatedNvidiaEnvelope_of_compacted kind w dynMask fullWarpMask32 _ hsub hc,
+                   maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _ hsub hc⟩
           cases absAddr with
           | top => cases hhere
           | uniform =>
@@ -2150,7 +2238,8 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
               have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => u) off ⟨0, by decide⟩ := by
                 funext l; simp [ptxSiteAddrFn, hu l]
               rw [hfun]
-              exact maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _
+              exact ⟨inValidatedNvidiaEnvelope_const kind w fullWarpMask32 _,
+                     maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _⟩
           | exact va =>
               rw [funext hop]
               exact (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hhere
@@ -2175,7 +2264,8 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                 have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => c + u) off ⟨0, by decide⟩ := by
                   funext l; simp [ptxSiteAddrFn, hu l, hca l]
                 rw [hfun]
-                exact maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _
+                exact ⟨inValidatedNvidiaEnvelope_const kind w fullWarpMask32 _,
+                       maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _⟩
               · simp only [hc, Bool.false_eq_true, ite_false, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hhere
                 rcases hhere with ⟨⟨⟨hk2, _⟩, hbcfB⟩, hw1 | hltK⟩
                 · have hbcf := (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hbcfB
