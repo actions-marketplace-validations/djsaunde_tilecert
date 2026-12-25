@@ -872,7 +872,7 @@ inductive GenericSpace where
 def cpAsyncAccessInfo (op : String) (srcs : Array String) : (Nat × AccessWidth) :=
   let fallback := if op.startsWith "cp.async.cg.shared" then 16 else 4
   let sz := match srcs[2]? with
-    | some tok => (parseNatHexDec? tok).getD fallback
+    | some tok => (parsePtxNat? tok).getD fallback
     | none     => fallback
   if sz == 16 then (16, .b128)
   else if sz == 8 then (8, .b64)

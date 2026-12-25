@@ -2129,28 +2129,29 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
   let step := max 1 alignStep
   let baseMod := if evalAt1?.isSome then 128 else match arch with | .cdna3 => 128 | .cdna4 => 256
   let modulus := if effPeriod > baseMod then effPeriod else baseMod
+  let gStep := max 1 (Nat.gcd modulus step)
   if (mask &&& (mask - 1)) == 0 then
-    let allGood := (List.range (modulus / step)).map (· * step)
+    let allGood := (List.range (modulus / gStep)).map (· * gStep)
     return {
       paramName := pname, modulus := modulus, alignStep := step,
       verdict := .alwaysBcf,
-      precondition := summarizeResiduePrecondition pname modulus step allGood [],
+      precondition := summarizeResiduePrecondition pname modulus gStep allGood [],
       goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none,
       allGoodBankDistinct := true
     }
   let effP :=
-    if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ step && modulus % effPeriod == 0 && effPeriod % step == 0 then
+    if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ gStep && modulus % effPeriod == 0 && effPeriod % gStep == 0 then
       effPeriod
     else modulus
-  let nSteps := max 1 (effP / step)
+  let nSteps := max 1 (effP / gStep)
   let mut goodA : Array Nat := #[]
   let mut badA : Array Nat := #[]
   let mut worstWay : Nat := 1
   let mut worstWit : Option Nat := none
   let mut allGoodDistinct : Bool := true
   for i in [0:nSteps] do
-    let r := i * step
-    let pRep := r + modulus
+    let r := (i * step) % effP
+    let pRep := if step ∣ effP then r + modulus else (i + 1) * step
     let addrs := evalActiveLanes64 mask (evalAt pRep)
     let (ok, mw, noBcastOk) :=
       match evalAt1? with
@@ -2180,7 +2181,7 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
     if bad.isEmpty then .alwaysBcf
     else if good.isEmpty then .alwaysConflict
     else .conditionalBcf
-  let pre := summarizeResiduePrecondition pname modulus step good bad
+  let pre := summarizeResiduePrecondition pname modulus gStep good bad
   return {
     paramName := pname, modulus := modulus, alignStep := step,
     verdict := verdict, precondition := pre,
@@ -2199,20 +2200,21 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
     (forceCompact : Bool := false) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
   let modulus := if effPeriod > 128 then effPeriod else 128
+  let gStep := max 1 (Nat.gcd modulus step)
   if (mask &&& (mask - 1)) == 0 then
-    let allGood := (List.range (modulus / step)).map (· * step)
+    let allGood := (List.range (modulus / gStep)).map (· * gStep)
     return {
       paramName := pname, modulus := modulus, alignStep := step,
       verdict := .alwaysBcf,
-      precondition := summarizeResiduePrecondition pname modulus step allGood [],
+      precondition := summarizeResiduePrecondition pname modulus gStep allGood [],
       goodResidues := allGood, badResidues := [], worstWay := 1, worstWitness := none,
       allGoodBankDistinct := true
     }
   let effP :=
-    if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ step && modulus % effPeriod == 0 && effPeriod % step == 0 then
+    if effPeriod > 0 && effPeriod < modulus && effPeriod ≥ gStep && modulus % effPeriod == 0 && effPeriod % gStep == 0 then
       effPeriod
     else modulus
-  let rawSteps := max 1 (effP / step)
+  let rawSteps := max 1 (effP / gStep)
   let nSteps := min rawSteps (max 1 maxSamples)
   let nk := if nSteps > 32 then min 2 (max 1 kIters) else max 1 kIters
   let compacts := forceCompact || w.loadCompacts kind mask
@@ -2223,8 +2225,8 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
   let mut allGoodDistinct : Bool := true
   let mut outsideEnv : Bool := false
   for i in [0:nSteps] do
-    let r := i * step
-    let pRep := r + modulus
+    let r := (i * step) % effP
+    let pRep := if step ∣ effP then r + modulus else (i + 1) * step
     let mut allOk := true
     let mut allNoBcast := true
     let mut maxW : Nat := 1
@@ -2254,7 +2256,7 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
     if bad.isEmpty then .alwaysBcf
     else if good.isEmpty then .alwaysConflict
     else .conditionalBcf
-  let pre := summarizeResiduePrecondition pname modulus step good bad
+  let pre := summarizeResiduePrecondition pname modulus gStep good bad
   return {
     paramName := pname, modulus := modulus, alignStep := step,
     verdict := verdict, precondition := pre,

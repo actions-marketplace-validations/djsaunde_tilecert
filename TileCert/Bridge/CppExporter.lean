@@ -89,13 +89,14 @@ private def emitSwizzleAbsExpr (s : Int) : String :=
 
 /-- Build the serialized certificate string embedded as `<Name>_certificate`. -/
 def formatCertificateString (name : String) (L : SwizzledLayout) (cert : ExportCert) : String :=
+  let bcfStr := if cert.accessWidth == "static" then "unchecked" else boolStr cert.bankConflictFree
   "TileCert-v1" ++
   "|name=" ++ name ++
   "|arch=" ++ cert.arch ++
   "|swizzle=Swizzle<" ++ toString L.swizzle.B ++ "," ++ toString L.swizzle.M ++ "," ++ toString L.swizzle.S ++ ">" ++
   "|offset=" ++ toString L.offset ++
   "|swizzleValid=" ++ boolStr cert.swizzleValid ++
-  "|bankConflictFree=" ++ boolStr cert.bankConflictFree ++
+  "|bankConflictFree=" ++ bcfStr ++
   "|accessWidth=" ++ cert.accessWidth ++
   "|tmaMode=" ++ cert.tmaMode ++
   "|maxAlignmentBytes=" ++ toString cert.maxAlignmentBytes

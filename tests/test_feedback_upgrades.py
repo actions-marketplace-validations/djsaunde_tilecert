@@ -2487,6 +2487,70 @@ ret;
     r_eb0 = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "0")
     assert r_eb0.returncode == 2
 
+    # 7. atom.shared.cas.b128 decodes as 16 bytes (b128), not 4 bytes (b32)
+    cas128 = tmp_path / "cas128.ptx"
+    cas128.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cas128() .reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<16>;
+.reg .pred %p<4>;
+.reg .b128 %q<3>;
+mov.u32 %r1, %laneid;
+mov.u32 %r10, buf;
+mov.b128 %q1, {%r1,%r1,%r1,%r1};
+shl.b32 %r5, %r1, 4;
+add.u32 %r9, %r10, %r5;
+setp.lt.u32 %p1, %r1, 8;
+@%p1 atom.shared.cas.b128 %q0, [%r9], %q1, %q1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    k_cas = json.loads(_run_lean("audit-ptx", "--arch", "sm_90a", "--json", str(cas128)).stdout)["kernels"][0]
+    assert k_cas["smem_site_reports"][0]["access_bytes"] == 16
+
+    # 8. cp.async octal size 020 (= 16 bytes, b128) matches decimal 16
+    octcopy = tmp_path / "octcopy.ptx"
+    octcopy.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry octcopy(.param .u64 .ptr .global .align 16 ptr) .reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<16>;
+.reg .b64 %rd;
+mov.u32 %r1, %laneid;
+mov.u32 %r10, buf;
+ld.param.u64 %rd, [ptr];
+shl.b32 %r5, %r1, 4;
+add.u32 %r9, %r10, %r5;
+cp.async.ca.shared.global [%r9], [%rd], 020;
+cp.async.wait_all;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    k_oct = json.loads(_run_lean("audit-ptx", "--arch", "sm_90a", "--json", str(octcopy)).stdout)["kernels"][0]
+    assert k_oct["smem_site_reports"][0]["access_bytes"] == 16
+    assert k_oct["conflict_free"] is True
+
+    # 9. --align 129 (coprime to modulus 128) visits full cyclic subgroup -> CONDITIONAL_BCF
+    r_odd = _run_lean("check-parametric", "--arch", "sm90", "--width", "b32", "--stride-param", "p", "--elem-bytes", "4", "--align", "129", "--json")
+    assert r_odd.returncode == 0
+    d_odd = json.loads(r_odd.stdout)
+    assert d_odd["verdict"] == "CONDITIONAL_BCF" and len(d_odd["good_residues"]) == 64
+
+    # 10. export without --width reports bankConflictFree=unchecked (not true)
+    r_exp = _run_lean("export", "--layout", "cute.make_layout((32, 2), stride=(128, 4))", "--name", "Example")
+    assert r_exp.returncode == 0 and "bankConflictFree=unchecked|accessWidth=static" in r_exp.stdout
+
 
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
