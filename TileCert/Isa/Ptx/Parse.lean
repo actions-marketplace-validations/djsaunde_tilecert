@@ -163,7 +163,8 @@ def ptxTypeBytes (t : String) : Nat :=
 def ptxAccessBytes (op : String) : Nat :=
   if hasSub op "ldmatrix" || hasSub op "stmatrix" then 16
   else if op.startsWith "atom." || op.startsWith "red." then
-    if hasSub op ".b64" || hasSub op ".u64" || hasSub op ".s64" || hasSub op ".f64" then 8
+    if hasSub op ".b128" then 16
+    else if hasSub op ".b64" || hasSub op ".u64" || hasSub op ".s64" || hasSub op ".f64" then 8
     else if hasSub op ".f16x2" || hasSub op ".bf16x2" then 4
     else if hasSub op ".b16" || hasSub op ".u16" || hasSub op ".s16" || hasSub op ".f16" || hasSub op ".bf16" then 2
     else 4

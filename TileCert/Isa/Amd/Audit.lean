@@ -1987,12 +1987,26 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     else ovWarns := ovWarns.push msg
   let staticInfo := precomputeAmdKernelStaticInfo metaInfo lines fileTable
   let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo staticInfo constArgs alignedArgs 0
+  let wfSize : Nat := max 1 metaInfo.wavefrontSize
+  let totalDeclaredWaves? : Option Nat :=
+    metaInfo.maxFlatWorkgroupSize.map fun wg => max 1 ((wg + wfSize - 1) / wfSize)
   let maxWaves : Nat :=
-    match metaInfo.maxFlatWorkgroupSize with
-    | some wg =>
-        let wf := max 1 metaInfo.wavefrontSize
-        min 8 (max 1 ((wg + wf - 1) / wf))
+    match totalDeclaredWaves? with
+    | some nw => min 8 nw
     | none => 8
+  let waveCovComplete : Bool :=
+    match totalDeclaredWaves? with
+    | some nw => nw ≤ maxWaves
+    | none => false
+  let probedBases : List Nat := (List.range maxWaves).map (· * wfSize)
+  let waveAssumptions : Array String :=
+    if res0Raw.ldsSitesTotal == 0 then #[]
+    else
+      match totalDeclaredWaves? with
+      | some nw =>
+          if nw ≤ maxWaves then #[s!"v1=v2=0 (1D work-item probe across {nw} wave(s))"]
+          else #[s!"workgroup_waves <= {maxWaves} of {nw} (local wave-base probe; v1=v2=0)"]
+      | none => #[s!"workgroup_waves <= {maxWaves} (local wave-base probe [0..{(maxWaves - 1) * wfSize}]; v1=v2=0)"]
   let mut cachedW1? : Option AmdKernelResult := none
   let mut loopWarFindings : Array LoopWarFinding := #[]
   if maxWaves > 1 && hasAmdLoopWarCandidate metaInfo lines instrs loopInfo then
@@ -2016,15 +2030,12 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     verifiedAddrIr := ovAddrIr,
     addrIrCertStatus := ovRes.addrIrCertStatus,
     loopWarFindings := loopWarFindings,
+    assumptions := res0Raw.assumptions ++ waveAssumptions,
+    probedWaveBases := if maxWaves ≤ 1 then [0] else probedBases,
+    waveCoverageComplete := waveCovComplete,
     errors := res0Raw.errors ++ ovErrors ++ lwErrors,
     warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }
-  let mut deadCount := 0
-  for s in res0.sites do
-    if s.activeLanes == 0 then deadCount := deadCount + 1
-  let hasDeadSite := deadCount > 0
-  -- Count static LDS sites in `instrs`: if every LDS site is already sliced and live on wave 0,
-  -- wave-specialization probing cannot discover any new site or revive any dead site.
   let mut staticLdsSites := 0
   for ins in instrs do
     match ins with
@@ -2033,11 +2044,12 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     | .bufferLoadLds =>
         staticLdsSites := staticLdsSites + 1
     | _ => pure ()
-  if maxWaves ≤ 1 || (!sawWaveSkip && !hasDeadSite) || (!hasDeadSite && res0.ldsSitesTotal ≥ staticLdsSites) then
+  let _ := sawWaveSkip
+  if maxWaves ≤ 1 || staticLdsSites == 0 then
     return res0
-  -- Wave-specialization probing: re-simulate consumer wavefronts `waveIdx = 1..(maxWaves-1)` so blocks
-  -- guarded by `v0 >= 64` / `wave_id >= 1` (`s_and_saveexec_b64` + `s_cbranch_execz` or
-  -- `s_cmp_ge_u32` + `s_cbranch_scc0`) are verified on their live wavefronts instead of dead wave 0.
+  -- Multi-wavefront probing across `waveIdx = 1..(maxWaves-1)`: checks BOTH wave-specialized
+  -- blocks (`v0 >= 64` dead on wave 0) AND sites live on wave 0 whose addresses depend on higher
+  -- `v0` bits (e.g., `(x << 2) << (x >> 6)` clean on wave 0 but conflicting on wave 1).
   let mut siteMap : Std.HashMap (Nat × Nat) AmdSiteResult := {}
   let mut siteKeys : Array (Nat × Nat) := #[]
   for s in res0.sites do
@@ -2050,7 +2062,6 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
   let mut extraDirectTotal : Nat := 0
   let mut extraDirectSliced : Nat := 0
   for wi in [1:maxWaves] do
-    if deadCount == 0 && res0.ldsSitesTotal + extraTotal ≥ staticLdsSites then break
     let rw : AmdKernelResult :=
       if wi == 1 then
         match cachedW1? with
@@ -2077,13 +2088,23 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
             extraErrors := extraErrors.push s!"Misaligned LDS `{s.opcode}` at pc={s.pc} (offset={s.offset}, wave={wi})"
       | some prev =>
           if prev.activeLanes == 0 then
-            deadCount := deadCount - 1
             siteMap := siteMap.insert key s
             if !s.bankConflictFree then
               let kindLbl := match s.kind with | .store => "store" | .load => "load" | .atomic => "atomic"
               extraErrors := extraErrors.push s!"LDS {s.maxWay}-way {kindLbl} bank conflict on {amdArchStr arch} at pc={s.pc} `{s.opcode}` ({amdWidthStr s.width}, wave={wi})"
             if !s.aligned then
               extraErrors := extraErrors.push s!"Misaligned LDS `{s.opcode}` at pc={s.pc} (offset={s.offset}, wave={wi})"
+          else
+            let worseConf := (!s.bankConflictFree && prev.bankConflictFree) || (s.maxWay > prev.maxWay)
+            let worseAlign := !s.aligned && prev.aligned
+            let worseRace := s.writeCollision && !prev.writeCollision
+            if worseConf || worseAlign || worseRace then
+              siteMap := siteMap.insert key s
+              if prev.bankConflictFree && !s.bankConflictFree then
+                let kindLbl := match s.kind with | .store => "store" | .load => "load" | .atomic => "atomic"
+                extraErrors := extraErrors.push s!"LDS {s.maxWay}-way {kindLbl} bank conflict on {amdArchStr arch} at pc={s.pc} `{s.opcode}` ({amdWidthStr s.width}, wave={wi})"
+              if prev.aligned && !s.aligned then
+                extraErrors := extraErrors.push s!"Misaligned LDS `{s.opcode}` at pc={s.pc} (offset={s.offset}, wave={wi})"
   let mergedSites : Array AmdSiteResult :=
     (siteKeys.filterMap (fun k => siteMap[k]?)).qsort (fun a b => a.pc < b.pc || (a.pc == b.pc && a.offset < b.offset))
   let mut bcf := 0
@@ -2107,6 +2128,7 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     ldsSitesMisaligned := mis,
     maskedSites := masked,
     sites := mergedSites,
+    certAstEligible := (conf == 0) && res0.certAstEligible,
     errors := res0.errors ++ extraErrors,
     directLdsSitesTotal := res0.directLdsSitesTotal + extraDirectTotal,
     directLdsSitesSliced := res0.directLdsSitesSliced + extraDirectSliced

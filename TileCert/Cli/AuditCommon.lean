@@ -225,6 +225,7 @@ structure AuditOpts where
   checkOverflow  : Bool := true
   lint           : Bool := false
   strictMode     : Bool := false
+  failOnConflict : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
   sarifOut       : Option String := none
@@ -257,6 +258,7 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
     | "--lint" :: tl => o := { o with lint := true }; rest := tl
     | "--no-lint" :: tl => o := { o with lint := false }; rest := tl
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
+    | "--fail-on-conflict" :: tl => o := { o with failOnConflict := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl
     | "--sarif-out" :: v :: tl => o := { o with sarifOut := some v }; rest := tl

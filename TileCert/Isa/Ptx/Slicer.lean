@@ -21,6 +21,98 @@ def parsePtxRegTuple? (tok : String) : Option (Array String) :=
     if elems.isEmpty then none else some elems
   else none
 
+/-- Parse `ld.param` opcode into `(vecLen, elemBytes, typeTag)` for exact offset & width disambiguation.
+    Returns `none` for unrecognized/unsupported qualifiers so callers fail closed. -/
+def parsePtxParamLoadInfo? (dop : String) : Option (Nat × Nat × String) :=
+  let parts := dop.splitOn "."
+  let vecLen? : Option Nat :=
+    if parts.contains "v2" then some 2
+    else if parts.contains "v4" then some 4
+    else if parts.any (fun p => p.startsWith "v" && p.length ≥ 2 && (p.drop 1).all Char.isDigit) then none
+    else some 1
+  match vecLen?, parts.getLast? with
+  | some vLen, some ty =>
+      let info? : Option (Nat × String) :=
+        match ty with
+        | "u8" | "b8" => some (1, "u8")
+        | "s8" => some (1, "s8")
+        | "u16" | "b16" => some (2, "u16")
+        | "s16" => some (2, "s16")
+        | "u32" | "b32" | "s32" => some (4, "u32")
+        | "u64" | "b64" | "s64" => some (8, "u64")
+        | "f16" | "bf16" => some (2, ty)
+        | "f16x2" | "bf16x2" | "f32" => some (4, ty)
+        | "f64" => some (8, ty)
+        | "b128" => some (16, ty)
+        | _ => none
+      info?.map fun (eb, tag) => (vLen, eb, tag)
+  | _, _ => none
+
+/-- Narrow a constant `--assume` value according to the `ld.param` element type. -/
+def narrowParamConst (tyTag : String) (val : Nat) : Nat :=
+  match tyTag with
+  | "u8" => val &&& 0xFF
+  | "s8" =>
+      let b := val &&& 0xFF
+      if b ≥ 128 then (0x100000000 - (256 - b)) % 0x100000000 else b
+  | "u16" => val &&& 0xFFFF
+  | "s16" =>
+      let h := val &&& 0xFFFF
+      if h ≥ 32768 then (0x100000000 - (65536 - h)) % 0x100000000 else h
+  | _ => val % 0x100000000
+
+/-- Collect all distinct non-register base parameter symbols referenced by `ld.param` in `k`. -/
+def kernelParamBaseNames (k : ParsedPtxKernel) : Array String := Id.run do
+  let mut out : Array String := #[]
+  for ins in k.insts do
+    if !ins.isLabel && ins.opcode.startsWith "ld.param" && ins.srcs.size > 0 then
+      let (pname, _) := parseAddrBracket ins.srcs[0]!
+      if !pname.isEmpty && !pname.startsWith "%" && !out.contains pname then
+        out := out.push pname
+  return out
+
+/-- Exact parameter matching for `--assume` / `--align-arg`:
+    1. Exact match on `fullPname` (`pname` when `effOff == 0`, or `pname+effOff` when `effOff > 0`).
+    2. When `effOff == 0` and `nm` does not shadow an exact parameter name in `allParams`,
+       allow a unique mangled suffix match (`pname.endsWith ("_" ++ nm)`).
+    Never performs arbitrary substring matching (`ab` cannot match `abc`) and never
+    matches a nonzero byte offset `pname+4` against bare `pname`. -/
+def matchPtxParamArg (allParams : Array String) (fullPname pname : String) (effOff : Int) (nm : String) : Bool :=
+  if nm == fullPname then true
+  else if effOff == 0 && !nm.isEmpty && !allParams.contains nm && pname.endsWith ("_" ++ nm) then
+    let suffixHits := allParams.foldl (fun acc p => if p.endsWith ("_" ++ nm) then acc + 1 else acc) 0
+    suffixHits ≤ 1
+  else false
+
+/-- Resolve a `ld.param` instruction for `targetReg?` into `(pname, effOff, fullPname, tyTag)`.
+    Returns `none` for indirect pointer loads, unrecognized qualifiers, or vector tuple mismatches. -/
+def resolvePtxParamLoad? (d : RawPtxInst) (targetReg? : Option String) :
+    Option (String × Int × String × String) :=
+  if d.srcs.size == 0 then none
+  else
+    let (pname, poff) := parseAddrBracket d.srcs[0]!
+    if pname.isEmpty || pname.startsWith "%" then none
+    else
+      match parsePtxParamLoadInfo? d.opcode with
+      | none => none
+      | some (vecLen, elemBytes, tyTag) =>
+          let dstTuple? := d.dst.bind parsePtxRegTuple?
+          let effOff? : Option Int :=
+            if vecLen > 1 || dstTuple?.isSome then
+              match dstTuple?, targetReg? with
+              | some dstElems, some targetReg =>
+                  if dstElems.size == vecLen then
+                    (findStrIdx dstElems targetReg).map (fun idx => poff + Int.ofNat (idx * elemBytes))
+                  else none
+              | _, _ => none
+            else some poff
+          effOff?.map fun effOff =>
+            let fullPname :=
+              if effOff == 0 then pname
+              else if effOff > 0 then s!"{pname}+{effOff}"
+              else s!"{pname}{effOff}"
+            (pname, effOff, fullPname, tyTag)
+
 def ptxSpecialAliases (tok : String) : List String :=
   match tok with
   | "%ntid.x"   => ["%ntid.x", "ntid.x", "blockDim.x"]
@@ -242,10 +334,110 @@ def symHasPhi : SymPtxExpr → Bool
   | .prmt a b s => symHasPhi a || symHasPhi b || symHasPhi s
   | .shfl _ a _ _ => symHasPhi a
 
+/-- Sound static taint scan identifying any `.shared` symbol whose address flows into a
+    non-additive operation (e.g., `and`, `or`, `xor`, `shl`, `shr`, `mul`, `mad` multiplier,
+    `div`, `rem`, `setp`, `bfe`, `bfi`, `lop3`, `shf`, `prmt`, `shfl`, or stored data).
+    For purely additive uses of a `>= 4`-byte-aligned `.shared` symbol (`mov`, `cvta.shared`,
+    `add`, `sub base, off`, `mad` accumulator, or `[reg+imm]` address), Theorem 1
+    (`nvidiaRelConflictEquiv_add_wordAligned`) guarantees placement invariance across every
+    aligned base `B`; non-additive uses must remain symbolic (`argAligned`) rather than
+    substituting `B = 0`. -/
+def findNonAdditiveSmemSyms (k : ParsedPtxKernel) : Std.HashSet String := Id.run do
+  if k.smemDecls.isEmpty then return {}
+  let mut taint : Std.HashMap String (List String) := {}
+  let mut bad : Std.HashSet String := {}
+  let addSyms (cur : List String) (extra : List String) : List String :=
+    extra.foldl (fun acc s => if acc.contains s then acc else s :: acc) cur
+  let symsOf (tmap : Std.HashMap String (List String)) (rawTok : String) : List String :=
+    let t := trimS rawTok
+    let inner :=
+      if t.startsWith "[" && t.endsWith "]" then (parseAddrBracket t).1 else t
+    let direct := if k.smemDecls.contains inner then [inner] else []
+    addSyms direct (tmap.getD inner [])
+  -- Two forward passes handle straight-line code and back-edge loop-carried dependencies.
+  for _ in [0:2] do
+    for ins in k.insts do
+      if ins.isLabel then continue
+      let op := ins.opcode
+      -- If a predicate derived from a `.shared` symbol guards any non-branch instruction
+      -- (e.g., predicated address arithmetic or predicated SMEM), mark its symbols non-additive.
+      if let some ptok := ins.pred then
+        if !op.startsWith "bra" then
+          let pClean := if ptok.startsWith "!" then (ptok.drop 1).toString else ptok
+          for sym in symsOf taint pClean do bad := bad.insert sym
+      let isShiftZero :=
+        (op.startsWith "shr." || op.startsWith "shl.") &&
+        ins.srcs.size == 2 && parseIntConst? ins.srcs[1]! == some 0
+      let isMovOrCvt :=
+        op.startsWith "mov." || op.startsWith "cvta.shared" || op.startsWith "cvta.to.shared" ||
+        op == "cvt.u64.u32" || op == "cvt.u32.u64" || op == "cvt.s64.s32" || op == "cvt.u32.u32" ||
+        isShiftZero
+      let isPredProp :=
+        op.startsWith "setp." || op == "and.pred" || op == "or.pred" || op == "xor.pred" || op == "not.pred"
+      let isAdd := op.startsWith "add."
+      let isSub := op.startsWith "sub."
+      let isMad := op.startsWith "mad." || op.startsWith "fma."
+      let isMem :=
+        op.startsWith "ld." || op.startsWith "st." || op.startsWith "atom." ||
+        op.startsWith "red." || op.startsWith "cp.async"
+      let mut dstSyms : List String := []
+      if isMovOrCvt then
+        if ins.srcs.size ≥ 1 then
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[0]!)
+      else if isPredProp then
+        -- Propagate taint into predicate register; safe if only consumed by `bra` (CFG explores both targets),
+        -- but flagged above if consumed by predicated non-branch instructions or below by `selp`.
+        for s in ins.srcs do
+          dstSyms := addSyms dstSyms (symsOf taint s)
+      else if isAdd then
+        let mut hitCnt : Nat := 0
+        for s in ins.srcs do
+          let ss := symsOf taint s
+          if !ss.isEmpty then hitCnt := hitCnt + 1
+          dstSyms := addSyms dstSyms ss
+        if hitCnt ≥ 2 then
+          for sym in dstSyms do bad := bad.insert sym
+      else if isSub then
+        if ins.srcs.size ≥ 1 then
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[0]!)
+        for i in [1:ins.srcs.size] do
+          for s in symsOf taint ins.srcs[i]! do
+            bad := bad.insert s
+      else if isMad then
+        if ins.srcs.size ≥ 3 then
+          for s in symsOf taint ins.srcs[0]! do bad := bad.insert s
+          for s in symsOf taint ins.srcs[1]! do bad := bad.insert s
+          dstSyms := addSyms dstSyms (symsOf taint ins.srcs[2]!)
+        else
+          for s in ins.srcs do
+            for sym in symsOf taint s do bad := bad.insert sym
+      else if isMem then
+        -- Only the `[addr]` bracket operand is a translation-invariant address consumer;
+        -- any tainted non-bracket operand (e.g., storing a pointer value) is non-additive.
+        for s in ins.srcs do
+          let ts := trimS s
+          if !(ts.startsWith "[" && ts.endsWith "]") then
+            for sym in symsOf taint ts do bad := bad.insert sym
+      else if op.startsWith "bra" then
+        pure ()
+      else
+        -- Any bitwise, shift, multiply, selp, shuffle, or unrecognized op marks tainted syms non-additive.
+        for s in ins.srcs do
+          for sym in symsOf taint s do bad := bad.insert sym
+      if !dstSyms.isEmpty then
+        if let some d0 := ins.dst then
+          let cleaned := d0.replace "{" " " |>.replace "}" " " |>.replace "," " " |>.replace "|" " "
+          for r in cleaned.splitOn " " do
+            let rt := trimS r
+            if !rt.isEmpty then
+              taint := taint.insert rt (addSyms (taint.getD rt []) dstSyms)
+  return bad
+
 structure PtxSliceState where
-  memo    : Std.HashMap (String × Nat) (Array SymPtxExpr) := {}
-  defMemo : Std.HashMap Nat (Array SymPtxExpr) := {}
-  budget  : Nat := 2048
+  memo          : Std.HashMap (String × Nat) (Array SymPtxExpr) := {}
+  defMemo       : Std.HashMap Nat (Array SymPtxExpr) := {}
+  budget        : Nat := 2048
+  nonAddSmem?   : Option (Std.HashSet String) := none
 
 partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat))
@@ -269,7 +461,19 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
   match k.smemDecls[tok]? with
   | some d =>
       if d.isExtern then return #[.argAligned d.name (max d.alignBytes 128)]
-      else return #[.const d.baseOffset]
+      else
+        let stCur ← get
+        let nonAdd := match stCur.nonAddSmem? with
+          | some s => s
+          | none =>
+              let s := findNonAdditiveSmemSyms k
+              s
+        if stCur.nonAddSmem?.isNone then
+          set { stCur with nonAddSmem? := some nonAdd }
+        if d.alignBytes < 4 || nonAdd.contains d.name then
+          return #[.argAligned d.name (max 1 d.alignBytes)]
+        else
+          return #[.const d.baseOffset]
   | none => pure ()
   if tok.startsWith "[" && tok.endsWith "]" then
     let (r2, o2) := parseAddrBracket tok
@@ -399,20 +603,23 @@ where
         | .zext8, .unOp .zext8 x => .unOp .zext8 x
         | _, _ => .unOp uOp ae
     if dop.startsWith "ld.param" then
-      let (pname, poff) := if d.srcs.size > 0 then parseAddrBracket d.srcs[0]! else ("param", 0)
-      -- Indirect register loads `ld.param [%rd351+off]` read from a dynamic pointer (e.g. a
-      -- by-value struct array or per-lane ABI frame) and MUST NOT be treated as a single
-      -- lane-uniform kernel parameter symbol!
-      if pname.startsWith "%" then
-        return #[.var ("opaque_ld_param_" ++ pname)]
-      else
-        let fullPname := if poff == 0 then pname else s!"{pname}+{poff}"
-        match constArgs.find? (fun (nm, _) => nm == fullPname || nm == pname || hasSub pname nm) with
-        | some (_, val) => return #[.const (val % 0x100000000)]
-        | none =>
-          match alignedArgs.find? (fun (nm, _) => nm == fullPname || nm == pname || hasSub pname nm) with
-          | some (_, al) => return #[.argAligned fullPname al]
-          | none => return #[.var ("param_" ++ fullPname)]
+      let targetReg? := active.head?.map Prod.fst
+      match resolvePtxParamLoad? d targetReg? with
+      | none =>
+          let (pname, _) := if d.srcs.size > 0 then parseAddrBracket d.srcs[0]! else ("param", 0)
+          return #[.var s!"opaque_ld_param_{dPc}_{pname}"]
+      | some (pname, effOff, fullPname, tyTag) =>
+          let allParams := kernelParamBaseNames k
+          match constArgs.find? (fun (nm, _) => matchPtxParamArg allParams fullPname pname effOff nm) with
+          | some (_, val) => return #[.const (narrowParamConst tyTag val)]
+          | none =>
+            match alignedArgs.find? (fun (nm, _) => matchPtxParamArg allParams fullPname pname effOff nm) with
+            | some (_, al) =>
+                let alignSym := if tyTag == "u32" || tyTag == "u64" then fullPname else s!"{fullPname}:{tyTag}"
+                return #[.argAligned alignSym al]
+            | none =>
+                let varSym := if tyTag == "u32" then fullPname else s!"{fullPname}:{tyTag}"
+                return #[.var ("param_" ++ varSym)]
     else if let some movW := decodePtxMov? dop d.srcs then
       -- Handle vector unpack `mov.b32 {%rs1, %rs2}, %r0` / `mov.b64 {%r1, %r2}, %rd0`
       match d.dst.bind parsePtxRegTuple?, active.head? with
@@ -777,7 +984,7 @@ inductive GenericSpace where
 def cpAsyncAccessInfo (op : String) (srcs : Array String) : (Nat × AccessWidth) :=
   let fallback := if op.startsWith "cp.async.cg.shared" then 16 else 4
   let sz := match srcs[2]? with
-    | some tok => (parseNatHexDec? tok).getD fallback
+    | some tok => (parsePtxNat? tok).getD fallback
     | none     => fallback
   if sz == 16 then (16, .b128)
   else if sz == 8 then (8, .b64)
@@ -1013,11 +1220,13 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
           | _, _, _ => return none
       return none
   if dop.startsWith "ld.param" && si.srcs.size > 0 then
-    let (pname, _) := parseAddrBracket si.srcs[0]!
-    if pname.startsWith "%" then return none
-    match constArgs.find? (fun (nm, _) => nm == pname || hasSub pname nm) with
-    | some (_, cv) => return some (Array.replicate 32 (UInt32.ofNat (cv % 0x100000000)))
+    match resolvePtxParamLoad? si (some t) with
     | none => return none
+    | some (pname, effOff, fullPname, tyTag) =>
+        let allParams := kernelParamBaseNames k
+        match constArgs.find? (fun (nm, _) => matchPtxParamArg allParams fullPname pname effOff nm) with
+        | some (_, cv) => return some (Array.replicate 32 (UInt32.ofNat (narrowParamConst tyTag cv)))
+        | none => return none
   else if let some movW := decodePtxMov? dop si.srcs then
     match si.dst.bind parsePtxRegTuple? with
     | some dstElems =>

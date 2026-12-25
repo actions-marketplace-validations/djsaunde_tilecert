@@ -274,7 +274,10 @@ class TestCpp20ExportAndHostCompilation:
         checks_cpp = []
         for name, _, _, _, indices in specs:
             checks_cpp.append(
-                f'  static_assert(cute_lean::verified_layout_v<cute_lean::{name}>, "{name} not verified");'
+                f'  static_assert(cute_lean::static_layout_valid_v<cute_lean::{name}>, "{name} not statically valid");'
+            )
+            checks_cpp.append(
+                f'  static_assert(!cute_lean::verified_layout_v<cute_lean::{name}>, "{name} must not claim BCF verified without --width");'
             )
             checks_cpp.append(f"  cute_lean::{name} inst_{name}{{}};")
             for idx in indices:

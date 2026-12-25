@@ -2299,12 +2299,409 @@ ret;
     assert d4["parametric_sites"][0]["worst_way"] >= 2
 
     # 5. Universal `b256` / `b8` / `b16` padding certificates (no `= some true` fallback)
-    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16")):
-        pc = tmp_path / f"pad_{w}.lean"
-        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{w}", "--emit-cert", str(pc), "--json")
+    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16"), ("cdna4", "b16"), ("cdna3And4", "b8")):
+        pc = tmp_path / f"pad_{arch}_{w}.lean"
+        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{arch}_{w}", "--emit-cert", str(pc), "--json")
         assert rp.returncode == 0
+        j = json.loads(rp.stdout)
+        assert j["cert_quantifier"] == "universal_base_cols"
         ptxt = pc.read_text(encoding="utf-8")
-        assert f"ValidatedNvidiaBankConflictFree .load .{w}" in ptxt and f"Pad_{w}_universal_bcf" in ptxt
+        assert f"Pad_{arch}_{w}_universal_bcf" in ptxt
+
+
+def test_v16_param_vec_alias_assume_launch_bounds_and_obligations(tmp_path: Path):
+    """Regression suite for PTX ld.param vector/width aliasing, exact --assume matching,
+    .maxntid/missing-.reqntid partial-warp compaction, allocation-aware --suggest-fix,
+    per-run obligations JSON, --fail-on-conflict, and --elem-bytes 0 rejection."""
+    # 1. Vector ld.param.v2.u32 storepair & load pair MUST NOT collapse components to same variable
+    storepair = tmp_path / "storepair.ptx"
+    storepair.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry storepair(.param .align 8 .b8 vals[8])
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.v2.u32 {%r2,%r3}, [vals];
+xor.b32 %r4, %r2, %r3;
+and.b32 %r5, %r4, 1;
+mad.lo.u32 %r8, %r5, 124, 4;
+mul.lo.u32 %r6, %r1, %r8;
+add.u32 %r7, %r9, %r6;
+st.volatile.shared.u32 [%r7], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    sp_cert = tmp_path / "storepair.lean"
+    r_sp = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(sp_cert), str(storepair))
+    assert r_sp.returncode == 1
+    k_sp = json.loads(r_sp.stdout)["kernels"][0]
+    assert k_sp["conflict_free"] is False and k_sp["obligations"]["bank_conflicts"] == "conditional"
+    assert k_sp["parametric_sites"][0]["verdict"] == "CONDITIONAL_BCF"
+    assert k_sp["parametric_sites"][0]["worst_way"] == 32
+    assert "ptx_cfg_cert_theorem" not in sp_cert.read_text(encoding="utf-8")
+
+    # 2. Mixed-width ld.param.u32 vs ld.param.u8 at same address MUST NOT collapse
+    alias = tmp_path / "alias.ptx"
+    alias.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry alias(.param .align 4 .b8 vals[4])
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.u32 %r2, [vals];
+ld.param.u8 %r3, [vals];
+xor.b32 %r4, %r2, %r3;
+and.b32 %r5, %r4, 256;
+shr.u32 %r8, %r5, 1;
+mul.lo.u32 %r6, %r1, %r8;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_al = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", str(alias))
+    assert r_al.returncode == 1
+    k_al = json.loads(r_al.stdout)["kernels"][0]
+    assert k_al["conflict_free"] is False
+    assert k_al["parametric_sites"][0]["verdict"] == "CONDITIONAL_BCF"
+    assert k_al["parametric_sites"][0]["worst_way"] == 32
+
+    # 3. Exact --assume matching: ab=0 MUST NOT specialize parameter abc
+    pn = tmp_path / "paramname.ptx"
+    pn.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry paramname(.param .u32 ab, .param .u32 abc)
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.u32 %r2, [abc];
+and.b32 %r3, %r2, 1;
+mul.lo.u32 %r4, %r1, %r3;
+shl.b32 %r6, %r4, 7;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_pn = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--assume", "ab=0", "--json", str(pn))
+    assert r_pn.returncode == 1
+    k_pn = json.loads(r_pn.stdout)["kernels"][0]
+    assert k_pn["conflict_free"] is False
+    assert k_pn["parametric_sites"][0]["param_name"] == "abc"
+    assert k_pn["parametric_sites"][0]["worst_way"] == 32
+    assert any("Unused --assume 'ab'" in w for w in k_pn["warnings"])
+
+    # 4. Missing .reqntid and .maxntid 32,1,1 catch partial-warp compaction (vs .reqntid 32,1,1 clean)
+    partial_tpl = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry k()
+{launch}
+{{
+.shared .align 128 .b8 smem[8192];
+.reg .pred %p<4>;
+.reg .b32 %r<24>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+shl.b32 %r6, %r1, 4;
+setp.eq.u32 %p1, %r1, 0;
+setp.ge.u32 %p2, %r1, 8;
+or.pred %p0, %p1, %p2;
+add.u32 %r7, %r9, %r6;
+@%p0 ld.volatile.shared.v4.u32 {{%r10,%r11,%r12,%r13}}, [%r7];
+ret;
+}}
+"""
+    for tag, launch, expect_clean in (
+        ("none", "", False),
+        ("max32", ".maxntid 32, 1, 1", False),
+        ("req32", ".reqntid 32, 1, 1", True),
+        ("req42", ".reqntid 42, 1, 1", False),
+    ):
+        pf = tmp_path / f"partial_{tag}.ptx"
+        pf.write_text(partial_tpl.format(launch=launch), encoding="utf-8")
+        pc = tmp_path / f"partial_{tag}.lean"
+        rp = _run_lean("audit-ptx", "--arch", "sm_90a", "--json", "--emit-cert", str(pc), str(pf))
+        kp = json.loads(rp.stdout)["kernels"][0]
+        assert kp["conflict_free"] is expect_clean, f"{tag}: {kp}"
+        if expect_clean:
+            assert kp["assumptions"] == [] and "ptx_cfg_cert_theorem" in pc.read_text(encoding="utf-8")
+        else:
+            assert kp["smem_site_reports"][0]["max_way"] == 2
+            assert kp["smem_site_reports"][0]["active_mask"] in (0x101, 0x301)
+            assert "ptx_cfg_cert_theorem" not in pc.read_text(encoding="utf-8")
+            if tag in ("none", "max32"):
+                assert any("blockDim.x % 32 == 0" in a for a in kp["assumptions"])
+
+    # 5. Allocation-bounds-aware --suggest-fix flags buffer growth on tight 252B allocation
+    pad8 = tmp_path / "pad8.ptx"
+    pad8.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry pad8()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[252];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+mul.lo.u32 %r6, %r1, 8;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_p8 = _run_lean("audit-ptx", "--arch", "sm_90a", "--suggest-fix", "--fail-on-conflict", "--json", str(pad8))
+    assert r_p8.returncode == 1
+    d_p8 = json.loads(r_p8.stdout)
+    fx8 = d_p8["suggested_fixes"][0]
+    assert fx8["in_place_bounds_safe"] is False
+    assert fx8["orig_alloc_bytes"] == 252 and fx8["required_alloc_bytes"] == 256
+    assert "requires alloc >= 256B" in fx8["fix"]
+
+    # 6. --elem-bytes 0 rejected with exit 2
+    r_eb0 = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "0")
+    assert r_eb0.returncode == 2
+
+    # 7. atom.shared.cas.b128 decodes as 16 bytes (b128), not 4 bytes (b32)
+    cas128 = tmp_path / "cas128.ptx"
+    cas128.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cas128() .reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<16>;
+.reg .pred %p<4>;
+.reg .b128 %q<3>;
+mov.u32 %r1, %laneid;
+mov.u32 %r10, buf;
+mov.b128 %q1, {%r1,%r1,%r1,%r1};
+shl.b32 %r5, %r1, 4;
+add.u32 %r9, %r10, %r5;
+setp.lt.u32 %p1, %r1, 8;
+@%p1 atom.shared.cas.b128 %q0, [%r9], %q1, %q1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    k_cas = json.loads(_run_lean("audit-ptx", "--arch", "sm_90a", "--json", str(cas128)).stdout)["kernels"][0]
+    assert k_cas["smem_site_reports"][0]["access_bytes"] == 16
+
+    # 8. cp.async octal size 020 (= 16 bytes, b128) matches decimal 16
+    octcopy = tmp_path / "octcopy.ptx"
+    octcopy.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry octcopy(.param .u64 .ptr .global .align 16 ptr) .reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<16>;
+.reg .b64 %rd;
+mov.u32 %r1, %laneid;
+mov.u32 %r10, buf;
+ld.param.u64 %rd, [ptr];
+shl.b32 %r5, %r1, 4;
+add.u32 %r9, %r10, %r5;
+cp.async.ca.shared.global [%r9], [%rd], 020;
+cp.async.wait_all;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    k_oct = json.loads(_run_lean("audit-ptx", "--arch", "sm_90a", "--json", str(octcopy)).stdout)["kernels"][0]
+    assert k_oct["smem_site_reports"][0]["access_bytes"] == 16
+    assert k_oct["conflict_free"] is True
+
+    # 9. --align 129 (coprime to modulus 128) visits full cyclic subgroup -> CONDITIONAL_BCF
+    r_odd = _run_lean("check-parametric", "--arch", "sm90", "--width", "b32", "--stride-param", "p", "--elem-bytes", "4", "--align", "129", "--json")
+    assert r_odd.returncode == 0
+    d_odd = json.loads(r_odd.stdout)
+    assert d_odd["verdict"] == "CONDITIONAL_BCF" and len(d_odd["good_residues"]) == 64
+
+    # 10. export without --width reports bankConflictFree=unchecked (not true)
+    r_exp = _run_lean("export", "--layout", "cute.make_layout((32, 2), stride=(128, 4))", "--name", "Example")
+    assert r_exp.returncode == 0 and "bankConflictFree=unchecked|accessWidth=static" in r_exp.stdout
+
+
+def test_v17_pad_pattern_amd_multiwave_and_cpp_exports(tmp_path: Path):
+    """Regressions for v17 findings:
+    - P0.1: optimize-parametric --kind pad rejects non-column --access-pattern (transpose/ldmatrix)
+    - P0.2: audit-amdgpu probes all waves even when static sites are live on wave 0, catches Wave6.s,
+            emits zero BCF/AST theorems on conflict, and reports probe_domain / local_probe_pass
+    - P1.1: GF(2) caps --max-log-row <= 24 and exported C++20 headers enforce domain & alignment static_asserts
+    - P2: unreplayed native JSON obligations report native_pass / local_probe_pass (not proved)."""
+    # 1. P0.1: --kind pad rejects transpose and ldmatrix with exit 2, accepts col
+    for pat in ("transpose", "ldmatrix"):
+        r = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "4", "--access-pattern", pat, "--json")
+        assert r.returncode == 2
+    rc = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "4", "--access-pattern", "col", "--json")
+    assert rc.returncode == 0 and json.loads(rc.stdout)["access_pattern"] == "col"
+
+    # 2. P0.2: Wave6.s (unbounded workgroup -> waves 0..7, 32-way conflict; wg=128 -> waves 0..1, 2-way conflict)
+    w6 = tmp_path / "Wave6.s"
+    w6.write_text(
+        '.amdgcn_target "amdgcn-amd-amdhsa--gfx942"\n.globl probe\n.type probe,@function\nprobe:\n'
+        ' v_lshrrev_b32_e32 v3, 6, v0\n v_lshlrev_b32_e32 v1, 2, v0\n v_lshlrev_b32_e32 v1, v3, v1\n'
+        ' ds_read_b32 v2, v1\n s_endpgm\n'
+        '.amdhsa_kernel probe\n .amdhsa_group_segment_fixed_size 8192\n.end_amdhsa_kernel\n',
+        encoding="utf-8",
+    )
+    w6_lean = tmp_path / "Wave6.lean"
+    rw = _run_lean("audit-amdgpu", str(w6), "--arch", "gfx942", "--json", "--fail-on-conflict", "--emit-cert", str(w6_lean))
+    assert rw.returncode == 1
+    kw = json.loads(rw.stdout)["kernels"][0]
+    assert kw["conflict_free"] is False and kw["lds_site_reports"][0]["max_way"] == 32
+    assert kw["obligations"]["bank_conflicts"] == "refuted"
+    assert kw["probe_domain"]["wave_bases"] == [0, 64, 128, 192, 256, 320, 384, 448]
+    assert kw["probe_domain"]["wave_coverage_complete"] is False
+    w6_txt = w6_lean.read_text(encoding="utf-8") if w6_lean.exists() else ""
+    assert "MaskedAmdLdsConflictFree" not in w6_txt and "_ast_sound" not in w6_txt and "_bcf" not in w6_txt
+
+    w6_128 = tmp_path / "Wave6_128.s"
+    w6_128.write_text(
+        w6.read_text(encoding="utf-8")
+        + ".amdgpu_metadata\n---\namdhsa.kernels:\n  - .name: probe\n    .max_flat_workgroup_size: 128\n...\n.end_amdgpu_metadata\n",
+        encoding="utf-8",
+    )
+    rw128 = _run_lean("audit-amdgpu", str(w6_128), "--arch", "gfx942", "--json", "--fail-on-conflict")
+    assert rw128.returncode == 1
+    kw128 = json.loads(rw128.stdout)["kernels"][0]
+    assert kw128["lds_site_reports"][0]["max_way"] == 2
+    assert kw128["probe_domain"]["wave_bases"] == [0, 64] and kw128["probe_domain"]["wave_coverage_complete"] is True
+
+    # Clean AMD kernels report local_probe_pass (unbounded) vs native_pass (max_flat_workgroup_size <= 512)
+    c1 = tmp_path / "clean_amd.s"
+    c1.write_text(
+        '.amdgcn_target "amdgcn-amd-amdhsa--gfx942"\n.globl k\n.type k,@function\nk:\n'
+        ' v_lshlrev_b32_e32 v1, 2, v0\n ds_read_b32 v2, v1\n s_endpgm\n'
+        '.amdhsa_kernel k\n .amdhsa_group_segment_fixed_size 8192\n.end_amdhsa_kernel\n',
+        encoding="utf-8",
+    )
+    k1 = json.loads(_run_lean("audit-amdgpu", str(c1), "--arch", "gfx942", "--json").stdout)["kernels"][0]
+    assert k1["conflict_free"] is True and k1["obligations"]["bank_conflicts"] == "local_probe_pass"
+    assert k1["obligations"]["coverage"] == "pc_covered_wave_bounded"
+
+    c2 = tmp_path / "clean_amd64.s"
+    c2.write_text(
+        c1.read_text(encoding="utf-8")
+        + ".amdgpu_metadata\n---\namdhsa.kernels:\n  - .name: k\n    .max_flat_workgroup_size: 64\n...\n.end_amdgpu_metadata\n",
+        encoding="utf-8",
+    )
+    k2 = json.loads(_run_lean("audit-amdgpu", str(c2), "--arch", "gfx942", "--json").stdout)["kernels"][0]
+    assert k2["conflict_free"] is True and k2["obligations"]["bank_conflicts"] == "native_pass"
+    assert k2["probe_domain"]["wave_coverage_complete"] is True
+
+    # 3. P1.1: GF(2) max-log-row <= 24 + C++20 g++ -Wall -Werror static_assert checks
+    r32 = _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "32", "--max-log-row", "32")
+    assert r32.returncode == 2
+    g24_h = tmp_path / "G24.hpp"
+    assert _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "24", "--max-log-row", "24", "--name", "G24", "--out-hpp", str(g24_h)).returncode == 0
+    g24_ok = tmp_path / "G24_ok.cpp"
+    g24_ok.write_text(f'#include "{g24_h}"\nstatic_assert(G24_gf2_swizzle_bytes<24>(G24_gf2_swizzle_bytes<24>(0x1234560u)) == 0x1234560u);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(g24_ok)], text=True, capture_output=True).returncode == 0
+    g24_bad = tmp_path / "G24_bad.cpp"
+    g24_bad.write_text(f'#include "{g24_h}"\nstatic_assert(G24_gf2_swizzle_bytes<25>(0u) == 0u);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(g24_bad)], text=True, capture_output=True).returncode != 0
+
+    pad2_h = tmp_path / "Pad2.hpp"
+    assert _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "2", "--name", "Pad2", "--out-hpp", str(pad2_h)).returncode == 0
+    p2_txt = pad2_h.read_text(encoding="utf-8")
+    assert "column-load bank conflicts" in p2_txt and "load+store" not in p2_txt
+    p2_ok = tmp_path / "Pad2_ok.cpp"
+    p2_ok.write_text(f'#include "{pad2_h}"\nstatic_assert(Pad2_pad_elems<2>() == 0);\nstatic_assert(Pad2_pad_elems<4>() == 2);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(p2_ok)], text=True, capture_output=True).returncode == 0
+    p2_bad = tmp_path / "Pad2_bad.cpp"
+    p2_bad.write_text(f'#include "{pad2_h}"\nconstexpr int x = Pad2_pad_elems<1>();\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(p2_bad)], text=True, capture_output=True).returncode != 0
+
+
+def test_v19_export_traits_and_shared_symbol_base(tmp_path: Path):
+    """Regressions for v19 P1 items:
+    1. CppExporter separates `static_layout_valid_v` from width-checked `verified_layout_v`
+       (never emitting `verified_layout_v = true` when `--width` is omitted).
+    2. Non-additive shared-symbol arithmetic (`B + lane*(4 + ((B & 128) >> 5))`) and sub-word
+       `.shared .align 1` fail closed (`conflict_free = false`, `obligations = unknown`,
+       zero CFG/AST/BCF certificates)."""
+    # 1. CppExporter traits: static-only vs width-checked vs refused paired broadcast
+    r_stat = _run_lean("export", "--name", "Pair", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_stat.returncode == 0
+    assert "struct static_layout_valid<Pair> : std::true_type" in r_stat.stdout
+    assert "struct verified_layout<Pair> : std::false_type" in r_stat.stdout
+    assert "bankConflictFree=unchecked|accessWidth=static" in r_stat.stdout
+
+    r_pair_b128 = _run_lean("export", "--name", "Pair", "--width", "b128", "--elem-bytes", "1", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_pair_b128.returncode == 1
+
+    r_clean = _run_lean("export", "--name", "Clean", "--width", "b32", "--elem-bytes", "4", "--layout", "cute.make_layout((32, 2), stride=(1, 33))")
+    assert r_clean.returncode == 0
+    assert "struct static_layout_valid<Clean> : std::true_type" in r_clean.stdout
+    assert "struct verified_layout<Clean> : std::true_type" in r_clean.stdout
+    assert "bankConflictFree=true|accessWidth=b32" in r_clean.stdout
+
+    # 2. Non-additive shared-symbol base (`base.ptx`) and sub-word `.align 1` fail closed
+    base_ptx = tmp_path / "base.ptx"
+    base_lean = tmp_path / "base.lean"
+    base_ptx.write_text(
+        ".version 8.7\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry base_test() .reqntid 32, 1, 1 {\n"
+        ".shared .align 128 .b8 buf[512];\n.reg .b32 %r<10>;\n"
+        "mov.u32 %r0, %laneid;\nmov.u32 %r1, buf;\n"
+        "and.b32 %r2, %r1, 128;\nshr.u32 %r3, %r2, 5;\nadd.u32 %r4, %r3, 4;\n"
+        "mad.lo.u32 %r5, %r0, %r4, %r1;\nld.volatile.shared.u32 %r6, [%r5];\nret;\n}\n",
+        encoding="utf-8",
+    )
+    rb = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(base_lean), str(base_ptx))
+    assert rb.returncode == 1
+    kb = json.loads(rb.stdout)["kernels"][0]
+    assert kb["conflict_free"] is False and kb["obligations"]["bank_conflicts"] == "unknown"
+    btxt = base_lean.read_text(encoding="utf-8") if base_lean.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in btxt and "ptx_ast_cert_theorem" not in btxt and "ValidatedNvidiaBankConflictFree" not in btxt
+
+    al1_ptx = tmp_path / "align1.ptx"
+    al1_lean = tmp_path / "align1.lean"
+    al1_ptx.write_text(
+        ".version 8.7\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry al1() .reqntid 32, 1, 1 {\n"
+        ".shared .align 1 .b8 buf[256];\n.reg .b32 %r<6>;\n"
+        "mov.u32 %r0, %laneid;\nmov.u32 %r1, buf;\n"
+        "shl.b32 %r2, %r0, 2;\nadd.u32 %r3, %r1, %r2;\nld.volatile.shared.u32 %r4, [%r3];\nret;\n}\n",
+        encoding="utf-8",
+    )
+    ra1 = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(al1_lean), str(al1_ptx))
+    assert ra1.returncode == 1
+    ka1 = json.loads(ra1.stdout)["kernels"][0]
+    assert ka1["conflict_free"] is False and ka1["obligations"]["bank_conflicts"] == "unknown"
+    a1txt = al1_lean.read_text(encoding="utf-8") if al1_lean.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in a1txt and "ValidatedNvidiaBankConflictFree" not in a1txt
 
 
 def test_oracle_triton_cpp_script():

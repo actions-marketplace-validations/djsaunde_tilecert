@@ -153,6 +153,8 @@ structure AmdKernelResult where
   verifiedAddrIr       : List AddrIrInstr := []
   addrIrCertStatus     : String := "none"
   loopWarFindings      : Array LoopWarFinding := #[]
+  probedWaveBases      : List Nat := [0]
+  waveCoverageComplete : Bool := false
   deriving Repr
 
 def stripInlineComment (s : String) : String := Id.run do
