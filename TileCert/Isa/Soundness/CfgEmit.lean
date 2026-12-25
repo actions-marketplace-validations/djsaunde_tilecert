@@ -308,7 +308,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       expectedSmemCount := expectedSmemCount + 1
     else if isGenericMemOp op then
       hasGenericMem := true
-  if expectedSmemCount == 0 then return none
+  if expectedSmemCount == 0 || expectedSmemCount != k.rawSmemOpCount then return none
   -- Refuse whole-CFG emission if any generic-space memory op aliases `.shared` or cannot be
   -- proven non-shared, so no shared-memory site can ever be silently omitted from a CFG proof.
   if hasGenericMem then
@@ -325,6 +325,20 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
         match classifyGenericAddrSpace k cfg allDefs pc with
         | .nonShared => pure ()
         | .shared | .unresolved => return none
+  -- Pre-scan for `elect.sync` predicates combined in Boolean ops or negated `@!%p` guards:
+  -- since PTX `elect.sync` does not guarantee lane 0, only uncombined direct `@%p` guards
+  -- may lower to `.electSync`; any combined/negated elect predicate widens to unknown.
+  let mut unsafeElectPreds : Std.HashSet String := {}
+  for ins in k.insts do
+    if ins.isLabel then continue
+    let op := ins.opcode
+    if op == "not.pred" || op == "and.pred" || op == "or.pred" || op == "xor.pred" then
+      for s in ins.srcs do
+        unsafeElectPreds := unsafeElectPreds.insert (trimS s)
+    if let some p0 := ins.pred then
+      let p := trimS p0
+      if p.startsWith "@!" then
+        unsafeElectPreds := unsafeElectPreds.insert (fastSlice p 2 p.utf8ByteSize)
   let mut smemCount : Nat := 0
   let mut certBlocks : Array PtxCertCfgBlock := #[]
   for bbIdx in [0:cfg.blocks.size] do
@@ -390,7 +404,10 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           let dp := match parts with | [_, p] => trimS p | _ => trimS d0
           let (pid, predIds') := internId predIds dp
           predIds := predIds'
-          insOut := insOut.push (.electSync pid)
+          if unsafeElectPreds.contains dp then
+            insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
+          else
+            insOut := insOut.push (.electSync pid)
           -- Also invalidate any data-register lane-mask output in `%r|%p` form.
           if parts.length == 2 then
             for r in parseAllDstRegs parts[0]! do
@@ -531,7 +548,15 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 primarySmem? uniformSmemRegs tidXOp
           let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 primarySmem? uniformSmemRegs tidXOp
           regIds := r2
-          insOut := insOut.push (.binOp binInfo.op dstId aOp bOp)
+          let isDivOrRem := binInfo.op == .div || binInfo.op == .rem || binInfo.op == .sdiv || binInfo.op == .srem
+          if isDivOrRem then
+            match bOp with
+            | .lit k =>
+                if k != 0 then insOut := insOut.push (.binOp binInfo.op dstId aOp bOp)
+                else insOut := insOut.push (.invalidate dstId)
+            | _ => insOut := insOut.push (.invalidate dstId)
+          else
+            insOut := insOut.push (.binOp binInfo.op dstId aOp bOp)
       else
         if let some d0 := ins.dst then
           for r in parseAllDstRegs d0 do

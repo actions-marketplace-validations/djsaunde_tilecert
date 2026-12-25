@@ -811,8 +811,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       if isCpAsync then cpAsyncAccessInfo op ins.srcs
       else (ptxAccessBytes op, ptxAccessWidth op)
     let activeLanes := popcount32 activeMask
-    let unresolvedGuard :=
-      hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs siteWarpIdx
+    let guardCause :=
+      unresolvedPtxGuardCause k cfg allDefs pcI constArgs siteWarpIdx
+    let unresolvedGuard := guardCause != "none"
     let useCompacted :=
       w.loadCompacts kind activeMask || (unresolvedGuard && w.canCompact kind)
     let laneLimit := min 32 (w.numPhases * w.lanesPerPhase)
@@ -827,10 +828,13 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let exprNorm := normalizeRingStage exprRaw
       let expr := exprNorm.stripAligned128
       normPaths := normPaths.push expr
+    let hasOpaqueSibling := normPaths.any (fun e => !e.onlyLK)
+    let mut cleanCandidate? : Option PtxSiteResult := none
+    for pi in [0:paths.size] do
+      let exprRaw := paths[pi]!
+      let exprNorm := normalizeRingStage exprRaw
+      let expr := normPaths[pi]!
       if !expr.onlyLK then continue
-      didSlice := true
-      sitesSliced := sitesSliced + 1
-      if activeLanes < 32 then maskedSites := maskedSites + 1
       let hadAlignedBase := (!exprNorm.onlyLK) && expr.onlyLK
       let hasK := expr.hasK
       let hasK2 := expr.hasK2
@@ -1225,23 +1229,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
       let bcf := worstWay ≤ 1
       let compTrig := useCompacted && !bcf && worstUncompWay ≤ 1
-      if compTrig then
-        if unresolvedGuard then
-          warnings := warnings.push s!"Sparse-mask LSU compaction hazard at pc={pcI} ({op}): unresolved predicate may trigger allQuadsLe2 phase merging (0 uncompacted conflicts, {worstWay}-way compacted)"
-        else
-          warnings := warnings.push s!"Sparse-mask LSU compaction conflict at pc={pcI} ({op}): 0 conflicts under fixed phases, {worstWay}-way conflict under allQuadsLe2 phase merging (mask=0x{toHexStr activeMask})"
       let addrs0 : Array Nat :=
         if hasExtraIv then mapLanes32 (fun l => expr.evalMulti l #[] 0)
         else mapLanes32 (fun l => expr.eval l 0 0 0)
-      if bcf then sitesBcf := sitesBcf + 1
-      else
-        sitesConf := sitesConf + 1
-        if kind == .atomic then
-          smemAtomicContention := smemAtomicContention + 1
-        else
-          smemLayoutConflicts := smemLayoutConflicts + 1
-        if inLp && kind != .atomic then sitesHotConf := sitesHotConf + 1
-
       let (impactTier, priorityScore) : (String × Nat) :=
         if !boundsOk || uninitRead || misaligned || writeRace then
           ("correctness", 1000)
@@ -1256,7 +1246,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         else
           ("hot-loop", 100 * loopDepth + 10 * worstExcess)
 
-      sites := sites.push {
+      let siteRec : PtxSiteResult := {
         pc := pcI, opcode := op, accessBytes := ab, isStore := isSt,
         maxWay := worstWay, bankConflictFree := bcf,
         activeMask := activeMask, activeLanes := activeLanes,
@@ -1284,9 +1274,37 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         certExpr? := some expr,
         kind := kind,
         hasUnresolvedGuard := unresolvedGuard,
+        unresolvedGuardCause := guardCause,
         compactionTriggered := compTrig
       }
-      break
+      if !bcf then
+        -- Any concrete conflicting path immediately flags the site (even alongside opaque siblings).
+        didSlice := true
+        sitesSliced := sitesSliced + 1
+        if activeLanes < 32 then maskedSites := maskedSites + 1
+        if compTrig then
+          if unresolvedGuard then
+            warnings := warnings.push s!"Sparse-mask LSU compaction hazard at pc={pcI} ({op}): unresolved predicate ({guardCause}) may trigger allQuadsLe2 phase merging (0 uncompacted conflicts, {worstWay}-way compacted)"
+          else
+            warnings := warnings.push s!"Sparse-mask LSU compaction conflict at pc={pcI} ({op}): 0 conflicts under fixed phases, {worstWay}-way conflict under allQuadsLe2 phase merging (mask=0x{toHexStr activeMask})"
+        sitesConf := sitesConf + 1
+        if kind == .atomic then
+          smemAtomicContention := smemAtomicContention + 1
+        else
+          smemLayoutConflicts := smemLayoutConflicts + 1
+        if inLp && kind != .atomic then sitesHotConf := sitesHotConf + 1
+        sites := sites.push siteRec
+        cleanCandidate? := none
+        break
+      else if !hasOpaqueSibling && cleanCandidate?.isNone then
+        cleanCandidate? := some siteRec
+    if !didSlice then
+      if let some siteRec := cleanCandidate? then
+        didSlice := true
+        sitesSliced := sitesSliced + 1
+        if activeLanes < 32 then maskedSites := maskedSites + 1
+        sitesBcf := sitesBcf + 1
+        sites := sites.push siteRec
     if !didSlice && parametricSites.size < 64 then
       let multiPath := normPaths.size > 1
       for expr in normPaths do

@@ -124,7 +124,7 @@ private def traceSmemBaseAndStaging (k : ParsedPtxKernel) (cfg : PtxCfg)
       continue
     if loopCarried.contains tok then
       isStaged := true
-    for dPc in reachingDefs allDefs cfg tok atPc do
+    for dPc in reachingDefs k allDefs cfg tok atPc do
       if visited.contains dPc then continue
       visited := visited.insert dPc
       let d := k.insts[dPc]!
@@ -180,7 +180,7 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
     match evalSmemOff32 k cfg allDefs baseSym constArgs tidXBase tidY warpId r2 atPc (depth + 1) with
     | some arr => return some (arr.map (· + off2))
     | none => return none
-  let rdefs := reachingDefs allDefs cfg tok atPc
+  let rdefs := reachingDefs k allDefs cfg tok atPc
   -- Pick the unique reaching def, OR if an inner-loop IV has a preheader def + back-edge
   -- self-update, pick the earliest (iter-0 preheader) def strictly before `atPc`.
   let dPc? : Option Nat :=

@@ -1230,6 +1230,238 @@ ret;
     assert ld5e["has_unresolved_guard"] is True and ld5e["compaction_triggered"] is True and ld5e["total_wavefronts"] == 4
 
 
+def test_ptx_token_parser_and_soundness_regressions(tmp_path: Path):
+    """Regression suite for token-stream PTX parsing, raw-source SMEM parity, predicated
+    reaching-definition joins, shf u32 immediates, %tid.y widening, elect.sync, and div/0."""
+    def _audit(name: str, src: str):
+        lean_bin = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+        p = tmp_path / f"{name}.ptx"
+        c = tmp_path / f"{name}.lean"
+        p.write_text(src, encoding="utf-8")
+        r = subprocess.run(
+            [str(lean_bin), "audit-ptx", str(p), "--arch", "sm_90a", "--strict", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        subprocess.run(
+            [str(lean_bin), "audit-ptx", str(p), "--arch", "sm_90a", "--emit-cert", str(c)],
+            capture_output=True, text=True, check=False,
+        )
+        ct = c.read_text(encoding="utf-8") if c.exists() else ""
+        return r.returncode, json.loads(r.stdout)["kernels"][0], ct
+
+    # 1. Multiline predicate `@%p1\nmov ...` + symbol-anchored store
+    _, d1, ct1 = _audit("stpred_sym", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+.reg .pred %p<4>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+setp.eq.u32 %p1, %r1, 100;
+@%p1
+mov.u32 %r3, %r2;
+mov.u32 %r7, buf;
+add.u32 %r8, %r7, %r3;
+st.volatile.shared.u32 [%r8], %r1;
+ret;
+}
+""")
+    assert d1["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct1
+
+    # 2. Tab-separated inner `.reg .b32\t%addr;` lexical shadowing
+    _, d2, ct2 = _audit("sttab_sym", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+.reg .b32 %addr;
+mov.u32 %addr, %r3;
+{
+.reg .b32\t%addr;
+mov.u32 %addr, %r2;
+}
+mov.u32 %r7, buf;
+add.u32 %r8, %r7, %addr;
+st.volatile.shared.u32 [%r8], %r1;
+ret;
+}
+""")
+    assert d2["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct2
+
+    # 3. Conflicting store on closing-brace line & same-line inner `{ ... }` block
+    _, d3, ct3 = _audit("closing", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+ld.volatile.shared.u32 %r0, [%r2];
+st.volatile.shared.u32 [%r3], %r1; ret; }
+""")
+    assert d3["smem_sites_total"] == 2 and d3["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct3
+
+    _, d4, ct4 = _audit("block", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+ld.volatile.shared.u32 %r0, [%r2]; { ld.volatile.shared.u32 %r0, [%r3]; }
+ret;
+}
+""")
+    assert d4["smem_sites_total"] == 2 and d4["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct4
+
+    # 4. Predicated ld.param must not erase earlier cvta.shared provenance
+    _, d5, ct5 = _audit("generic", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.shared .align 128 .b8 buf[8192];
+.reg .b32 %r<10>;
+.reg .b64 %rd<6>;
+.reg .pred %p<4>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+ld.volatile.shared.u32 %r0, [%r2];
+cvt.u64.u32 %rd1, %r3;
+cvta.shared.u64 %rd2, %rd1;
+setp.eq.u32 %p1, %r1, 100;
+@%p1 ld.param.u64 %rd2, [ptr];
+ld.volatile.u32 %r4, [%rd2];
+ret;
+}
+""")
+    assert d5["smem_sites_total"] == 2 and d5["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct5
+
+    # 5. Negative shf immediate (-1 -> 0xFFFFFFFF -> clamp 32), unspecified %tid.y, elect.sync + or.pred,
+    #    space after `@`, block comment separator, and div-by-zero refusal
+    _, d6, ct6 = _audit("shf", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+shf.r.clamp.b32 %r4, %r2, %r3, -1;
+st.volatile.shared.u32 [%r4], %r1;
+ret;
+}
+""")
+    assert d6["conflicts"] == 1 and "ptx_ast_cert_theorem" not in ct6
+
+    rc7, d7, ct7 = _audit("cta", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+{
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+mov.u32 %r4, %tid.y;
+mad.lo.u32 %r5, %r4, 124, 4;
+mul.lo.u32 %r6, %r5, %r1;
+st.volatile.shared.u32 [%r6], %r1;
+ret;
+}
+""")
+    assert rc7 != 0 and d7["smem_sites_sliced"] == 0 and "ptx_ast_cert_theorem" not in ct7
+
+    _, d8, ct8 = _audit("elect", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.reg .b32 %r<10>;
+.reg .pred %p<4>;
+mov.u32 %r1, %laneid;
+shl.b32 %r3, %r1, 7;
+elect.sync _|%p1, 0xffffffff;
+setp.eq.u32 %p2, %r1, 0;
+or.pred %p3, %p2, %p1;
+@%p3 st.volatile.shared.u32 [%r3], %r1;
+ret;
+}
+""")
+    assert d8["conflicts"] == 1 and "ptx_cfg_cert_theorem" not in ct8
+
+    rc9, d9, ct9 = _audit("comment_and_predspace", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.reg .b32 %r<10>;
+.reg .pred %p<4>;
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 2;
+shl.b32 %r3, %r1, 7;
+setp.eq.u32 %p1, %r1, 100;
+@ %p1 mov.u32 %r2, %r3;
+ld.volatile.shared.u32/*x*/%r0, [%r2];
+ret;
+}
+""")
+    assert (d9["conflicts"] == 1 or (rc9 != 0 and d9["smem_sites_sliced"] == 0))
+    assert "ptx_cfg_cert_theorem" not in ct9 and "ptx_ast_cert_theorem" not in ct9
+
+    rc10, d10, ct10 = _audit("div0", """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry test(.param .u64 ptr)
+.reqntid 32,1,1
+{
+.reg .b32 %r<10>;
+mov.u32 %r1, %laneid;
+div.u32 %r4, %r1, 0;
+and.b32 %r5, %r4, 1;
+mad.lo.u32 %r6, %r5, 124, 4;
+mul.lo.u32 %r7, %r6, %r1;
+st.volatile.shared.u32 [%r7], %r1;
+ret;
+}
+""")
+    assert (d10["conflicts"] == 1 or (rc10 != 0 and d10["smem_sites_sliced"] == 0))
+    assert "ptx_cfg_cert_theorem" not in ct10 and "ptx_ast_cert_theorem" not in ct10
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

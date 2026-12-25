@@ -68,6 +68,7 @@ structure PtxSiteResult where
   ptxasFusedWidth?      : Option AccessWidth := none
   ptxasFusedMaxWay?     : Option Nat := none
   hasUnresolvedGuard    : Bool := false
+  unresolvedGuardCause  : String := "none"
   compactionTriggered   : Bool := false
   deriving Repr
 
@@ -925,7 +926,7 @@ partial def slicePtxKnownBits64M (k : ParsedPtxKernel) (cfg : PtxCfg)
   | some c => return (KnownBits64.const c, true)
   | none =>
     if active.contains tok then return (KnownBits64.top, false)
-    let rdefs := reachingDefs allDefs cfg tok atPc
+    let rdefs := reachingDefs k allDefs cfg tok atPc
     match rdefs.toList with
     | [dPc] =>
         let memo ← get

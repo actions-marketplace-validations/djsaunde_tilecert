@@ -91,7 +91,6 @@ def mapSpecialVar? (k : ParsedPtxKernel) (tok : String) (warpIdx : Nat := 0) : O
       | "%tid.x" => some (if warpIdx == 0 then .var "l" else .bin .add (.var "l") (.const (warpIdx * 32)))
       | "%laneid" => some (.var "l")
       | "%warpid" => some (.const warpIdx)
-      | "%tid.y" | "%tid.z" => some (.const 0)
       | _ => none
 
 /-- Binary search for the last element in sorted `arr` strictly less than `bound`. -/
@@ -104,16 +103,40 @@ def lastLtSorted? (arr : Array Nat) (bound : Nat) : Option Nat := Id.run do
     if arr[mid]! < bound then lo := mid else hi := mid
   return some arr[lo]!
 
-def reachingDefs (allDefs : Std.HashMap String (Array Nat)) (cfg : PtxCfg)
+/-- Collect all definitions of `tok` reaching `beforePc` in `k`/`cfg`, preserving earlier
+    definitions across predicated writes (`@%p mov/ld/...`) because a predicated definition
+    does not kill the prior value on lanes where the predicate is false. -/
+def reachingDefs (k : ParsedPtxKernel) (allDefs : Std.HashMap String (Array Nat)) (cfg : PtxCfg)
     (tok : String) (beforePc : Nat) : Array Nat := Id.run do
   let some candsAll := allDefs[tok]? | return #[]
   let some lastBefore := lastLtSorted? candsAll beforePc | return #[]
-  if candsAll.size == 1 then return #[lastBefore]
+  let isPredAt (pc : Nat) : Bool :=
+    pc < k.insts.size && k.insts[pc]!.pred.isSome
+  let collectInBlock (startPc hiPc : Nat) : Array Nat × Bool := Id.run do
+    let mut acc : Array Nat := #[]
+    let mut curHi := hiPc
+    let mut killed := false
+    while true do
+      match lastLtSorted? candsAll curHi with
+      | none => break
+      | some pcLast =>
+          if pcLast < startPc then break
+          acc := acc.push pcLast
+          if !isPredAt pcLast then
+            killed := true
+            break
+          curHi := pcLast
+    return (acc, killed)
+  if candsAll.size == 1 && !isPredAt lastBefore then return #[lastBefore]
   let useBb := if beforePc < cfg.pcToBb.size then cfg.pcToBb[beforePc]! else 0
-  if lastBefore < cfg.pcToBb.size && cfg.pcToBb[lastBefore]! == useBb then
-    return #[lastBefore]
-  -- Bounded CFG predecessor BFS using O(log D) per-block PC range lookup
   let mut found : Array Nat := #[]
+  if useBb < cfg.blocks.size then
+    let curBb := cfg.blocks[useBb]!
+    let (localDefs, killed) := collectInBlock curBb.startPc beforePc
+    for d in localDefs do
+      if !found.contains d then found := found.push d
+    if killed then return found.qsort (· < ·)
+  -- Bounded CFG predecessor BFS using O(log D) per-block PC range lookup
   let mut visited : Std.HashSet Nat := ({} : Std.HashSet Nat).insert useBb
   let mut stack : Array Nat := if useBb < cfg.blocks.size then cfg.blocks[useBb]!.preds else #[]
   while !stack.isEmpty do
@@ -124,16 +147,12 @@ def reachingDefs (allDefs : Std.HashMap String (Array Nat)) (cfg : PtxCfg)
     if pbb < cfg.blocks.size then
       let pBb := cfg.blocks[pbb]!
       let hiPc := min beforePc pBb.endPc
-      match lastLtSorted? candsAll hiPc with
-      | some pcLast =>
-          if pcLast ≥ pBb.startPc then
-            if !found.contains pcLast then found := found.push pcLast
-          else
-            for pp in pBb.preds do
-              if !visited.contains pp && pp < pbb then stack := stack.push pp
-      | none =>
-          for pp in pBb.preds do
-            if !visited.contains pp && pp < pbb then stack := stack.push pp
+      let (blkDefs, killed) := collectInBlock pBb.startPc hiPc
+      for d in blkDefs do
+        if !found.contains d then found := found.push d
+      if !killed then
+        for pp in pBb.preds do
+          if !visited.contains pp && pp < pbb then stack := stack.push pp
   if found.isEmpty then
     return #[lastBefore]
   return found.qsort (· < ·)
@@ -281,7 +300,7 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
           modify fun s => { s with memo := s.memo.insert (tok, atPc) res }
         return res
   | none => pure ()
-  let rdefs := reachingDefs allDefs cfg tok atPc
+  let rdefs := reachingDefs k allDefs cfg tok atPc
   if rdefs.isEmpty then
     match lookupConstArg? constArgs tok with
     | some v => return #[.const (v % 0x100000000)]
@@ -421,7 +440,7 @@ where
     else if let some (isRight, isWrap) := decodePtxShfB32? dop d.srcs then
       let shVal? : Option Nat ←
         match parseIntConst? d.srcs[2]! with
-        | some iv => pure (some iv.toNat)
+        | some iv => pure (some ((iv % (0x100000000 : Int)).toNat))
         | none => do
             let sp ← recSlice d.srcs[2]! 1
             match sp[0]? with
@@ -465,6 +484,9 @@ where
     else if let some binInfo := decodePtxBinOp? dop d.srcs then
       let lhs0 ← recSlice d.srcs[0]!
       let rhs0 ← recSlice d.srcs[1]!
+      let isDivOrRem := binInfo.op == .div || binInfo.op == .rem || binInfo.op == .sdiv || binInfo.op == .srem
+      if isDivOrRem && rhs0.any (fun e => match e with | .const c => c == 0 | _ => true) then
+        return #[.var "opaque_div0"]
       if binInfo.is16BitDst then
         let (lhs, rhs) :=
           if binInfo.is16BitSignedIn then
@@ -588,7 +610,7 @@ def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
       if !underMask31 then unmaskedTidX := true
       continue
     if (parseIntConst? tok).isSome || tok == "%laneid" then continue
-    for dPc in reachingDefs allDefs cfg tok atPc do
+    for dPc in reachingDefs k allDefs cfg tok atPc do
       if visitedStates.contains (dPc, underShift, underMask31) then continue
       visitedStates := visitedStates.insert (dPc, underShift, underMask31)
       let d := k.insts[dPc]!
@@ -694,7 +716,7 @@ def classifyGenericAddrSpace (k : ParsedPtxKernel) (cfg : PtxCfg)
        tok == "%ntid.x" || tok == "%ntid.y" || tok == "%ntid.z" ||
        tok.startsWith "%ctaid" || tok.startsWith "%nctaid" then
       continue
-    for dPc in reachingDefs allDefs cfg tok atPc do
+    for dPc in reachingDefs k allDefs cfg tok atPc do
       if visitedPcs.contains dPc then continue
       visitedPcs := visitedPcs.insert dPc
       let d := k.insts[dPc]!
@@ -725,8 +747,10 @@ def classifyGenericAddrSpace (k : ParsedPtxKernel) (cfg : PtxCfg)
                    else d.srcs.size
         for si in [0:lim] do
           work := work.push (d.srcs[si]!, dPc)
-  if sawShared && !sawNonShared then return .shared
-  else if sawNonShared && !sawShared then return .nonShared
+  -- Any reaching `.shared` provenance (even merged with a predicated non-shared write)
+  -- must be treated as a potential shared-memory access so it is audited and refused by CFG lowering.
+  if sawShared then return .shared
+  else if sawNonShared then return .nonShared
   else return .unresolved
 
 def loopTripBoundForSlot? (cfg : PtxCfg) (loopIvs : Std.HashMap String PtxLoopIvInfo)
@@ -774,7 +798,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
         if t == "%tid.x" then
           return some (mapLanes32 fun l => UInt32.ofNat (warpIdx * 32 + l))
         else
-          return some (Array.replicate 32 0)
+          return none
   if t == "%laneid" then
     return some (mapLanes32 UInt32.ofNat)
   if t == "%warpid" then
@@ -784,7 +808,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
   if defPc < cfg.loopPcs.size && cfg.loopPcs[defPc]! &&
      candsAll.any (fun pc2 => pc2 ≥ defPc && pc2 < cfg.loopPcs.size && cfg.loopPcs[pc2]!) then
     return none
-  let rdefs := reachingDefs allDefs cfg t defPc
+  let rdefs := reachingDefs k allDefs cfg t defPc
   if rdefs.size != 1 then return none
   let dPc := rdefs[0]!
   let si := k.insts[dPc]!
@@ -898,17 +922,22 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
     | _, _, _ => return none
   return none
 
-partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
+/-- Evaluate a predicate register to `(mask32, isExact)`.
+    `elect.sync` returns `(1, false)` to represent an arbitrary single elected lane (NOT
+    necessarily lane 0): it is valid for direct positive single-lane guards `@%p`, while
+    Boolean combinations (`or.pred`, `xor.pred`, `not.pred`) and negated guards `@!%p` soundly
+    widen to `none` instead of assuming lane 0 was elected. -/
+private partial def evalPtxPredMaskTagged (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat)) (predReg : String) (beforePc : Nat)
     (depth : Nat := 0) (constArgs : List (String × Nat) := [])
-    (warpIdx : Nat := 0) : Option Nat := Id.run do
+    (warpIdx : Nat := 0) : Option (Nat × Bool) := Id.run do
   if depth > 12 then return none
   let preg := trimS predReg
   let candsAll := allDefs.getD preg #[]
   if beforePc < cfg.loopPcs.size && cfg.loopPcs[beforePc]! &&
      candsAll.any (fun pc2 => pc2 ≥ beforePc && pc2 < cfg.loopPcs.size && cfg.loopPcs[pc2]!) then
     return none
-  let rdefs := reachingDefs allDefs cfg preg beforePc
+  let rdefs := reachingDefs k allDefs cfg preg beforePc
   if rdefs.size != 1 then return none
   let dPc := rdefs[0]!
   let ins := k.insts[dPc]!
@@ -923,29 +952,45 @@ partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
             defNegDual := true
       | _ => pure ()
   let op := ins.opcode
-  if isExactFullWarpElectSync op ins.srcs then return some 1
+  if isExactFullWarpElectSync op ins.srcs then return some (1, false)
   if op == "mov.pred" && ins.srcs.size == 1 then
     let s0 := trimS ins.srcs[0]!
-    if s0 == "1" || s0 == "true" then return some fullWarpMask32
-    if s0 == "0" || s0 == "false" then return some 0
-    return evalPtxPredMask k cfg allDefs s0 dPc (depth + 1) constArgs warpIdx
+    if s0 == "1" || s0 == "true" then return some (fullWarpMask32, true)
+    if s0 == "0" || s0 == "false" then return some (0, true)
+    return evalPtxPredMaskTagged k cfg allDefs s0 dPc (depth + 1) constArgs warpIdx
   if op == "not.pred" && ins.srcs.size == 1 then
-    return (evalPtxPredMask k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx).map (fun m => fullWarpMask32 ^^^ (m &&& fullWarpMask32))
+    match evalPtxPredMaskTagged k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx with
+    | some (m, true) => return some (fullWarpMask32 ^^^ (m &&& fullWarpMask32), true)
+    | _ => return none
   if (op == "and.pred" || op == "or.pred" || op == "xor.pred") && ins.srcs.size == 2 then
-    let m0? := evalPtxPredMask k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx
-    let m1? := evalPtxPredMask k cfg allDefs ins.srcs[1]! dPc (depth + 1) constArgs warpIdx
+    let m0? := evalPtxPredMaskTagged k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx
+    let m1? := evalPtxPredMaskTagged k cfg allDefs ins.srcs[1]! dPc (depth + 1) constArgs warpIdx
     match m0?, m1? with
-    | some m0, some m1 =>
-        if op == "and.pred" then return some (m0 &&& m1)
-        if op == "or.pred" then return some (m0 ||| m1)
-        return some (m0 ^^^ m1)
-    | some m0, none =>
-        if op == "and.pred" && popcount32 m0 ≤ 1 then return some m0
-        else if op == "or.pred" && (m0 &&& fullWarpMask32) == fullWarpMask32 then return some fullWarpMask32
+    | some (m0, true), some (m1, true) =>
+        if op == "and.pred" then return some (m0 &&& m1, true)
+        if op == "or.pred" then return some (m0 ||| m1, true)
+        return some (m0 ^^^ m1, true)
+    | some (m0, true), some (_, false) =>
+        if op == "and.pred" then
+          if m0 == 0 then return some (0, true) else return some (1, false)
+        else if op == "or.pred" && (m0 &&& fullWarpMask32) == fullWarpMask32 then
+          return some (fullWarpMask32, true)
         else return none
-    | none, some m1 =>
-        if op == "and.pred" && popcount32 m1 ≤ 1 then return some m1
-        else if op == "or.pred" && (m1 &&& fullWarpMask32) == fullWarpMask32 then return some fullWarpMask32
+    | some (_, false), some (m1, true) =>
+        if op == "and.pred" then
+          if m1 == 0 then return some (0, true) else return some (1, false)
+        else if op == "or.pred" && (m1 &&& fullWarpMask32) == fullWarpMask32 then
+          return some (fullWarpMask32, true)
+        else return none
+    | some (_, false), some (_, false) =>
+        if op == "and.pred" then return some (1, false) else return none
+    | some (m0, ex0), none =>
+        if op == "and.pred" && popcount32 m0 ≤ 1 then return some (m0, ex0)
+        else if op == "or.pred" && ex0 && (m0 &&& fullWarpMask32) == fullWarpMask32 then return some (fullWarpMask32, true)
+        else return none
+    | none, some (m1, ex1) =>
+        if op == "and.pred" && popcount32 m1 ≤ 1 then return some (m1, ex1)
+        else if op == "or.pred" && ex1 && (m1 &&& fullWarpMask32) == fullWarpMask32 then return some (fullWarpMask32, true)
         else return none
     | none, none => return none
   if let some sp := decodePtxSetp? op ins.srcs then
@@ -961,8 +1006,26 @@ partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
       if evalPtxCmpLane sp.cmpOp sp.signed va[i]! vb[i]! then
         mask := mask ||| (1 <<< i)
     if defNegDual then mask := fullWarpMask32 ^^^ (mask &&& fullWarpMask32)
-    return some mask
+    return some (mask, true)
   return none
+
+partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (predReg : String) (beforePc : Nat)
+    (depth : Nat := 0) (constArgs : List (String × Nat) := [])
+    (warpIdx : Nat := 0) : Option Nat :=
+  (evalPtxPredMaskTagged k cfg allDefs predReg beforePc depth constArgs warpIdx).map Prod.fst
+
+/-- Evaluate a direct guard `@%p` / `@!%p` safely: negated `elect.sync` (`@!%p`) widens to `none`. -/
+def evalPtxGuardToken (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (pr : String) (atPc : Nat)
+    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Option Nat :=
+  let p := trimS pr
+  let neg := p.startsWith "@!"
+  let preg := if neg then fastSlice p 2 p.utf8ByteSize else fastSlice p 1 p.utf8ByteSize
+  match evalPtxPredMaskTagged k cfg allDefs preg atPc 0 constArgs warpIdx with
+  | some (pm, true) => some (if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm)
+  | some (pm, false) => if neg then none else some pm
+  | none => none
 
 def extractPtxSymPathsCached (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat))
@@ -1027,17 +1090,47 @@ def dominatingCondBranches (k : ParsedPtxKernel) (cfg : PtxCfg) (bbStart : Nat) 
       c := p
   return out
 
+/-- Under-approximate the set of lanes where predicate `predReg` is guaranteed `true`
+    (used for sound upper-bound active-mask narrowing on fallthrough edges of `@%p bra`,
+    since `¬(a ∨ b) ⊆ ¬b` even when `a` is unknown, e.g., `ty != 0 || tx >= 48`). -/
+private partial def evalPtxPredMustTrue (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (predReg : String) (beforePc : Nat)
+    (depth : Nat := 0) (constArgs : List (String × Nat) := [])
+    (warpIdx : Nat := 0) : Nat := Id.run do
+  if depth > 8 then return 0
+  if let some (m, true) := evalPtxPredMaskTagged k cfg allDefs predReg beforePc depth constArgs warpIdx then
+    return m &&& fullWarpMask32
+  let preg := trimS predReg
+  let rdefs := reachingDefs k allDefs cfg preg beforePc
+  if rdefs.size != 1 then return 0
+  let dPc := rdefs[0]!
+  let ins := k.insts[dPc]!
+  if ins.isLabel || ins.pred.isSome then return 0
+  if ins.opcode == "or.pred" && ins.srcs.size == 2 then
+    let a := evalPtxPredMustTrue k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx
+    let b := evalPtxPredMustTrue k cfg allDefs ins.srcs[1]! dPc (depth + 1) constArgs warpIdx
+    return (a ||| b) &&& fullWarpMask32
+  if ins.opcode == "and.pred" && ins.srcs.size == 2 then
+    let a := evalPtxPredMustTrue k cfg allDefs ins.srcs[0]! dPc (depth + 1) constArgs warpIdx
+    let b := evalPtxPredMustTrue k cfg allDefs ins.srcs[1]! dPc (depth + 1) constArgs warpIdx
+    return (a &&& b) &&& fullWarpMask32
+  return 0
+
 def computePtxBbMask (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat)) (bbStart : Nat)
     (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Nat := Id.run do
   let mut mask := fullWarpMask32
   for (brPc, pr, isTaken) in dominatingCondBranches k cfg bbStart do
-    let neg := pr.startsWith "@!"
-    let preg := if neg then fastSlice pr 2 pr.utf8ByteSize else fastSlice pr 1 pr.utf8ByteSize
-    if let some pm := evalPtxPredMask k cfg allDefs preg brPc 0 constArgs warpIdx then
-      let taken := if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm
-      let edgeMask := if isTaken then taken else fullWarpMask32 ^^^ (taken &&& fullWarpMask32)
-      mask := mask &&& edgeMask
+    match evalPtxGuardToken k cfg allDefs pr brPc constArgs warpIdx with
+    | some taken =>
+        let edgeMask := if isTaken then taken else fullWarpMask32 ^^^ (taken &&& fullWarpMask32)
+        mask := mask &&& edgeMask
+    | none =>
+        if !isTaken && !pr.startsWith "@!" && pr.startsWith "@" then
+          let preg := fastSlice pr 1 pr.utf8ByteSize
+          let mustTaken := evalPtxPredMustTrue k cfg allDefs preg brPc 0 constArgs warpIdx
+          if mustTaken != 0 then
+            mask := mask &&& (fullWarpMask32 ^^^ (mustTaken &&& fullWarpMask32))
       if mask == 0 then return 0
   return mask
 
@@ -1094,20 +1187,14 @@ def computePtxActiveMaskCached (k : ParsedPtxKernel) (cfg : PtxCfg)
   -- Account for dominating predicated `exit`/`ret` instructions (surviving lanes are `¬ taken`)
   if mask != 0 then
     for (exPc, pr) in dominatingPredExits k cfg pcI do
-      let neg := pr.startsWith "@!"
-      let preg := if neg then fastSlice pr 2 pr.utf8ByteSize else fastSlice pr 1 pr.utf8ByteSize
-      if let some pm := evalPtxPredMask k cfg allDefs preg exPc 0 constArgs warpIdx then
-        let exited := if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm
+      if let some exited := evalPtxGuardToken k cfg allDefs pr exPc constArgs warpIdx then
         mask := mask &&& (fullWarpMask32 ^^^ (exited &&& fullWarpMask32))
         if mask == 0 then break
   if mask != 0 then
     let ins := k.insts[pcI]!
     if let some p0 := ins.pred then
-      let p := trimS p0
-      let neg := p.startsWith "@!"
-      let preg := if neg then fastSlice p 2 p.utf8ByteSize else fastSlice p 1 p.utf8ByteSize
-      if let some pm := evalPtxPredMask k cfg allDefs preg pcI 0 constArgs warpIdx then
-        mask := mask &&& (if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm)
+      if let some pm := evalPtxGuardToken k cfg allDefs p0 pcI constArgs warpIdx then
+        mask := mask &&& pm
   return (mask, cache)
 
 /-- True when `pcI` is guarded by an `@p` instruction predicate or a dominating conditional
@@ -1138,7 +1225,7 @@ private partial def ptxOperandIsWarpUniform (k : ParsedPtxKernel) (cfg : PtxCfg)
     else if (parseIntConst? t).isSome then true
     else if !t.startsWith "%" then true
     else
-      let rdefs := reachingDefs allDefs cfg t usePc
+      let rdefs := reachingDefs k allDefs cfg t usePc
       if rdefs.isEmpty then false
       else rdefs.all fun dPc =>
         if dPc ≥ k.insts.size || visitedPcs.contains dPc then false
@@ -1174,31 +1261,38 @@ private partial def ptxOperandIsWarpUniform (k : ParsedPtxKernel) (cfg : PtxCfg)
                 ptxOperandIsWarpUniform k cfg allDefs s dPc (depth + 1) vis'
             else false
 
-/-- True whenever an instruction-level predicate guard `@p`/`@!p`, a dominating conditional
-    branch `@p bra` (excluding explicit warp-uniform `bra.uni`), or a dominating predicated
-    `exit`/`ret` at `pcI` failed static predicate resolution (`evalPtxPredMask = none`) and
-    is not provably warp-uniform, meaning the active mask at `pcI` is a conservative superset
-    of an unknown dynamic subset mask that can trigger Hopper `allQuadsLe2` phase compaction. -/
-def hasAnyUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
+/-- Classify the cause of any unresolved non-uniform guard at `pcI`:
+    `"direct_pred"` | `"pred_exit"` | `"cond_branch"` | `"none"`. -/
+def unresolvedPtxGuardCause (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat)) (pcI : Nat)
-    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Bool := Id.run do
+    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : String := Id.run do
   let checkPred (pr : String) (atPc : Nat) : Bool :=
     let p := trimS pr
     let neg := p.startsWith "@!"
     let preg := if neg then fastSlice p 2 p.utf8ByteSize else fastSlice p 1 p.utf8ByteSize
-    if (evalPtxPredMask k cfg allDefs preg atPc 0 constArgs warpIdx).isNone then
+    if (evalPtxGuardToken k cfg allDefs pr atPc constArgs warpIdx).isNone then
       !ptxOperandIsWarpUniform k cfg allDefs preg atPc 0 {}
     else false
   if pcI < k.insts.size then
     if let some p0 := k.insts[pcI]!.pred then
-      if checkPred p0 pcI then return true
+      if checkPred p0 pcI then return "direct_pred"
     for (exPc, pr) in dominatingPredExits k cfg pcI do
-      if checkPred pr exPc then return true
+      if checkPred pr exPc then return "pred_exit"
     if pcI < cfg.pcToBb.size then
       for (brPc, pr, _) in dominatingCondBranches k cfg cfg.pcToBb[pcI]! do
         if brPc < k.insts.size && !k.insts[brPc]!.opcode.startsWith "bra.uni" then
-          if checkPred pr brPc then return true
-  return false
+          if checkPred pr brPc then return "cond_branch"
+  return "none"
+
+/-- True whenever an instruction-level predicate guard `@p`/`@!p`, a dominating conditional
+    branch `@p bra` (excluding explicit warp-uniform `bra.uni`), or a dominating predicated
+    `exit`/`ret` at `pcI` failed static predicate resolution (`evalPtxGuardToken = none`) and
+    is not provably warp-uniform, meaning the active mask at `pcI` is a conservative superset
+    of an unknown dynamic subset mask that can trigger Hopper `allQuadsLe2` phase compaction. -/
+def hasAnyUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (pcI : Nat)
+    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Bool :=
+  unresolvedPtxGuardCause k cfg allDefs pcI constArgs warpIdx != "none"
 
 
 end TileCert.Isa
