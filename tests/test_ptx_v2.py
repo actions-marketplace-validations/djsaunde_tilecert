@@ -271,7 +271,7 @@ $L_LOOP:
     r_cert = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_100a", "--emit-cert", str(cert_path)])
     assert r_cert.returncode == 1 and cert_path.exists()
     cert_txt = verify_lean_cert(cert_path)
-    assert "MaskedBankConflictFree" in cert_txt
+    assert "ValidatedNvidiaBankConflictFree" in cert_txt
 
 
 def test_ptx_ldmatrix_x1_x2_inactive_lanes_and_b256_arch_guards(tmp_path: Path):

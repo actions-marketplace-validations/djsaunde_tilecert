@@ -2286,6 +2286,65 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                   rw [hfun]
                   exact (compactedBankConflictFree_add_wordAligned kind w fullWarpMask32 _ u.toNat hu4).mpr hbcf
 
+/-- **Non-Vacuity / Address-Definedness Spec (`AllPtxSitesDefinedMultiLane`):**
+    Asserts that at every reached `smemMem` instruction with more than one active lane
+    (`isAtMostOneLane32 = false`), the concrete address operand evaluates to `some va`
+    (so the `none => True` fallback of `AllPtxSitesBcf` is provably unreachable). -/
+def AllPtxSitesDefinedMultiLane : PtxWarpState → List PtxInstr → Prop
+  | _, [] => True
+  | st, ins :: rest =>
+      (match ins with
+       | .smemMem _ _ _ guard addrOp _ =>
+           isAtMostOneLane32 (st.evalGuardMask guard) = false → (st.evalOperand addrOp).isSome = true
+       | _ => True) ∧
+      AllPtxSitesDefinedMultiLane (stepPtxInstr st ins) rest
+
+/-- **Non-Vacuity Lemma (`checkPtxSiteOk_defined`):**
+    Whenever `checkPtxSiteOk` succeeds on an abstract site and the dynamic mask activates more than
+    one lane, any concrete address concretizing `absAddr` is provably `some va` (never `none`). -/
+theorem checkPtxSiteOk_defined (kind : AccessKind) (w : AccessWidth) (off : Int)
+    (dynMask : Nat) (absMask? : Option Nat) (absAddr : AbsLaneVal 32) (dynAddr : Option LaneVec32) (base : UInt32)
+    (hmaskExact : ∀ m, absMask? = some m → ∀ l : Fin 32, laneActive32 dynMask l = laneActive32 m l)
+    (hop : absAddr.Concretizes base dynAddr)
+    (hhere : checkPtxSiteOk kind w off absMask? absAddr = true)
+    (hmulti : isAtMostOneLane32 dynMask = false) :
+    dynAddr.isSome = true := by
+  have hmaskEq : ∀ m, absMask? = some m → isAtMostOneLane32 m = false := by
+    intro m hm
+    have hbit : ∀ i : Nat, i < 32 → dynMask.testBit i = m.testBit i := by
+      intro i hi
+      simpa [laneActive32] using hmaskExact m hm ⟨i, hi⟩
+    have hlo : dynMask &&& fullWarpMask32 = m &&& fullWarpMask32 := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      simp only [Nat.testBit_and]
+      by_cases hi : i < 32
+      · rw [hbit i hi]
+      · have hzero : fullWarpMask32.testBit i = false := by
+          unfold fullWarpMask32
+          rw [Nat.testBit_two_pow_sub_one]
+          exact decide_eq_false (by omega)
+        simp [hzero]
+    unfold isAtMostOneLane32 at hmulti ⊢
+    rw [← hlo]
+    exact hmulti
+  cases dynAddr with
+  | some _ => rfl
+  | none =>
+      exfalso
+      unfold checkPtxSiteOk at hhere
+      cases absMask? with
+      | some absMask =>
+          have hmf := hmaskEq absMask rfl
+          simp only [hmf, Bool.false_eq_true, ite_false] at hhere
+          cases absAddr with
+          | top => cases hhere
+          | exact _ | shifted _ | aligned _ _ | uniform => exact hop
+      | none =>
+          cases absAddr with
+          | top => cases hhere
+          | exact _ | shifted _ | aligned _ _ | uniform => exact hop
+
 /-- **End-to-End Soundness Theorem for Parsed NVPTX ASTs (`checkPtxAstBcf_sound`):**
     If `checkPtxAstBcf abs prog = true` (with `7 ≤ abs.alignBits ≤ 31`, e.g., 128B alignment
     `alignBits = 7` or 1024B SW128 alignment `alignBits = 10`), then for EVERY

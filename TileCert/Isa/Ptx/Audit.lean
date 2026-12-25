@@ -37,9 +37,13 @@ structure PtxParamSiteResult where
   periodicityProved : Bool := true
   param2Name        : Option String := none
   alignStep2        : Nat := 1
-  proofMethod       : String := "periodic_exact"
-  bvCertExpr?       : Option String := none
-  forceCompacted    : Bool := false
+  proofMethod         : String := "periodic_exact"
+  bvCertExpr?         : Option String := none
+  forceCompacted      : Bool := false
+  inValidatedEnvelope : Bool := true
+  bvAllDistinct       : Bool := false
+  bvLaneConst         : Bool := false
+  bvShiftAligned4?    : Option (String × Nat × String) := none
   deriving Repr
 
 /-- Find the largest alignment divisor `s ∈ [16, 8, 4, 2, 1]` that divides EVERY aligned
@@ -1312,7 +1316,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         kind := kind,
         hasUnresolvedGuard := unresolvedGuard,
         unresolvedGuardCause := guardCause,
-        compactionTriggered := compTrig
+        compactionTriggered := compTrig,
+        inValidatedEnvelope := !outsideEnvelope
       }
       if !bcf then
         -- Any concrete conflicting path immediately flags the site (even alongside opaque siblings).
@@ -1371,6 +1376,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv then
                 expr.toBv32Lean? [(pv, "p")]
               else none
+            let bvSh4? :=
+              if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && w.wordsPerLane == 1 then
+                expr.extractBv32Aligned4Shift? [(pv, "p")]
+              else none
+            let isLaneConst := !expr.hasL
             -- Check exact full-32-bit periodicity first (preserves both banks AND word-level
             -- broadcasts), then fall back to low-7-bit bank periodicity (valid ONLY when
             -- broadcast-invariant or strictly bank-distinct with zero broadcasts relied upon).
@@ -1499,19 +1509,28 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   | _, _ => none
             match uniformAbs? with
             | some (analysis, preStr, origAlignStep) =>
+                let envOk := !analysis.outsideNvidiaEnvelope
+                if !envOk then
+                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
+                let finalPre := if envOk then preStr else preStr ++ " (outside validated NVIDIA wide-load envelope)"
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
                   isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
                   inLoop := inLp, paramName := analysis.paramName,
                   modulus := analysis.modulus, alignStep := origAlignStep,
-                  verdict := analysis.verdict, precondition := preStr,
+                  verdict := analysis.verdict, precondition := finalPre,
                   goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
                   worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
-                  periodicityProved := true, param2Name := none,
-                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr?,
-                  forceCompacted := useCompacted
+                  periodicityProved := envOk, param2Name := none,
+                  proofMethod := if envOk then "uniform_abstracted" else "outside_nvidia_envelope",
+                  bvCertExpr? := bvExpr?,
+                  forceCompacted := useCompacted,
+                  inValidatedEnvelope := envOk,
+                  bvAllDistinct := analysis.allGoodBankDistinct,
+                  bvLaneConst := isLaneConst,
+                  bvShiftAligned4? := bvSh4?
                 }
             | none =>
                 let basePeriod := exactPeriod?.getD 128
@@ -1541,18 +1560,26 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 let maxSamp := if fullGridTested then max 128 neededSamples else 16
                 let analysis := analyzeNvidiaSymbolicParamLoop cleanName kind w activeMask
                   (fun pVal kVal l => expr.evalWithParam pv pVal l.val kVal) paramStep kIters effPeriod maxSamp useCompacted
+                let envOk := !analysis.outsideNvidiaEnvelope
+                if !envOk then
+                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
                 let exactAff? : Option (Nat × Nat) :=
-                  if !useCompacted && !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && expr.hasL then
+                  if envOk && !useCompacted && !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && expr.hasL then
                     expr.matchExactAffineCol? pv
                   else none
                 let isPer :=
-                  fullGridTested &&
+                  envOk && fullGridTested &&
                   (fullWordPeriodic || broadcastInvariant ||
                    (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct) ||
                    (analysis.verdict == .alwaysConflict && exactAff?.isSome))
-                let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                let proofMeth :=
+                  if !envOk then "outside_nvidia_envelope"
+                  else if isPer then "periodic_exact"
+                  else "bounded_sample"
                 let preStr :=
-                  if !isPer then
+                  if !envOk then
+                    analysis.precondition ++ " (outside validated NVIDIA wide-load envelope: partial wide-load broadcast)"
+                  else if !isPer then
                     analysis.precondition ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
                   else if analysis.verdict == .alwaysConflict && !fullWordPeriodic && !broadcastInvariant && exactAff?.isSome then
                     "unsatisfiable in Nat without overflow (conflicts for every non-zero stride)"
@@ -1563,7 +1590,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 let affCol? : Option (Nat × Nat) :=
                   if isPer && effPeriod ≤ 128 then exactAff? else none
                 let goodSample? : Option (Nat × Array Nat) :=
-                  match analysis.goodResidues.head? with
+                  if !envOk then none
+                  else match analysis.goodResidues.head? with
                   | some r0 =>
                       let p0 := r0 + analysis.modulus
                       some (p0, mapLanes32 fun l => expr.evalWithParam pv p0 l 0)
@@ -1580,7 +1608,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   kind := kind, affineColBase? := affCol?, sampleGoodAddrs? := goodSample?,
                   periodicityProved := isPer, param2Name := none,
                   proofMethod := proofMeth, bvCertExpr? := bvExpr?,
-                  forceCompacted := useCompacted
+                  forceCompacted := useCompacted,
+                  inValidatedEnvelope := envOk,
+                  bvAllDistinct := analysis.allGoodBankDistinct,
+                  bvLaneConst := isLaneConst,
+                  bvShiftAligned4? := bvSh4?
                 }
             break
         | some [pv1, pv2] =>
@@ -1597,6 +1629,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv then
                 expr.toBv32Lean? [(pv1, "p1"), (pv2, "p2")]
               else none
+            let bvSh42? :=
+              if !expr.hasK && !expr.hasK2 && !expr.hasStage && !expr.hasExtraIv && w.wordsPerLane == 1 then
+                expr.extractBv32Aligned4Shift? [(pv1, "p1"), (pv2, "p2")]
+              else none
+            let isLaneConst2 := !expr.hasL
             let fullBits? := expr.reqParamBits 32
             let fullPeriod? : Option Nat :=
               match fullBits? with
@@ -1617,7 +1654,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               | some fp => some fp
               | none => bankPeriod?
             -- Try sound warp-uniform abstraction first for non-periodic 2-param sites (e.g. TensorRT-LLM moeRebalanceTma)
-            let uniformAbs2? : Option (ParamVerdict × Nat × Nat × Nat × Option Nat × String) :=
+            let uniformAbs2? : Option (ParamVerdict × Nat × Nat × Nat × Option Nat × String × Bool × Bool) :=
               if exactPeriod?.isSome then none
               else
                 let (absExpr, absSubs) := expr.abstractUniformNonPeriodic 7
@@ -1661,7 +1698,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                                 s!"∀ ({clean1}, {clean2}): always bank-conflict-free (proved via warp-uniform abstraction)"
                               else
                                 "unsatisfiable (conflicts for every value; proved via warp-uniform abstraction)"
-                            some (a.verdict, a.modulus, 1, a.worstWay, a.worstWitness, pre)
+                            some (a.verdict, a.modulus, 1, a.worstWay, a.worstWitness, pre, !a.outsideNvidiaEnvelope, a.allGoodBankDistinct)
                           else none
                         else none
                       else none
@@ -1712,26 +1749,34 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                                 s!"∀ ({clean1}, {clean2}): always bank-conflict-free (proved via warp-uniform abstraction)"
                               else
                                 "unsatisfiable (conflicts for every value; proved via warp-uniform abstraction)"
-                            some (a2.verdict, a2.modulus, 1, a2.worstWay, a2.worstWitness.map Prod.fst, pre)
+                            some (a2.verdict, a2.modulus, 1, a2.worstWay, a2.worstWitness.map Prod.fst, pre, !a2.outsideNvidiaEnvelope, a2.allGoodBankDistinct)
                           else none
                         else none
                       else none
                   | _, _ => none
             match uniformAbs2? with
-            | some (verd, modV, st1, wWay, wWit, preStr) =>
+            | some (verd, modV, st1, wWay, wWit, preStr, envOk2, allDist2) =>
+                if !envOk2 then
+                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
+                let finalPre2 := if envOk2 then preStr else preStr ++ " (outside validated NVIDIA wide-load envelope)"
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
                   isStore := isSt, activeMask := activeMask, activeLanes := activeLanes,
                   inLoop := inLp, paramName := clean1,
                   modulus := modV, alignStep := st1,
-                  verdict := verd, precondition := preStr,
+                  verdict := verd, precondition := finalPre2,
                   goodResidues := [], badResidues := [],
                   worstWay := wWay, worstWitness := wWit,
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
-                  periodicityProved := true, param2Name := some clean2,
-                  proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr2?,
-                  forceCompacted := useCompacted
+                  periodicityProved := envOk2, param2Name := some clean2,
+                  proofMethod := if envOk2 then "uniform_abstracted" else "outside_nvidia_envelope",
+                  bvCertExpr? := bvExpr2?,
+                  forceCompacted := useCompacted,
+                  inValidatedEnvelope := envOk2,
+                  bvAllDistinct := allDist2,
+                  bvLaneConst := isLaneConst2,
+                  bvShiftAligned4? := bvSh42?
                 }
             | none =>
                 let basePeriod := exactPeriod?.getD 128
@@ -1777,13 +1822,20 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 let maxAx := if fullGridTested then 32 else 4
                 let a2 := analyzeNvidiaSymbolicParam2 clean1 clean2 kind w activeMask
                   (fun v1 v2 kVal l => expr.evalWithParam2 pv1 pv2 v1 v2 l.val kVal) step1 step2 kIters effP1 effP2 maxAx useCompacted
+                let envOk2 := !a2.outsideNvidiaEnvelope
+                if !envOk2 then
+                  warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean parametric certification"
                 let isPer :=
-                  fullGridTested &&
+                  envOk2 && fullGridTested &&
                   (fullWordPeriodic || broadcastInvariant ||
                    (a2.verdict != .alwaysConflict && a2.allGoodBankDistinct))
-                let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                let proofMeth :=
+                  if !envOk2 then "outside_nvidia_envelope"
+                  else if isPer then "periodic_exact"
+                  else "bounded_sample"
                 let preStr :=
-                  if isPer then a2.precondition
+                  if !envOk2 then a2.precondition ++ " (outside validated NVIDIA wide-load envelope: partial wide-load broadcast)"
+                  else if isPer then a2.precondition
                   else a2.precondition ++ " (bounded sample: non-periodic or broadcast-dependent op on param)"
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
@@ -1798,7 +1850,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   periodicityProved := isPer, param2Name := some clean2,
                   alignStep2 := a2.step2,
                   proofMethod := proofMeth, bvCertExpr? := bvExpr2?,
-                  forceCompacted := useCompacted
+                  forceCompacted := useCompacted,
+                  inValidatedEnvelope := envOk2,
+                  bvAllDistinct := a2.allGoodBankDistinct,
+                  bvLaneConst := isLaneConst2,
+                  bvShiftAligned4? := bvSh42?
                 }
             break
         | _ => pure ()

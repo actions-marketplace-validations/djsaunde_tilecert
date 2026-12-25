@@ -399,7 +399,7 @@ L_inner:
     assert len(s["iv_strides"]) == 3
     assert set(s["iv_strides"]) == {32, 64, 128}
     cert_txt = verify_lean_cert(cert)
-    assert "maskedBankConflictFree_affineList_of_check" in cert_txt
+    assert "validatedNvidiaBankConflictFree_affineList_of_check" in cert_txt
 
 
 def test_amd_diamond_cfg_join_sound_and_precise() -> None:

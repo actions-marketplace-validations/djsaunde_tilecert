@@ -162,7 +162,7 @@ arch = sm_120
     assert r.returncode == 0, r.stderr
     assert cert_path.exists()
     cert_txt = verify_lean_cert(cert_path)
-    assert "MaskedBankConflictFree .load .b128" in cert_txt
+    assert "ValidatedNvidiaBankConflictFree .load .b128" in cert_txt
 
 
 def test_sass_sm120_pipelined_uiadd3_voteu_and_predicated_ldgsts(tmp_path: Path):
@@ -1438,7 +1438,7 @@ def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path, verify_lean_cert)
     code_body = "\n".join(code_lines)
     assert "sorry" not in code_body and "native_decide" not in code_body
     assert "import TileCert.Isa.Soundness" in cert_text
-    assert "MaskedBankConflictFree" in cert_text
+    assert "ValidatedNvidiaBankConflictFree" in cert_text
     assert "MaskedWarpByteWriteRaceFree" in cert_text
     assert "IdempotentWarpByteStoreSafe" in cert_text
     assert "checkIdempotentBroadcastStore_sound" in cert_text

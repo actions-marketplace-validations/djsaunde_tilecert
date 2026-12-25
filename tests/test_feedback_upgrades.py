@@ -1723,7 +1723,79 @@ ret;
         )
         assert rcp != 0 and kp["smem_sites_sliced"] == 0
         assert any("Outside silicon-validated NVIDIA envelope" in w for w in kp.get("warnings", []))
-        assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "MaskedBankConflictFree" not in ctp
+        assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "ValidatedNvidiaBankConflictFree" not in ctp and "MaskedBankConflictFree" not in ctp
+
+    # 6b. F1 SASS paired-broadcast counterexample (`16*floor(l/2)` under `LDS.128`):
+    #     MUST fail closed outside `inValidatedNvidiaEnvelope` with warning and zero BCF certs!
+    sass_pair = tmp_path / "pair.sass"
+    sass_cert = tmp_path / "pair_sass.lean"
+    sass_pair.write_text(
+        "\tcode for sm_86\n\t\tFunction : paired\n"
+        "        /*0000*/  S2R R0, SR_TID.X ;\n"
+        "        /*0010*/  SHF.R.U32.HI R1, RZ, 0x1, R0 ;\n"
+        "        /*0020*/  LEA R2, R1, RZ, 0x4 ;\n"
+        "        /*0030*/  LDS.128 R4, [R2] ;\n"
+        "        /*0040*/  EXIT ;\n"
+    )
+    rs = subprocess.run(
+        [str(bin_path), "audit-sass", str(sass_pair), "--json", "--emit-cert", str(sass_cert)],
+        capture_output=True, text=True, check=False,
+    )
+    ds = json.loads(rs.stdout)["kernels"][0]
+    assert ds["conflicts"] == 1 and ds["sites"][0]["bank_conflict_free"] is False
+    assert any("Outside silicon-validated NVIDIA envelope" in w for w in ds.get("warnings", []))
+    sc_txt = sass_cert.read_text() if sass_cert.exists() else ""
+    assert "ValidatedNvidiaBankConflictFree" not in sc_txt and "MaskedBankConflictFree" not in sc_txt
+
+    # 6c. F1 parametric PTX paired-broadcast counterexample (`16*floor(l/2) + (off & 128)`):
+    #     MUST refuse `ALWAYS_BCF` and emit zero certificates!
+    altpair = """.version 8.7
+.target sm_86
+.address_size 64
+.visible .entry paired(.param .u32 off)
+.reqntid 32, 1, 1
+{
+  .shared .align 128 .b8 s[4096];
+  .reg .b32 %r<10>;
+  mov.u32 %r0, %laneid;
+  shr.u32 %r1, %r0, 1;
+  shl.b32 %r2, %r1, 4;
+  ld.param.u32 %r3, [off];
+  and.b32 %r4, %r3, 128;
+  add.u32 %r5, %r2, %r4;
+  ld.volatile.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+  ret;
+}
+"""
+    _, kap, ctap = _audit("altpair_param", altpair, arch="sm_86")
+    assert kap["parametric_sites"][0]["verdict"] != "ALWAYS_BCF"
+    assert kap["parametric_sites"][0]["proof_method"] == "outside_nvidia_envelope"
+    assert any("Outside silicon-validated NVIDIA envelope" in w for w in kap.get("warnings", []))
+    assert "theorem " not in ctap
+
+    # 6d. F2 lane-varying `cvta.to.shared` & `cvta.shared` counterexamples (`vptr.ptx` & `roll.ptx`):
+    #     MUST NEVER synthesize a uniform base register or emit `ptx_cfg_cert_theorem`!
+    vptr = """.version 8.7
+.target sm_90
+.address_size 64
+.visible .entry pointer_test(.param .u64 .ptr .shared .align 128 ptr)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<5>;
+  ld.param.u64 %rd0, [ptr];
+  mov.u32 %r1, %laneid;
+  mul.wide.u32 %rd1, %r1, 128;
+  add.u64 %rd2, %rd0, %rd1;
+  cvta.to.shared.u64 %rd3, %rd2;
+  ld.volatile.shared.u32 %r2, [%rd3];
+  ret;
+}
+"""
+    _, kvp, ctvp = _audit("vptr_cvta", vptr, arch="sm_90a")
+    assert kvp["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert kvp["parametric_sites"][0]["worst_way"] == 32
+    assert "ptx_cfg_cert_theorem" not in ctvp and "withBaseReg" not in ctvp
 
     # 7. Canonical NVVM-PTX subset gate for whole-CFG cert emission (`inCanonicalCfgSubset`):
     #    canonical NVVM PTX gets a whole-CFG cert, while non-canonical hand-written syntax

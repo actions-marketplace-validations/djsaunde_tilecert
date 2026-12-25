@@ -70,6 +70,7 @@ structure PtxSiteResult where
   hasUnresolvedGuard    : Bool := false
   unresolvedGuardCause  : String := "none"
   compactionTriggered   : Bool := false
+  inValidatedEnvelope   : Bool := true
   deriving Repr
 
 instance : Inhabited PtxSiteResult where

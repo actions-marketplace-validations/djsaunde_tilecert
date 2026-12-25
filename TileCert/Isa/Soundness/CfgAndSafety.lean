@@ -768,6 +768,64 @@ theorem ptx_cfg_cert_theorem (init : PtxCertAbsState) (cfg : List PtxCertCfgBloc
     (by dsimp [PtxCertWitnessState.toAbsState]; omega)
     hbi.1.2 nm base (by dsimp [PtxCertWitnessState.toAbsState]; rw [hwAlign]; exact halign) hbase dyn hwConc
 
+/-- **Non-Vacuity Corollary for String-Free NVPTX AST Certificates:**
+    Every multi-lane SMEM site checked by `checkPtxCertAstBcf` has a provably defined concrete
+    address (`some va`), so the `none => True` branch of `AllPtxSitesBcf` is unreachable. -/
+theorem checkPtxCertAstBcf_nonvacuous (nm : PtxNameMap) (abs : PtxCertAbsState) (prog : List PtxCertInstr)
+    (hlo : 7 ≤ abs.alignBits) (hhi : abs.alignBits ≤ 31)
+    (hchk : checkPtxCertAstBcf abs prog = true) :
+    ∀ (base : UInt32), base.toNat % 2 ^ abs.alignBits = 0 → base.toNat < 2 ^ 31 →
+    ∀ (dyn : PtxWarpState), abs.Concretizes nm base dyn →
+      AllPtxSitesDefinedMultiLane dyn (prog.map (PtxCertInstr.toPtxInstr nm)) := by
+  induction prog generalizing abs with
+  | nil => intro _ _ _ _ _; trivial
+  | cons ins rest ih =>
+      intro base halign hbase dyn hrel
+      simp only [checkPtxCertAstBcf, Bool.and_eq_true] at hchk
+      rcases hchk with ⟨hhere, hrest⟩
+      unfold AllPtxSitesDefinedMultiLane
+      constructor
+      · cases ins with
+        | smemMem w kind guard addrOp off =>
+            intro hmulti
+            exact checkPtxSiteOk_defined kind w off _ _ _ _ base
+              (abs.evalGuardMaskExact_sound nm dyn base guard hrel)
+              (abs.evalOperand_sound nm dyn base addrOp hrel) hhere hmulti
+        | _ => trivial
+      · have hbits' : (stepPtxCertAbs abs ins).alignBits = abs.alignBits :=
+          stepPtxCertAbs_alignBits abs ins
+        exact ih (stepPtxCertAbs abs ins) (by rw [hbits']; exact hlo) (by rw [hbits']; exact hhi) hrest
+          base (by rw [hbits']; exact halign) hbase (stepPtxInstr dyn (ins.toPtxInstr nm))
+          (stepPtxCertAbs_sound nm abs dyn base ins (by omega) halign hrel)
+
+/-- **Non-Vacuity Corollary for Multi-Block NVPTX CFG Certificates (`ptx_cfg_cert_nonvacuous`):**
+    If `checkPtxCertCfgBcf init cfg witnesses = true`, then at EVERY reachable CFG block and
+    EVERY multi-lane SMEM instruction (`isAtMostOneLane32 = false`), the dynamic address operand
+    provably evaluates to `some va` (non-vacuous `AllPtxSitesBcf`). -/
+theorem ptx_cfg_cert_nonvacuous (init : PtxCertAbsState) (cfg : List PtxCertCfgBlock)
+    (witnesses : List PtxCertWitnessState)
+    (hchk : checkPtxCertCfgBcf init cfg witnesses = true) :
+    ∀ (nm : PtxNameMap) (base : UInt32),
+      base.toNat % 2 ^ init.alignBits = 0 → base.toNat < 2 ^ 31 →
+      ∀ (initDyn : PtxWarpState), init.Concretizes nm base initDyn →
+      ∀ (n pc : Nat) (dyn : PtxWarpState),
+        PtxCfgReachable (cfg.map (PtxCertCfgBlock.toPtxCfgBlock nm)) initDyn n pc dyn →
+        ∀ blk, cfg[pc]? = some blk →
+          AllPtxSitesDefinedMultiLane dyn (blk.instrs.map (PtxCertInstr.toPtxInstr nm)) := by
+  have hsound := ptx_cfg_cert_theorem init cfg witnesses hchk
+  unfold checkPtxCertCfgBcf at hchk
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨hlo, hhi⟩, _⟩, _⟩, _⟩, hblks⟩
+  have hblks' := (listAllIdxAux_eq_true_iff _ 0 cfg).mp hblks
+  intro nm base halign hbase initDyn hinit n pc dyn hreach blk hblk
+  rcases (hsound nm base halign hbase initDyn hinit n pc dyn hreach).1 with ⟨w, hw, hwConc⟩
+  have hbi := hblks' pc blk hblk
+  simp only [Nat.zero_add, hw, Bool.and_eq_true, beq_iff_eq] at hbi
+  exact checkPtxCertAstBcf_nonvacuous nm w.toAbsState blk.instrs
+    (by dsimp [PtxCertWitnessState.toAbsState]; omega)
+    (by dsimp [PtxCertWitnessState.toAbsState]; omega) hbi.1.2 base
+    (by dsimp [PtxCertWitnessState.toAbsState]; rw [hbi.1.1]; exact halign) hbase dyn hwConc
+
 /-- Finite-support string-free AMDGPU CFG witness with true bitwise-subset `EXEC` mask
     refinement (`amdExecMaskLeq`). -/
 structure AmdCertWitnessState where

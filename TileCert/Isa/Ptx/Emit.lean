@@ -245,11 +245,14 @@ private def compileSymExprToCert : SymPtxExpr → Nat → Option (List String ×
     and universal `∀ k : Nat` / `∀ k1 k2 stage : Nat` periodicity theorems for every
     bank-conflict-free SMEM site across the audited PTX kernels. -/
 def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : String := Id.run do
-  let hasBvCert := ks.any fun k =>
-    k.parametricSites.any fun ps =>
-      ps.affineColBase?.isNone && ps.verdict == .alwaysBcf && ps.kind != .atomic &&
-      ps.bvCertExpr?.isSome &&
-      (match ps.accessWidth with | .b8 | .b16 | .b32 | .b64 | .b128 => true | _ => false)
+  let usesBvDecide (ps : PtxParamSiteResult) : Bool :=
+    ps.inValidatedEnvelope && ps.affineColBase?.isNone && ps.verdict == .alwaysBcf && ps.kind != .atomic &&
+    ps.bvCertExpr?.isSome && !ps.bvLaneConst && ps.bvShiftAligned4?.isNone &&
+    (match ps.accessWidth with
+     | .b8 | .b16 | .b32 => true
+     | .b64 | .b128 => ps.kind != .load || ps.bvAllDistinct
+     | _ => false)
+  let hasBvCert := ks.any fun k => k.parametricSites.any usesBvDecide
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
   let hasBarrierCert := ks.any fun k => !k.verifiedBarrierOps.isEmpty || !k.loopWarFindings.isEmpty
@@ -266,12 +269,17 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
     lines := lines.push "import TileCert.Isa.BarrierSoundness"
   if hasBvCert then
     lines := lines.push "import Std.Tactic.BVDecide"
+  let tcbNote :=
+    if hasBvCert then
+      "  Note: general `BitVec 32` theorems below invoke Lean's `bv_decide` (SAT+LRAT native verification)."
+    else
+      "  Zero `sorry`, zero `native_decide` (standard Lean axioms only)."
   lines := lines ++ #[
     "",
     "/-!",
     "  Auto-generated TileCert Proof-Carrying NVPTX Audit Certificate",
     "  Independently kernel-checkable via `lake env lean <this_file.lean>`.",
-    "  Zero `sorry`, zero `native_decide`.",
+    tcbNote,
     "-/",
     "",
     "open TileCert.Hardware TileCert.Isa",
@@ -309,9 +317,9 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
         if s.hasAlignedBase then
           lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (active_lanes={s.activeLanes}, explicit 128B base-alignment hypothesis). -/"
           lines := lines.push s!"theorem {thmName}{userAssumeBinders} (base : Nat) (hBase : base % 128 = 0) :"
-          lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + base) :="
-          lines := lines.push s!"  (TileCert.Hardware.maskedBankConflictFree_add_aligned128 {kindCtor} {wCtor} {s.activeMask} _ base hBase).mpr"
-          lines := lines.push s!"    ((fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide))"
+          lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + base) :="
+          lines := lines.push s!"  (TileCert.Hardware.validatedNvidiaBankConflictFree_add_aligned128 {kindCtor} {wCtor} {s.activeMask} _ base hBase).mpr"
+          lines := lines.push s!"    ((validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide))"
           lines := lines.push ""
           match k.alignedAssumptions with
           | [(alNm, al)] =>
@@ -326,9 +334,9 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 let alProof := if al == 128 then s!"h_assume_{alId}" else "(by omega)"
                 lines := lines.push s!"/-- Load-bearing user alignment certificate (`{alNm} % {al} = 0`) for `{s.opcode}` at pc={s.pc}. -/"
                 lines := lines.push s!"theorem {thmName}_aligned_assume{constBinders} (assume_{alId} : Nat) (h_assume_{alId} : assume_{alId} % {al} = 0) :"
-                lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + assume_{alId}) :="
-                lines := lines.push s!"  (TileCert.Hardware.maskedBankConflictFree_add_aligned128 {kindCtor} {wCtor} {s.activeMask} _ assume_{alId} {alProof}).mpr"
-                lines := lines.push s!"    ((fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide))"
+                lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + assume_{alId}) :="
+                lines := lines.push s!"  (TileCert.Hardware.validatedNvidiaBankConflictFree_add_aligned128 {kindCtor} {wCtor} {s.activeMask} _ assume_{alId} {alProof}).mpr"
+                lines := lines.push s!"    ((validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide))"
                 lines := lines.push ""
           | _ => pure ()
         else
@@ -341,8 +349,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
           else
             lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (active_lanes={s.activeLanes}). -/"
             lines := lines.push s!"theorem {thmName}{userAssumeBinders} :"
-            lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-            lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
+            lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+            lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
             lines := lines.push ""
         -- Emit AST-linked string-free `PtxCertInstr` soundness theorem via `ptx_ast_cert_theorem`
         let useShifted := s.hasAlignedBase && s.sampleAddrs.all (fun a => a < 2 ^ 31)
@@ -387,12 +395,12 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
         emitted := emitted + 1
       else if s.hasLoopIv && s.ivStrides.length ≥ 3 && s.affineStageStride?.isNone then
         let prod := s.ivStrides.foldl (fun acc st => acc * ptxPeriod128 st) 1
-        if prod ≤ 64 && checkAffineList128 kind w s.activeMask baseFn s.ivStrides then
+        if prod ≤ 64 && checkValidatedAffineList128 kind w s.activeMask baseFn s.ivStrides then
           let stridesLit := "[" ++ String.intercalate ", " (s.ivStrides.map toString) ++ "]"
           lines := lines.push s!"/-- Universally verified (`∀ ks : List Nat`) N-loop NVPTX `{s.opcode}` at pc={s.pc} (strides={s.ivStrides}). -/"
           lines := lines.push s!"theorem {thmName}_nloop_forall{userAssumeBinders} :"
-          lines := lines.push s!"    ∀ ks : List Nat, MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + affineDot ks {stridesLit}) :="
-          lines := lines.push s!"  maskedBankConflictFree_affineList_of_check {kindCtor} {wCtor} {s.activeMask} {stridesLit} _ (by decide)"
+          lines := lines.push s!"    ∀ ks : List Nat, ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + affineDot ks {stridesLit}) :="
+          lines := lines.push s!"  validatedNvidiaBankConflictFree_affineList_of_check {kindCtor} {wCtor} {s.activeMask} {stridesLit} _ (by decide)"
           lines := lines.push ""
           emitted := emitted + 1
       else if s.affineK2Stride?.isSome || s.affineStageStride?.isSome then
@@ -406,34 +414,38 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
             (List.range (ptxPeriod128 s1)).all fun k1 =>
               (List.range (ptxPeriod128 s2)).all fun k2 =>
                 (List.range nSt).all fun stg =>
+                  inValidatedNvidiaEnvelope kind w s.activeMask
+                    (fun l => baseFn l + k1 * s1 + k2 * s2 + (stg % nSt) * sStage) &&
                   (fastMaskedBankStats kind w s.activeMask
                     (fun l => baseFn l + k1 * s1 + k2 * s2 + (stg % nSt) * sStage)).1
           if okMulti then
             lines := lines.push s!"/-- Universally verified (`∀ k1 k2 stage : Nat`) NVPTX `{s.opcode}` at pc={s.pc} (s1={s1}B, s2={s2}B, stage_mod={nSt}). -/"
             lines := lines.push s!"theorem {thmName}_multi_forall{userAssumeBinders} :"
-            lines := lines.push s!"    ∀ k1 k2 stage : Nat, MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k1 * {s1} + k2 * {s2} + (stage % {nSt}) * {sStage}) :="
-            lines := lines.push s!"  maskedBankConflictFree_multiAffine_of_check {kindCtor} {wCtor} {s.activeMask} _ {s1} {s2} {sStage} {nSt} (by decide) (by decide)"
+            lines := lines.push s!"    ∀ k1 k2 stage : Nat, ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k1 * {s1} + k2 * {s2} + (stage % {nSt}) * {sStage}) :="
+            lines := lines.push s!"  validatedNvidiaBankConflictFree_multiAffine_of_check {kindCtor} {wCtor} {s.activeMask} _ {s1} {s2} {sStage} {nSt} (by decide) (by decide)"
             lines := lines.push ""
             emitted := emitted + 1
       else if let some st := s.affineKStride? then
         if st % 4 == 0 then
           let ok32 := (List.range 32).all fun kv =>
+            inValidatedNvidiaEnvelope kind w s.activeMask (fun l => baseFn l + kv * st) &&
             (fastMaskedBankStats kind w s.activeMask (fun l => baseFn l + kv * st)).1
           if ok32 then
             lines := lines.push s!"/-- Universally verified (`∀ k : Nat`) NVPTX `{s.opcode}` at pc={s.pc} (affine stride={st}B). -/"
             lines := lines.push s!"theorem {thmName}_forall_k{userAssumeBinders} :"
-            lines := lines.push s!"    ∀ k : Nat, MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k * {st}) :="
-            lines := lines.push s!"  maskedBankConflictFree_affine_forall_k_of_check32 {kindCtor} {wCtor} {s.activeMask} _ {st} (by decide) (by decide)"
+            lines := lines.push s!"    ∀ k : Nat, ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k * {st}) :="
+            lines := lines.push s!"  validatedNvidiaBankConflictFree_affine_forall_k_of_check32 {kindCtor} {wCtor} {s.activeMask} _ {st} (by decide) (by decide)"
             lines := lines.push ""
             emitted := emitted + 1
         else
           let ok128 := (List.range 128).all fun kv =>
+            inValidatedNvidiaEnvelope kind w s.activeMask (fun l => baseFn l + kv * st) &&
             (fastMaskedBankStats kind w s.activeMask (fun l => baseFn l + kv * st)).1
           if ok128 then
             lines := lines.push s!"/-- Universally verified (`∀ k : Nat`) NVPTX `{s.opcode}` at pc={s.pc} (affine stride={st}B). -/"
             lines := lines.push s!"theorem {thmName}_forall_k{userAssumeBinders} :"
-            lines := lines.push s!"    ∀ k : Nat, MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k * {st}) :="
-            lines := lines.push s!"  maskedBankConflictFree_affine_forall_k_of_check128 {kindCtor} {wCtor} {s.activeMask} _ {st} (by decide)"
+            lines := lines.push s!"    ∀ k : Nat, ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]! + k * {st}) :="
+            lines := lines.push s!"  validatedNvidiaBankConflictFree_affine_forall_k_of_check128 {kindCtor} {wCtor} {s.activeMask} _ {st} (by decide)"
             lines := lines.push ""
             emitted := emitted + 1
     -- Emit universal known-bits Hopper `wgmma` and Blackwell `tcgen05` `umma` descriptor certificates
@@ -483,6 +495,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
     let mut paramEmitted := 0
     for ps in k.parametricSites do
       if paramEmitted ≥ maxCertSites then break
+      if !ps.inValidatedEnvelope then continue
       let pTag := sanitizeIdent ps.paramName
       let pVar := s!"p_{pTag}"
       let pDoc := sanitizeCommentStr ps.paramName
@@ -497,81 +510,95 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
             | .b32 =>
                 lines := lines.push s!"/-- Universally verified runtime parameter `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
                 lines := lines.push s!"theorem {thmName} ({pVar} : Nat) (hpre : ({pVar} * {sc}) % 8 = 4) :"
-                lines := lines.push s!"    BankConflictFree .b32 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
-                lines := lines.push s!"  (nvidia_col_stride_b32_bcf_iff {base} ({pVar} * {sc}) (by omega) (by omega)).mpr (by omega)"
+                lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} .b32 fullWarpMask32 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
+                lines := lines.push s!"  validatedNvidiaBankConflictFree_col_stride_b32 {kindCtor} (by decide) {base} ({pVar} * {sc}) (by omega) (by omega) (by omega)"
                 lines := lines.push ""
                 paramEmitted := paramEmitted + 1
             | .b64 =>
                 lines := lines.push s!"/-- Universally verified runtime parameter `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
                 lines := lines.push s!"theorem {thmName} ({pVar} : Nat) (hpre : ({pVar} * {sc}) % 16 = 8) :"
-                lines := lines.push s!"    BankConflictFree .b64 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
-                lines := lines.push s!"  nvidia_col_stride_b64_bcf {base} ({pVar} * {sc}) hpre"
+                lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} .b64 fullWarpMask32 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
+                lines := lines.push s!"  validatedNvidiaBankConflictFree_col_stride_b64 {kindCtor} (by decide) {base} ({pVar} * {sc}) hpre"
                 lines := lines.push ""
                 paramEmitted := paramEmitted + 1
             | .b128 =>
                 lines := lines.push s!"/-- Universally verified runtime parameter `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
                 lines := lines.push s!"theorem {thmName} ({pVar} : Nat) (hpre : ({pVar} * {sc}) % 32 = 16) :"
-                lines := lines.push s!"    BankConflictFree .b128 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
-                lines := lines.push s!"  nvidia_col_stride_b128_bcf {base} ({pVar} * {sc}) hpre"
+                lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} .b128 fullWarpMask32 (fun l : Fin 32 => {base} + l.val * ({pVar} * {sc})) :="
+                lines := lines.push s!"  validatedNvidiaBankConflictFree_col_stride_b128 {kindCtor} (by decide) {base} ({pVar} * {sc}) hpre"
                 lines := lines.push ""
                 paramEmitted := paramEmitted + 1
             | _ => pure ()
       | none =>
-          let emittedBv : Bool :=
-            if ps.verdict == .alwaysBcf && ps.kind != .atomic then
-              match ps.bvCertExpr?, ps.accessWidth with
-              | some _, .b8 | some _, .b16 | some _, .b32 => true
-              | some _, .b64 | some _, .b128 => true
-              | _, _ => false
-            else false
-          if emittedBv then
+          let alignHyp (pVar : String) (st : Nat) : String :=
+            if st > 1 && (st &&& (st - 1)) == 0 then
+              s!" (halign_{pVar} : ({pVar} &&& {st - 1}#32) = 0#32)"
+            else ""
+          let binders := match ps.param2Name with
+            | some _ => s!"(p1 p2 : BitVec 32){alignHyp "p1" ps.alignStep}{alignHyp "p2" ps.alignStep2}"
+            | none => s!"(p : BitVec 32){alignHyp "p" ps.alignStep}"
+          if ps.verdict == .alwaysBcf && ps.kind != .atomic && ps.bvCertExpr?.isSome && ps.bvLaneConst then
             let bvExpr := ps.bvCertExpr?.getD "0#32"
-            let alignHyp (pVar : String) (st : Nat) : String :=
-              if st > 1 && (st &&& (st - 1)) == 0 then
-                s!" (halign_{pVar} : ({pVar} &&& {st - 1}#32) = 0#32)"
-              else ""
-            let binders := match ps.param2Name with
-              | some _ => s!"(p1 p2 : BitVec 32){alignHyp "p1" ps.alignStep}{alignHyp "p2" ps.alignStep2}"
-              | none => s!"(p : BitVec 32){alignHyp "p" ps.alignStep}"
-            let bvFn := s!"(fun (l : BitVec 32) => {bvExpr})"
-            lines := lines.push s!"/-- Exact 32-bit `bv_decide` certificate over all `2^32` values of `{pDoc}` (`{preDoc}`, method={ps.proofMethod}) for `{ps.opcode}` at pc={ps.pc}. -/"
+            lines := lines.push s!"/-- Pure standard-axiom 32-bit uniform-broadcast certificate over all `2^32` values of `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
             lines := lines.push s!"theorem {thmName}_bv32 {binders} :"
-            lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun l => ({bvFn} (BitVec.ofNat 32 l.val)).toNat) := by"
+            lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun _ => ({bvExpr}).toNat) :="
+            lines := lines.push s!"  validatedNvidiaBankConflictFree_const {kindCtor} {wCtor} (by decide) {ps.activeMask} ({bvExpr}).toNat"
+            lines := lines.push ""
+            paramEmitted := paramEmitted + 1
+          else if let (true, some (shBase, shAmt, lnExpr)) := (ps.verdict == .alwaysBcf && ps.kind != .atomic && ps.accessWidth.wordsPerLane == 1, ps.bvShiftAligned4?) then
+            let shBv := s!"(if BitVec.ule 32#32 (BitVec.ofNat 32 {shAmt}) then 0#32 else ({shBase} <<< (BitVec.ofNat 32 {shAmt})))"
+            lines := lines.push s!"/-- Pure standard-axiom 32-bit aligned-shift certificate over all `2^32` values of `{pDoc}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
+            lines := lines.push s!"theorem {thmName}_bv32 {binders} :"
+            lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun l => ({shBv} + ((fun (l : BitVec 32) => {lnExpr}) (BitVec.ofNat 32 l.val))).toNat) :="
+            lines := lines.push s!"  validatedNvidiaBankConflictFree_bv32_w1_add_aligned4 {kindCtor} (by decide) {wCtor} rfl rfl rfl {ps.activeMask} {shBv} (bv32_shl_const_mod4_zero {shBase} {shAmt} (by decide) (by decide)) (fun (l : BitVec 32) => {lnExpr}) (by decide)"
+            lines := lines.push ""
+            paramEmitted := paramEmitted + 1
+          else if usesBvDecide ps then
+            let bvExpr := ps.bvCertExpr?.getD "0#32"
+            let bvFn := s!"(fun (l : BitVec 32) => {bvExpr})"
+            let wideEnvProof : List String :=
+              if ps.kind != .load then
+                ["  · exact Or.inl (by decide)"]
+              else
+                ["  · exact Or.inr (Or.inr (by intro i j hi hj hne; bv_decide))"]
+            lines := lines.push s!"/-- Exact 32-bit `bv_decide` certificate (SAT+LRAT native verification; enforces `inValidatedNvidiaEnvelope`) over all `2^32` values of `{pDoc}` (`{preDoc}`, method={ps.proofMethod}) for `{ps.opcode}` at pc={ps.pc}. -/"
+            lines := lines.push s!"theorem {thmName}_bv32 {binders} :"
+            lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun l => ({bvFn} (BitVec.ofNat 32 l.val)).toNat) := by"
             match ps.accessWidth with
             | .b8 | .b16 | .b32 =>
-                lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_w1 {kindCtor} (by decide) {wCtor} rfl rfl rfl {ps.activeMask} {bvFn}"
+                lines := lines.push s!"  apply validatedNvidiaBankConflictFree_of_bv32_w1 {kindCtor} (by decide) {wCtor} rfl rfl rfl {ps.activeMask} {bvFn}"
                 lines := lines.push "  intro i j hi hj"
                 lines := lines.push "  bv_decide"
             | .b64 =>
                 if ps.forceCompacted || ps.accessWidth.loadCompacts ps.kind ps.activeMask then
-                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                  lines := lines.push "  intro i j wi wj hi hj"
-                  lines := lines.push "  bv_decide"
+                  lines := lines.push s!"  apply validatedNvidiaBankConflictFree_of_bv32_b64_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines ++ wideEnvProof.toArray
+                  lines := lines.push "  · intro i j wi wj hi hj; bv_decide"
                 else
-                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                  lines := lines.push "  intro i j wi wj hph hi hj"
-                  lines := lines.push "  bv_decide"
+                  lines := lines.push s!"  apply validatedNvidiaBankConflictFree_of_bv32_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines ++ wideEnvProof.toArray
+                  lines := lines.push "  · intro i j wi wj hph hi hj; bv_decide"
             | .b128 =>
                 if ps.forceCompacted || ps.accessWidth.loadCompacts ps.kind ps.activeMask then
-                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                  lines := lines.push "  intro i j wi wj hph hi hj"
-                  lines := lines.push "  bv_decide"
+                  lines := lines.push s!"  apply validatedNvidiaBankConflictFree_of_bv32_b128_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines ++ wideEnvProof.toArray
+                  lines := lines.push "  · intro i j wi wj hph hi hj; bv_decide"
                 else
-                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                  lines := lines.push "  intro i j wi wj hph hi hj"
-                  lines := lines.push "  bv_decide"
+                  lines := lines.push s!"  apply validatedNvidiaBankConflictFree_of_bv32_b128 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines ++ wideEnvProof.toArray
+                  lines := lines.push "  · intro i j wi wj hph hi hj; bv_decide"
             | _ => pure ()
             lines := lines.push ""
             paramEmitted := paramEmitted + 1
           else
             match ps.sampleGoodAddrs? with
             | some (p0, addrs) =>
-                if addrs.size == 32 then
+                if addrs.size == 32 && fastInValidatedNvidiaEnvelopeArr ps.kind ps.accessWidth ps.activeMask addrs then
                   let arrStr := String.intercalate ", " (addrs.toList.map toString)
                   lines := lines.push s!"/-- Verified clean witness `{pDoc} = {p0}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
                   lines := lines.push s!"theorem {thmName}_witness :"
-                  lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-                  lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {ps.activeMask} _).mp (by decide)"
+                  lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kindCtor} {wCtor} {ps.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+                  lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kindCtor} {wCtor} {ps.activeMask} _).mp (by decide)"
                   lines := lines.push ""
                   paramEmitted := paramEmitted + 1
             | none => pure ()

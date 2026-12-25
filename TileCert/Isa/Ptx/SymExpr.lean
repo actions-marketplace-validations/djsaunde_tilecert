@@ -994,6 +994,38 @@ def SymPtxExpr.hasL : SymPtxExpr → Bool
   | .prmt a b sel => a.hasL || b.hasL || sel.hasL
   | .shfl _ src _ _ => src.hasL
 
+/-- Match a lane-independent `BitVec 32` shift-left by constant `2 ≤ s < 32` (`base <<< s`),
+    returning `(baseBvStr, s)` so `bv32_shl_const_mod4_zero` discharges `shift.toNat % 4 = 0`
+    using only standard Lean axioms (zero `bv_decide`). -/
+private def SymPtxExpr.matchUniformShl4Bv32? (pMap : List (String × String)) :
+    SymPtxExpr → Option (String × Nat)
+  | .bin .shl base (.const s) =>
+      if !base.hasL && 2 ≤ s && s < 32 then
+        base.toBv32Lean? pMap |>.map fun sb => (sb, s)
+      else none
+  | _ => none
+
+/-- Decompose a `k`-free `SymPtxExpr` into `(shiftBaseBvStr, shiftAmt, laneBvStr)` when it has
+    the exact form `(uniformBase <<< s) + laneOnly` (or `laneOnly + (uniformBase <<< s)`)
+    with `2 ≤ s < 32`, enabling pure standard-axiom single-word parametric certificates via
+    `validatedNvidiaBankConflictFree_bv32_w1_add_aligned4` (zero `bv_decide` / zero native axioms). -/
+def SymPtxExpr.extractBv32Aligned4Shift? (pMap : List (String × String)) :
+    SymPtxExpr → Option (String × Nat × String)
+  | .bin .add a b =>
+      match a.matchUniformShl4Bv32? pMap with
+      | some (sb, s) =>
+          if b.paramVars? == some [] then
+            b.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
+          else none
+      | none =>
+          match b.matchUniformShl4Bv32? pMap with
+          | some (sb, s) =>
+              if a.paramVars? == some [] then
+                a.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
+              else none
+          | none => none
+  | _ => none
+
 def SymPtxExpr.stageMod? : SymPtxExpr → Option Nat
   | .stage m => if m > 0 then some m else none
   | .const _ | .var _ | .k2 | .iv _ | .argAligned _ _ => none

@@ -177,6 +177,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         }
         match evalSmemSiteConcrete st ins kind width with
         | some ev =>
+            if !ev.inValidatedEnvelope then
+              warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc=0x{Nat.toDigits 16 ins.pc |> String.ofList} ({op}): refusing clean certification"
             if !ev.bankConflictFree then conflictSites := conflictSites + 1
             if ev.misaligned || ev.writeRace then errorSites := errorSites + 1
             -- Detect split `LDS.32` pairs (e.g. `FBGEMM#6979` broken `LDS.64` alignment)
@@ -200,6 +202,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               maxWay := ev.maxWay, excessWavefronts := ev.excessWavefronts,
               misaligned := ev.misaligned, writeRace := ev.writeRace,
               idempotentRedMask := ev.idempotentRedMask,
+              inValidatedEnvelope := ev.inValidatedEnvelope,
               hasParamBase := ev.hasParamBase, resolved := true,
               sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
             }
@@ -242,12 +245,20 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                         if allCoeffUniform then max paramStep (128 / coeffGcd)
                         else max paramStep (128 / coeffGcd)
                       let analysis := analyzeNvidiaSymbolicParam pname kind width mask evalAt paramStep effPeriod
+                      let envOk := !analysis.outsideNvidiaEnvelope
+                      if !envOk then
+                        warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc=0x{Nat.toDigits 16 ins.pc |> String.ofList} ({op}): refusing clean parametric certification"
                       let isPer :=
-                        allCoeffUniform ||
-                        (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct)
-                      let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                        envOk &&
+                        (allCoeffUniform ||
+                         (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct))
+                      let proofMeth :=
+                        if !envOk then "outside_nvidia_envelope"
+                        else if isPer then "periodic_exact"
+                        else "bounded_sample"
                       let preStr :=
-                        if isPer then analysis.precondition
+                        if !envOk then analysis.precondition ++ " (outside validated NVIDIA wide-load envelope)"
+                        else if isPer then analysis.precondition
                         else analysis.precondition ++ " (bounded sample: broadcast-dependent op on param)"
                       parametricSites := parametricSites.push {
                         pc := ins.pc, opcode := op, kind, accessWidth := width,
@@ -259,6 +270,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                         goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
                         worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
                         periodicityProved := isPer, proofMethod := proofMeth,
+                        inValidatedEnvelope := envOk,
                         sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
                       }
                     else

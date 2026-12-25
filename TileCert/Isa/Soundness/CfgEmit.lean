@@ -243,12 +243,20 @@ private def computeHasDivergentCondBranch (k : ParsedPtxKernel) : Bool := Id.run
 
 /-- Checkable lowered-CFG correspondence validator verifying that:
     (1) source register/predicate interning maps `regIds` and `predIds` are injective;
-    (2) every branch target in `k.insts` resolves to a valid block present in `bb.succs`;
-    (3) every non-terminating block includes its fallthrough successor in `bb.succs`; and
-    (4) all successor indices lie strictly within `cfg.blocks.size`. -/
+    (2) every lowered block matches `cfg.blocks` successor lists verbatim, every branch target
+        resolves to a valid block in `bb.succs`, every non-terminating block includes fallthrough,
+        and all successor indices lie strictly within `cfg.blocks.size`;
+    (3) every lowered `.smemMem` instruction in `certBlocks[bbIdx]` matches the source PTX
+        explicit shared-memory instructions in `k.insts[bb.startPc : bb.endPc]` 1-to-1 in order,
+        width, access kind, lowered address operand, byte offset, and predicate guard; and
+    (4) no `cvta.shared`/`cvta.to.shared` instruction on a non-symbol operand is lowered to `.nop`
+        or `.mov` (every unrecognized address-space conversion must emit `.invalidate`). -/
 private def verifyCfgLoweringCorrespondence (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (regIds predIds : Std.HashMap String Nat) (certBlockCount : Nat) : Bool := Id.run do
-  if certBlockCount != cfg.blocks.size then return false
+    (regIds predIds : Std.HashMap String Nat) (certBlocks : Array PtxCertCfgBlock)
+    (primarySmem? : Option String) (uniformSmemRegs : Std.HashMap String Nat)
+    (tidXOp : PtxCertOperand) (hasCondBranch : Bool)
+    (unknownBranchPredId? : Option Nat) : Bool := Id.run do
+  if certBlocks.size != cfg.blocks.size then return false
   let mut seenRegs : Std.HashSet Nat := {}
   for (_, rid) in regIds.toList do
     if seenRegs.contains rid then return false
@@ -259,19 +267,49 @@ private def verifyCfgLoweringCorrespondence (k : ParsedPtxKernel) (cfg : PtxCfg)
     seenPreds := seenPreds.insert pid
   for bbIdx in [0:cfg.blocks.size] do
     let bb := cfg.blocks[bbIdx]!
+    let some cblk := certBlocks[bbIdx]? | return false
+    if cblk.succs != bb.succs.toList then return false
     for s in bb.succs do
       if s ≥ cfg.blocks.size then return false
+    let mut expectedSmem : Array PtxCertInstr := #[]
+    let mut expectedNonSymCvtaDsts : Array Nat := #[]
     let mut lastNonLabel? : Option RawPtxInst := none
     for pc in [bb.startPc : bb.endPc] do
       let ins := k.insts[pc]!
       if ins.isLabel then continue
       lastNonLabel? := some ins
-      if ins.opcode.startsWith "bra" then
+      let op := ins.opcode
+      if op.startsWith "bra" then
         let some tgt := ins.srcs[0]? | return false
         let some tgtPc := k.labels[trimS tgt]? | return false
         if tgtPc ≥ cfg.pcToBb.size then return false
         let tgtBb := cfg.pcToBb[tgtPc]!
         if !bb.succs.contains tgtBb then return false
+      else if let some kind := classifyExplicitSmemOp? op then
+        let w := if isCpAsyncSmem op then (cpAsyncAccessInfo op ins.srcs).2 else ptxAccessWidth op
+        let some addrTok := ins.srcs[0]? | return false
+        let (baseTok, off) := parseAddrBracket addrTok
+        let (addrOp, _) := lowerPtxOperand baseTok regIds primarySmem? uniformSmemRegs tidXOp
+        let some (g0, _) := parsePtxPredGuard? ins.pred predIds | return false
+        let g :=
+          if hasCondBranch && w.canCompact kind then
+            match unknownBranchPredId? with
+            | some pid => PtxCertPredGuard.pos pid
+            | none => g0
+          else g0
+        expectedSmem := expectedSmem.push (.smemMem w kind g addrOp off)
+      else if decodePtxCvtaShared? op ins.srcs && ins.dst.map isSinglePtxRegName == some true then
+        if let some d0 := ins.dst then
+          let s0 := trimS ins.srcs[0]!
+          if primarySmem? != some s0 && !uniformSmemRegs.contains s0 then
+            let some dstId := regIds[trimS d0]? | return false
+            expectedNonSymCvtaDsts := expectedNonSymCvtaDsts.push dstId
+    let actualSmem : Array PtxCertInstr :=
+      cblk.instrs.foldl (fun acc ci => match ci with | .smemMem .. => acc.push ci | _ => acc) #[]
+    if actualSmem != expectedSmem then return false
+    for cvtaDst in expectedNonSymCvtaDsts do
+      if !cblk.instrs.any (fun ci => ci == .invalidate cvtaDst) then
+        return false
     if let some lastIns := lastNonLabel? then
       let isUncondTerm :=
         lastIns.pred.isNone &&
@@ -514,10 +552,9 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
             insOut := insOut.push (.mov dstId .zero)
           else if let some uid := uniformSmemRegs[s0]? then
             insOut := insOut.push (.mov dstId (.reg uid))
-          else if smemSyms.isEmpty && baseRegId?.isNone && bbIdx == 0 && smemCount == 0 then
-            baseRegId? := some dstId
-            insOut := insOut.push .nop
           else
+            -- Sound fail-closed lowering: never synthesize a uniform base register from an
+            -- arbitrary generic/shared pointer (which may be lane-varying, e.g., `ptr + 128*lane`).
             insOut := insOut.push (.invalidate dstId)
       else if isExactPtxBfeU32 op ins.srcs && ins.dst.map isSinglePtxRegName == some true then
         if let some d0 := ins.dst then
@@ -612,9 +649,11 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       | _ => pure ()
     certBlocks := certBlocks.push { instrs := insOut.toList, succs := bb.succs.toList }
   -- Mandatory site-inventory parity & lowered-CFG correspondence gate: every explicit
-  -- shared-memory site, binder identity, and CFG branch/fallthrough edge must match verbatim.
-  if smemCount == 0 || smemCount != expectedSmemCount then return none
-  if !verifyCfgLoweringCorrespondence k cfg regIds predIds certBlocks.size then return none
+  -- shared-memory site (width/kind/guard/operand/offset), binder identity, non-symbol `cvta`
+  -- invalidation, and CFG branch/fallthrough edge must match verbatim.
+  if smemCount == 0 || smemCount != expectedSmemCount || baseRegId?.isSome then return none
+  if !verifyCfgLoweringCorrespondence k cfg regIds predIds certBlocks primarySmem? uniformSmemRegs tidXOp hasCondBranch unknownBranchPredId? then
+    return none
   -- Count entry live-in register bindings (`baseRegId?` and `uniformRegIds`) as an initial definition
   -- so overwriting a live-in uniform register on one branch of a divergent join marks it multi-def.
   if let some bid := baseRegId? then
@@ -812,7 +851,10 @@ def appendPtxWholeCfgCerts (certTxt ptxText : String) (kernels : Array PtxKernel
   let parsed := parsePtxModuleEntries ptxText
   let mut badKernels : Std.HashSet String := {}
   for kr in kernels do
-    if kr.smemSitesConf > 0 || !kr.errors.isEmpty then
+    let hasParamProblem := kr.parametricSites.any fun ps =>
+      ps.verdict != .alwaysBcf || !ps.inValidatedEnvelope
+    let hasSiteEnvelopeFail := kr.sites.any fun s => !s.inValidatedEnvelope
+    if kr.smemSitesConf > 0 || !kr.errors.isEmpty || hasParamProblem || hasSiteEnvelopeFail then
       badKernels := badKernels.insert kr.name
   let mut extra : Array String := #[]
   let mut kIdx := 0

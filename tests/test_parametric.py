@@ -150,8 +150,8 @@ def test_layer2_ptx_runtime_param_discovery_and_forall_cert(tmp_path: Path, veri
 
     # The emitted certificate must contain universal `∀` theorems and typecheck cleanly in Lean 4
     cert_txt = cert_file.read_text()
-    assert "nvidia_col_stride_b32_bcf_iff" in cert_txt
-    assert "nvidia_col_stride_b128_bcf" in cert_txt
+    assert "validatedNvidiaBankConflictFree_col_stride_b32" in cert_txt
+    assert "validatedNvidiaBankConflictFree_col_stride_b128" in cert_txt
     verify_lean_cert(cert_file)
 
 
@@ -832,10 +832,8 @@ def test_periodicity_gap_closed_uniform_shift_bv_decide_and_strict(tmp_path: Pat
     assert ps_u["periodicity_proved"] is True
     assert ps_u["proof_method"] == "uniform_abstracted"
     cert_txt = unif_cert.read_text()
-    assert "import Std.Tactic.BVDecide" in cert_txt
-    assert "maskedBankConflictFree_of_bv32_w1" in cert_txt
-    assert "bv_decide" in cert_txt
-    verify_lean_cert(unif_cert, allow_bv_decide=True)
+    assert "validatedNvidiaBankConflictFree_of_bv32_w1" in cert_txt or "validatedNvidiaBankConflictFree_bv32_w1_add_aligned4" in cert_txt
+    verify_lean_cert(unif_cert, allow_bv_decide=("bv_decide" in cert_txt))
 
     # 2. Exact wider power-of-2 bit-window periodicity: ((p >> 4) * tid.x) << 2 (period 512)
     shr_ptx = tmp_path / "shr_exact.ptx"
@@ -977,7 +975,7 @@ def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path, verify_l
     r1 = _run_lean(["audit-ptx", str(ptx_b64), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(cert_b64)])
     assert r1.returncode == 0, r1.stderr + r1.stdout
     c1 = cert_b64.read_text()
-    assert "maskedBankConflictFree_of_bv32_b64" in c1, c1
+    assert "validatedNvidiaBankConflictFree_of_bv32_b64" in c1, c1
     assert "(halign_p : (p &&& 7#32) = 0#32)" in c1, c1
     verify_lean_cert(cert_b64, allow_bv_decide=True)
 
@@ -1005,7 +1003,7 @@ def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path, verify_l
     r2 = _run_lean(["audit-ptx", str(ptx_b128), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(cert_b128)])
     assert r2.returncode == 0, r2.stderr + r2.stdout
     c2 = cert_b128.read_text()
-    assert "maskedBankConflictFree_of_bv32_b128" in c2, c2
+    assert "validatedNvidiaBankConflictFree_of_bv32_b128" in c2, c2
     assert "(p1 p2 : BitVec 32)" in c2, c2
     assert "(halign_p2 : (p2 &&& 15#32) = 0#32)" in c2, c2
     verify_lean_cert(cert_b128, allow_bv_decide=True)
