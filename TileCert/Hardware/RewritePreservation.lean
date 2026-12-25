@@ -370,6 +370,32 @@ theorem certified_swizzle_rewrite_sound {w k : Nat} {Val : Type}
   · intro m l hlt
     exact swizzle_preserves_footprint_aligned sw m (addr l) hlt
 
+/-- **Hardware-Envelope-Qualified Swizzle Rewrite Soundness:**
+    Strengthens `certified_swizzle_rewrite_sound` with `ValidatedNvidiaBankConflictFree kind width mask`
+    (conjunction of `inValidatedNvidiaEnvelope` and `MaskedBankConflictFree`), ensuring suggested
+    swizzle repairs never emit clean hardware certificates outside the silicon-validated envelope
+    (e.g., partial wide-load broadcasts such as `a_l = 64 * (l / 2)` under `b128`). -/
+theorem certified_swizzle_rewrite_sound_validated {w k : Nat} {Val : Type}
+    (sw : Swizzle) (hval : sw.Valid) (hk : k ≤ sw.M)
+    (kind : AccessKind) (width : AccessWidth) (mask : Nat) (addr : Fin 32 → BitVec w)
+    (hvbcf : (inValidatedNvidiaEnvelope kind width mask (fun l => (sw.apply (addr l)).toNat) &&
+              (fastMaskedBankStats kind width mask (fun l => (sw.apply (addr l)).toNat)).1) = true) :
+    ValidatedNvidiaBankConflictFree kind width mask (fun l => (sw.apply (addr l)).toNat) ∧
+    (∀ (writes : List (BitVec w × Val)) (mem mem' : SmemState (BitVec w) Val),
+      (∀ a, mem' (sw.apply a) = mem a) →
+      ∀ b, writeBatch mem' (mapWrites sw.apply writes) (sw.apply b) = writeBatch mem writes b) ∧
+    (∀ l : Fin 32, 2 ^ k ∣ (sw.apply (addr l)).toNat ↔ 2 ^ k ∣ (addr l).toNat) ∧
+    (∀ (m : Nat) (l : Fin 32), (addr l).toNat < m * 2 ^ sw.windowBits →
+      (sw.apply (addr l)).toNat < m * 2 ^ sw.windowBits) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · exact (validatedNvidiaBankConflictFree_iff kind width mask (fun l => (sw.apply (addr l)).toNat)).mp hvbcf
+  · intro writes mem mem' hagree b
+    exact swizzle_rewrite_preserves_semantics sw hval writes hagree b
+  · intro l
+    exact swizzle_preserves_alignment sw hk (addr l)
+  · intro m l hlt
+    exact swizzle_preserves_footprint_aligned sw m (addr l) hlt
+
 /-! ### 4. 2D Row-Padding Rewrites (`+pad` Stride Padding) -/
 
 /-- Row-padding byte-address transformation: maps linear byte offset `idx` in a row-major

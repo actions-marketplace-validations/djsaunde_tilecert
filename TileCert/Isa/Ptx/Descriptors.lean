@@ -70,6 +70,10 @@ structure PtxSiteResult where
   hasUnresolvedGuard    : Bool := false
   unresolvedGuardCause  : String := "none"
   compactionTriggered   : Bool := false
+  inValidatedEnvelope   : Bool := true
+  hasUnresolvedPaths    : Bool := false
+  evaluatedVectors      : Array (Nat × Array Nat) := #[]
+  multiWarpVaried       : Bool := false
   deriving Repr
 
 instance : Inhabited PtxSiteResult where

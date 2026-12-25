@@ -162,7 +162,7 @@ arch = sm_120
     assert r.returncode == 0, r.stderr
     assert cert_path.exists()
     cert_txt = verify_lean_cert(cert_path)
-    assert "MaskedBankConflictFree .load .b128" in cert_txt
+    assert "ValidatedNvidiaBankConflictFree .load .b128" in cert_txt
 
 
 def test_sass_sm120_pipelined_uiadd3_voteu_and_predicated_ldgsts(tmp_path: Path):
@@ -813,8 +813,9 @@ def test_sass_nonzero_tidy_and_warpid_feasible_probing(tmp_path: Path):
 
 
 def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tmp_path: Path):
-    """Post-branch warp-uniform `.vec` `STS`, unknown-guard `@!P3 LDGSTS`, and elected `ATOMS [UR4]` do not false-fire,
-    while unbranched unguarded overlapping `STS` is still caught as a write race."""
+    """Real Hopper/Blackwell `ELECT` + `@!P4 BRA` yields a singleton mask (0 contention/race),
+    while non-elected known-16-lane and unknown-predicate guarded `ATOMS` MUST still report
+    atomic contention, and unbranched unguarded overlapping `STS` is caught as a write race."""
     sass_clean = """
 	code for sm_100a
 		Function : elected_and_guarded_stores
@@ -822,6 +823,7 @@ def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tm
         /*0010*/  SHF.R.U32.HI R1, RZ, 0x5, R0 ;
         /*0020*/  UMOV UR4, 0x400 ;
         /*0030*/  @!P3 LDGSTS.E.LTC128B [UR4], desc[UR8][R2.64] ;
+        /*0038*/  ELECT P4, URZ, PT ;
         /*0040*/  @!P4 BRA 0x80 ;
         /*0050*/  LEA R5, R1, UR4, 0x2 ;
         /*0060*/  STS [R5], R4 ;
@@ -834,6 +836,61 @@ def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tm
     assert k["error_sites"] == 0
     assert k["conflict_sites"] == 0
     assert all(not s["write_race"] and s["bank_conflict_free"] for s in k["sites"])
+
+    # Known 16-lane predicate guard on uniform-address ATOMS: MUST report 16-way contention!
+    sass_16 = """
+        code for sm_90
+                Function : guarded_16
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.LT.U32.AND P0, PT, R0, 0x10, PT ;
+        /*0030*/  @P0 ATOMS.ADD R3, [RZ], R0 ;
+        /*0040*/  EXIT ;
+"""
+    r16 = run_sass(sass_16, "--json", tmp_path=tmp_path)
+    assert r16.returncode == 0, r16.stderr
+    k16 = json.loads(r16.stdout)["kernels"][0]
+    assert k16["conflict_sites"] == 1
+    assert k16["sites"][0]["bank_conflict_free"] is False
+    assert k16["sites"][0]["max_way"] == 16 and k16["sites"][0]["active_lanes"] == 16
+
+    # Unknown predicate guard on uniform-address ATOMS: MUST report conservative 32-way contention!
+    sass_unk = """
+        code for sm_90
+                Function : guarded_unk
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.NE.AND P0, PT, R1, RZ, PT ;
+        /*0030*/  @P0 ATOMS.ADD R3, [RZ], R0 ;
+        /*0040*/  EXIT ;
+"""
+    runk = run_sass(sass_unk, "--json", tmp_path=tmp_path)
+    assert runk.returncode == 0, runk.stderr
+    kunk = json.loads(runk.stdout)["kernels"][0]
+    assert kunk["conflict_sites"] == 1
+    assert kunk["sites"][0]["bank_conflict_free"] is False
+    assert kunk["sites"][0]["max_way"] == 32
+
+    # Unknown-predicate branch around LDS.128 MUST match direct predication (2-way compaction hazard, no clean cert)!
+    sass_br = """
+        code for sm_90
+                Function : branch_comp
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.NE.AND P0, PT, R1, RZ, PT ;
+        /*0030*/  @!P0 BRA 0x60 ;
+        /*0040*/  LEA R2, R0, RZ, 0x4 ;
+        /*0050*/  LDS.128 R4, [R2] ;
+        /*0060*/  EXIT ;
+"""
+    br_cert = tmp_path / "branch_comp.lean"
+    rbr = run_sass(sass_br, "--json", "--emit-cert", str(br_cert), tmp_path=tmp_path)
+    assert rbr.returncode == 0, rbr.stderr
+    kbr = json.loads(rbr.stdout)["kernels"][0]
+    assert kbr["conflict_sites"] == 1
+    assert kbr["sites"][0]["bank_conflict_free"] is False
+    assert kbr["sites"][0]["max_way"] == 2 and kbr["sites"][0]["excess_wavefronts"] == 2
+    assert "BankConflictFree" not in (br_cert.read_text() if br_cert.exists() else "")
 
     sass_real_race = """
 	code for sm_90a
@@ -1438,7 +1495,7 @@ def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path, verify_lean_cert)
     code_body = "\n".join(code_lines)
     assert "sorry" not in code_body and "native_decide" not in code_body
     assert "import TileCert.Isa.Soundness" in cert_text
-    assert "MaskedBankConflictFree" in cert_text
+    assert "ValidatedNvidiaBankConflictFree" in cert_text
     assert "MaskedWarpByteWriteRaceFree" in cert_text
     assert "IdempotentWarpByteStoreSafe" in cert_text
     assert "checkIdempotentBroadcastStore_sound" in cert_text

@@ -195,6 +195,7 @@ def joinSassState (s1 s2 : SassState) : SassState := Id.run do
     rRegs, urRegs, urKb, bflySym, bflyPartner, pMasks, upVals, localMem,
     activeWarpMask := s1.activeWarpMask ||| s2.activeWarpMask,
     seenCondBranch := s1.seenCondBranch || s2.seenCondBranch,
+    hasUnknownBranchMask := s1.hasUnknownBranchMask || s2.hasUnknownBranchMask,
     sttmPending := s1.sttmPending || s2.sttmPending
   }
 
@@ -255,8 +256,10 @@ def refineBranchEdge (st : SassState) (pred? : Option (Bool × Bool × Nat))
             else st
         | _ => st
       let kb := st.evalPredKb (some p)
+      let exactPred := p.2.1 || (kb.mask.toNat &&& st.activeWarpMask) == st.activeWarpMask
       let laneMask := (if taken then kb32MayBeTrue kb else kb32MayBeFalse kb).toNat
-      { s1 with activeWarpMask := st.activeWarpMask &&& laneMask }
+      { s1 with activeWarpMask := st.activeWarpMask &&& laneMask,
+                hasUnknownBranchMask := st.hasUnknownBranchMask || !exactPred }
 
 def preserveNonZeroMask (baseMask : Nat) (s : SassState) : SassState :=
   if s.activeWarpMask == 0 then { s with activeWarpMask := baseMask } else s
@@ -346,16 +349,18 @@ def resolveConcreteAddr? (mask : Nat) (aval : SassVal) : Option (Array UInt32 ×
 /-- Concrete SMEM site evaluation shared across Pass 0, multi-iteration loop IV checks,
     and non-zero `(tid.y, warpid)` probes. -/
 structure ConcreteSmemEval where
-  addrsNat          : Array Nat
-  bankConflictFree  : Bool
-  maxWay            : Nat
-  excessWavefronts  : Nat
-  misaligned        : Bool
-  writeRace         : Bool
-  idempotentRedMask : Option Nat := none
-  activeMask        : Nat
-  activeLanes       : Nat
-  hasParamBase      : Bool
+  addrsNat            : Array Nat
+  bankConflictFree    : Bool
+  maxWay              : Nat
+  excessWavefronts    : Nat
+  misaligned          : Bool
+  writeRace           : Bool
+  idempotentRedMask   : Option Nat := none
+  activeMask          : Nat
+  activeLanes         : Nat
+  hasParamBase        : Bool
+  inValidatedEnvelope : Bool := true
+  useCompacted        : Bool := false
 
 @[inline] def effectiveSmemMask (st : SassState) (ins : SassInstr) (width : AccessWidth) : Nat :=
   let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
@@ -373,12 +378,14 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   let some (addrsU32, isUnifAddr) := resolveConcreteAddr? mask aval | return none
   let addrsNat := addrsU32.map UInt32.toNat
   let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
-  let useCompacted := width.loadCompacts kind mask || (hasUnknownGuard && width.canCompact kind)
-  let (bcf0, mw0, ex0) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
+  let hasUnknownMask := hasUnknownGuard || st.hasUnknownBranchMask
+  let useCompacted := width.loadCompacts kind mask || (hasUnknownMask && width.canCompact kind)
+  let envOk := fastInValidatedNvidiaEnvelopeArr kind width mask addrsNat
+  let (bcf0, mw, ex) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
   let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
-  let (bcf, mw, ex) :=
-    if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)
-    else (bcf0, mw0, ex0)
+  -- Sound atomic contention check: never suppress atomic contention on known multi-lane masks
+  -- or unknown predicates. Genuine Hopper/Blackwell `ELECT` yields a singleton `mask` (`mw = 1`).
+  let bcf := bcf0 && envOk
   let alignBytes := width.bytesPerAccess
   let mut mis := false
   for i in [0:32] do
@@ -424,7 +431,9 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
     addrsNat, bankConflictFree := bcf, maxWay := mw, excessWavefronts := ex,
     misaligned := mis, writeRace := wr, idempotentRedMask := idemMask,
     activeMask := mask, activeLanes := actLanes,
-    hasParamBase := aval.isParamBase
+    hasParamBase := aval.isParamBase,
+    inValidatedEnvelope := envOk,
+    useCompacted := useCompacted
   }
 
 /-- Build the next-iteration loop-header state from `hdrSt` and `latchSt`:
@@ -452,7 +461,8 @@ def advanceLoopHeaderState (hdrSt latchSt : SassState) : Option SassState := Id.
     upVals := latchSt.upVals,
     localMem := latchSt.localMem,
     activeWarpMask := hdrSt.activeWarpMask,
-    seenCondBranch := hdrSt.seenCondBranch || latchSt.seenCondBranch
+    seenCondBranch := hdrSt.seenCondBranch || latchSt.seenCondBranch,
+    hasUnknownBranchMask := hdrSt.hasUnknownBranchMask || latchSt.hasUnknownBranchMask
   }
 
 /-- Merge a secondary concrete evaluation (from loop iteration `k ≥ 1` or non-zero `tid.y`/`warpid`)
@@ -475,6 +485,9 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
               maxWay := ev.maxWay, excessWavefronts := ev.excessWavefronts,
               misaligned := ev.misaligned, writeRace := ev.writeRace,
               idempotentRedMask := ev.idempotentRedMask,
+              inValidatedEnvelope := ev.inValidatedEnvelope,
+              compacted := ev.useCompacted,
+              evaluatedVectors := #[(ev.activeMask, ev.addrsNat)],
               hasParamBase := ev.hasParamBase, resolved := true
             }
             let c' := if !ev.bankConflictFree then conflictSites + 1 else conflictSites
@@ -482,13 +495,31 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
             let e' := if ev.misaligned || ev.writeRace then errorSites + 1 else errorSites
             (sites.set! sIdx updated, c', u', e')
           else
+            let isUniform1024Shift (m0 : Nat) (a0 : Array Nat) (m1 : Nat) (a1 : Array Nat) : Bool := Id.run do
+              if m0 != m1 || a0.size != 32 || a1.size != 32 then return false
+              let mut delta? : Option Int := none
+              for li in [0:32] do
+                if m0.testBit li then
+                  let d : Int := Int.ofNat a1[li]! - Int.ofNat a0[li]!
+                  match delta? with
+                  | none =>
+                      if d.natAbs % 1024 != 0 then return false
+                      delta? := some d
+                  | some d0 =>
+                      if d != d0 then return false
+              return true
+            let evs0 := if prev.evaluatedVectors.isEmpty then #[(prev.activeMask, prev.sampleAddrs)] else prev.evaluatedVectors
+            let evs' :=
+              if evs0.any (fun p => isUniform1024Shift p.1 p.2 ev.activeMask ev.addrsNat) || evs0.size ≥ 32 then evs0
+              else evs0.push (ev.activeMask, ev.addrsNat)
             let worseConf := (!ev.bankConflictFree && prev.bankConflictFree) ||
+              (!ev.inValidatedEnvelope && prev.inValidatedEnvelope) ||
               ev.maxWay > prev.maxWay || ev.excessWavefronts > prev.excessWavefronts
             let newMis := prev.misaligned || ev.misaligned
             let newWr := prev.writeRace || ev.writeRace
             let prevErr := prev.misaligned || prev.writeRace
             let newErr := newMis || newWr
-            if !worseConf && newErr == prevErr then
+            if !worseConf && newErr == prevErr && evs'.size == prev.evaluatedVectors.size then
               (sites, conflictSites, unresolvedSites, errorSites)
             else
               let updated : SassSiteResult := {
@@ -498,6 +529,9 @@ def mergeSecondarySiteEval (sites : Array SassSiteResult)
                 maxWay := max prev.maxWay ev.maxWay,
                 excessWavefronts := max prev.excessWavefronts ev.excessWavefronts,
                 misaligned := newMis, writeRace := newWr,
+                inValidatedEnvelope := prev.inValidatedEnvelope && ev.inValidatedEnvelope,
+                compacted := prev.compacted || ev.useCompacted,
+                evaluatedVectors := evs',
                 idempotentRedMask := if newWr then none
                   else if worseConf || (!prevErr && newErr) then ev.idempotentRedMask
                   else prev.idempotentRedMask

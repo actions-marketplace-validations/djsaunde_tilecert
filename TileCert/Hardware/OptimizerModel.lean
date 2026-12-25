@@ -125,6 +125,17 @@ def SwizzleRewriteSound (sw : Swizzle) (w : AccessWidth) (bufBytes alignBytes : 
   (∀ x, AlignedAccess alignBytes x → AlignedAccess alignBytes (sw.applyNat x)) ∧
   BankConflictFree w (fun l => sw.applyNat (origAddr l))
 
+/-- **Hardware-Envelope-Qualified Swizzle Rewrite Soundness:**
+    Strengthens `SwizzleRewriteSound` with `ValidatedNvidiaBankConflictFree`, excluding
+    unvalidated partial/paired wide-load broadcasts (`b64`/`b128`) outside the silicon-calibrated
+    NVIDIA applicability envelope. -/
+def SwizzleRewriteSoundValidated (kind : AccessKind) (sw : Swizzle) (w : AccessWidth)
+    (bufBytes alignBytes : Nat) (origAddr : Fin 32 → Nat) : Prop :=
+  (∀ a b, sw.applyNat a = sw.applyNat b ↔ a = b) ∧
+  (∀ x, x < bufBytes → sw.applyNat x < bufBytes) ∧
+  (∀ x, AlignedAccess alignBytes x → AlignedAccess alignBytes (sw.applyNat x)) ∧
+  ValidatedNvidiaBankConflictFree kind w fullWarpMask32 (fun l => sw.applyNat (origAddr l))
+
 /-- **Main Soundness Theorem for Verified Swizzle Auto-Rewriting:**
     Discharges full `SwizzleRewriteSound` from four checkable preconditions. -/
 theorem swizzleRewriteSound_of_checks (sw : Swizzle) (w : AccessWidth) (bufBytes alignBytes : Nat)
@@ -134,6 +145,21 @@ theorem swizzleRewriteSound_of_checks (sw : Swizzle) (w : AccessWidth) (bufBytes
     (halign : alignBytes ∣ sw.maxAlignment)
     (hbcf : BankConflictFree w (fun l => sw.applyNat (origAddr l))) :
     SwizzleRewriteSound sw w bufBytes alignBytes origAddr :=
+  ⟨fun a b => swizzle_applyNat_eq_iff sw hval a b,
+   fun x hx => SwizzlePreservesBounds sw bufBytes x hbuf hx,
+   fun x hx => SwizzlePreservesAlignment sw alignBytes x halign hx,
+   hbcf⟩
+
+/-- **Hardware-Envelope-Qualified Soundness Theorem for Verified Swizzle Auto-Rewriting:**
+    Discharges `SwizzleRewriteSoundValidated` (bijection + bounds + alignment +
+    `ValidatedNvidiaBankConflictFree`) from four checkable preconditions. -/
+theorem swizzleRewriteSoundValidated_of_checks (kind : AccessKind) (sw : Swizzle) (w : AccessWidth)
+    (bufBytes alignBytes : Nat) (origAddr : Fin 32 → Nat)
+    (hval : sw.Valid)
+    (hbuf : bufBytes % sw.spanSize = 0)
+    (halign : alignBytes ∣ sw.maxAlignment)
+    (hbcf : ValidatedNvidiaBankConflictFree kind w fullWarpMask32 (fun l => sw.applyNat (origAddr l))) :
+    SwizzleRewriteSoundValidated kind sw w bufBytes alignBytes origAddr :=
   ⟨fun a b => swizzle_applyNat_eq_iff sw hval a b,
    fun x hx => SwizzlePreservesBounds sw bufBytes x hbuf hx,
    fun x hx => SwizzlePreservesAlignment sw alignBytes x halign hx,
@@ -236,9 +262,12 @@ private def generalSwizzleCandidates (minM : Nat) : List Swizzle :=
 
 /-- Synthesize a verified bank-conflict-free `Swizzle<B, M, S>` rewrite for a warp address map
     `origAddr : Fin 32 → Nat` under access width `w` and architecture `arch`.
-    Checks canonical hardware TMA swizzles first, then general valid involutive swizzles. -/
+    Checks canonical hardware TMA swizzles first, then general valid involutive swizzles,
+    strictly enforcing membership in `inValidatedNvidiaEnvelope` on both original and rewritten
+    accesses so partial/paired wide-load broadcasts outside the silicon-calibrated envelope are
+    never certified clean. -/
 def optimizeWarpSwizzle (arch : GpuArch) (w : AccessWidth) (origAddr : Fin 32 → Nat)
-    (origSw : Option Swizzle := none) : OptimizeReport :=
+    (origSw : Option Swizzle := none) (kind : AccessKind := .load) : OptimizeReport :=
   let evalOrig : Fin 32 → Nat :=
     match origSw with
     | some sw => fun l => sw.applyNat (origAddr l)
@@ -246,11 +275,14 @@ def optimizeWarpSwizzle (arch : GpuArch) (w : AccessWidth) (origAddr : Fin 32 �
   let origMW := warpMaxWay w evalOrig
   let origEx := totalExcessWavefronts w evalOrig
   let alignB := w.bytesPerAccess
+  let isClean (a : Fin 32 → Nat) : Bool :=
+    inValidatedNvidiaEnvelope kind w fullWarpMask32 a && checkBankConflictFree w a
   let origValid :=
     match origSw with
     | some sw => decide sw.Valid && (sw.maxAlignment % alignB == 0)
     | none    => true
-  if origValid && checkBankConflictFree w evalOrig then
+  let origInEnv := inValidatedNvidiaEnvelope kind w fullWarpMask32 evalOrig
+  if origValid && isClean evalOrig then
     { origMaxWay := origMW, origExcess := origEx, newMaxWay := origMW, newExcess := origEx
       strategy := .keepOriginal, verifiedBcf := true, verifiedValid := true, verifiedAligned := true
       diagnostic := s!"already optimal (0 bank conflicts, maxWay={origMW})" }
@@ -260,7 +292,7 @@ def optimizeWarpSwizzle (arch : GpuArch) (w : AccessWidth) (origAddr : Fin 32 �
       let sw := tmaSwizzleOfMode mode
       if decide sw.Valid && decide (ValidTmaModeForArch arch mode) && (sw.maxAlignment % alignB == 0) then
         let newAddr := fun l => sw.applyNat (origAddr l)
-        if checkBankConflictFree w newAddr then
+        if isClean newAddr then
           some (sw, some mode, warpMaxWay w newAddr, totalExcessWavefronts w newAddr)
         else none
       else none
@@ -275,7 +307,7 @@ def optimizeWarpSwizzle (arch : GpuArch) (w : AccessWidth) (origAddr : Fin 32 �
         let genMatch := (generalSwizzleCandidates minM).findSome? fun sw =>
           if decide sw.Valid && (sw.maxAlignment % alignB == 0) then
             let newAddr := fun l => sw.applyNat (origAddr l)
-            if checkBankConflictFree w newAddr then
+            if isClean newAddr then
               some (sw, warpMaxWay w newAddr, totalExcessWavefronts w newAddr)
             else none
           else none
@@ -285,9 +317,14 @@ def optimizeWarpSwizzle (arch : GpuArch) (w : AccessWidth) (origAddr : Fin 32 �
               strategy := .swizzle sw none, verifiedBcf := true, verifiedValid := true, verifiedAligned := true
               diagnostic := s!"synthesized involutive Swizzle<{sw.B},{sw.M},{sw.S}> (maxWay {origMW} -> {newMW}, excess {origEx} -> {newEx})" }
         | none =>
+            let diag :=
+              if !origInEnv then
+                s!"outside validated NVIDIA wide-load envelope (partial/paired broadcast): no hardware-validated zero-conflict swizzle found (orig maxWay={origMW}, excess={origEx})"
+              else
+                s!"no zero-conflict swizzle found in search space (orig maxWay={origMW}, excess={origEx})"
             { origMaxWay := origMW, origExcess := origEx, newMaxWay := origMW, newExcess := origEx
               strategy := .keepOriginal, verifiedBcf := false, verifiedValid := origValid, verifiedAligned := origValid
-              diagnostic := s!"no zero-conflict swizzle found in search space (orig maxWay={origMW}, excess={origEx})" }
+              diagnostic := diag }
 
 /-- Synthesize a verified bank-conflict-free rewrite (swizzle first, then minimal row padding)
     for a 2D `(rows × cols)` column-access tile (`addr l = (l % rows) * rowBytes`, e.g. matrix transpose
@@ -307,7 +344,7 @@ def optimizeTile2DColumn (arch : GpuArch) (w : AccessWidth) (rows cols elemBytes
       let newRowB := (cols + pad) * elemBytes
       if newRowB % alignB == 0 then
         let newAddr : Fin 32 → Nat := fun l => (l.val % max 1 rows) * newRowB
-        if checkBankConflictFree w newAddr then
+        if inValidatedNvidiaEnvelope .load w fullWarpMask32 newAddr && checkBankConflictFree w newAddr then
           some (pad, newRowB, warpMaxWay w newAddr, totalExcessWavefronts w newAddr)
         else none
       else none
@@ -336,12 +373,12 @@ def emitOptimizedSwizzleLeanCert (certName : String) (sw : Swizzle) (w : AccessW
     s!"theorem {certName}_swizzle_valid : {certName}_swizzle.Valid := by decide",
     "",
     s!"theorem {certName}_bank_conflict_free :",
-    s!"    BankConflictFree .{wStr} (fun l => {certName}_swizzle.applyNat ({certName}_origAddr l)) := by",
-    "  decide",
+    s!"    ValidatedNvidiaBankConflictFree .load .{wStr} fullWarpMask32 (fun l => {certName}_swizzle.applyNat ({certName}_origAddr l)) :=",
+    s!"  (validatedNvidiaBankConflictFree_iff .load .{wStr} fullWarpMask32 _).mp (by decide)",
     "",
     s!"theorem {certName}_rewrite_sound :",
-    s!"    SwizzleRewriteSound {certName}_swizzle .{wStr} {bufBytes} {alignB} {certName}_origAddr :=",
-    s!"  swizzleRewriteSound_of_checks {certName}_swizzle .{wStr} {bufBytes} {alignB} {certName}_origAddr",
+    s!"    SwizzleRewriteSoundValidated .load {certName}_swizzle .{wStr} {bufBytes} {alignB} {certName}_origAddr :=",
+    s!"  swizzleRewriteSoundValidated_of_checks .load {certName}_swizzle .{wStr} {bufBytes} {alignB} {certName}_origAddr",
     s!"    {certName}_swizzle_valid (by decide) (by decide) {certName}_bank_conflict_free",
     ""
   ]

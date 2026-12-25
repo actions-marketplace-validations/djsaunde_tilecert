@@ -1723,7 +1723,79 @@ ret;
         )
         assert rcp != 0 and kp["smem_sites_sliced"] == 0
         assert any("Outside silicon-validated NVIDIA envelope" in w for w in kp.get("warnings", []))
-        assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "MaskedBankConflictFree" not in ctp
+        assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "ValidatedNvidiaBankConflictFree" not in ctp and "MaskedBankConflictFree" not in ctp
+
+    # 6b. F1 SASS paired-broadcast counterexample (`16*floor(l/2)` under `LDS.128`):
+    #     MUST fail closed outside `inValidatedNvidiaEnvelope` with warning and zero BCF certs!
+    sass_pair = tmp_path / "pair.sass"
+    sass_cert = tmp_path / "pair_sass.lean"
+    sass_pair.write_text(
+        "\tcode for sm_86\n\t\tFunction : paired\n"
+        "        /*0000*/  S2R R0, SR_TID.X ;\n"
+        "        /*0010*/  SHF.R.U32.HI R1, RZ, 0x1, R0 ;\n"
+        "        /*0020*/  LEA R2, R1, RZ, 0x4 ;\n"
+        "        /*0030*/  LDS.128 R4, [R2] ;\n"
+        "        /*0040*/  EXIT ;\n"
+    )
+    rs = subprocess.run(
+        [str(bin_path), "audit-sass", str(sass_pair), "--json", "--emit-cert", str(sass_cert)],
+        capture_output=True, text=True, check=False,
+    )
+    ds = json.loads(rs.stdout)["kernels"][0]
+    assert ds["conflicts"] == 1 and ds["sites"][0]["bank_conflict_free"] is False
+    assert any("Outside silicon-validated NVIDIA envelope" in w for w in ds.get("warnings", []))
+    sc_txt = sass_cert.read_text() if sass_cert.exists() else ""
+    assert "ValidatedNvidiaBankConflictFree" not in sc_txt and "MaskedBankConflictFree" not in sc_txt
+
+    # 6c. F1 parametric PTX paired-broadcast counterexample (`16*floor(l/2) + (off & 128)`):
+    #     MUST refuse `ALWAYS_BCF` and emit zero certificates!
+    altpair = """.version 8.7
+.target sm_86
+.address_size 64
+.visible .entry paired(.param .u32 off)
+.reqntid 32, 1, 1
+{
+  .shared .align 128 .b8 s[4096];
+  .reg .b32 %r<10>;
+  mov.u32 %r0, %laneid;
+  shr.u32 %r1, %r0, 1;
+  shl.b32 %r2, %r1, 4;
+  ld.param.u32 %r3, [off];
+  and.b32 %r4, %r3, 128;
+  add.u32 %r5, %r2, %r4;
+  ld.volatile.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+  ret;
+}
+"""
+    _, kap, ctap = _audit("altpair_param", altpair, arch="sm_86")
+    assert kap["parametric_sites"][0]["verdict"] != "ALWAYS_BCF"
+    assert kap["parametric_sites"][0]["proof_method"] == "outside_nvidia_envelope"
+    assert any("Outside silicon-validated NVIDIA envelope" in w for w in kap.get("warnings", []))
+    assert "theorem " not in ctap
+
+    # 6d. F2 lane-varying `cvta.to.shared` & `cvta.shared` counterexamples (`vptr.ptx` & `roll.ptx`):
+    #     MUST NEVER synthesize a uniform base register or emit `ptx_cfg_cert_theorem`!
+    vptr = """.version 8.7
+.target sm_90
+.address_size 64
+.visible .entry pointer_test(.param .u64 .ptr .shared .align 128 ptr)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<5>;
+  ld.param.u64 %rd0, [ptr];
+  mov.u32 %r1, %laneid;
+  mul.wide.u32 %rd1, %r1, 128;
+  add.u64 %rd2, %rd0, %rd1;
+  cvta.to.shared.u64 %rd3, %rd2;
+  ld.volatile.shared.u32 %r2, [%rd3];
+  ret;
+}
+"""
+    _, kvp, ctvp = _audit("vptr_cvta", vptr, arch="sm_90a")
+    assert kvp["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert kvp["parametric_sites"][0]["worst_way"] == 32
+    assert "ptx_cfg_cert_theorem" not in ctvp and "withBaseReg" not in ctvp
 
     # 7. Canonical NVVM-PTX subset gate for whole-CFG cert emission (`inCanonicalCfgSubset`):
     #    canonical NVVM PTX gets a whole-CFG cert, while non-canonical hand-written syntax
@@ -1739,6 +1811,500 @@ ret;
     ]:
         _, _, ctc = _audit(nm, _kwrap(body))
         assert ("ptx_cfg_cert_theorem" in ctc) is exp_cfg, (nm, exp_cfg)
+
+    # 8. Strict conservative generic-address provenance & --suggest-fix envelope enforcement:
+    #    8a. `shr.u64 %rd3, %rd2, 0` + `ld.param.u32` offset on generic load & store
+    for nm, mem_op in [
+        ("gen_shr_ld", "ld.volatile.u32 %r5, [%rd5];"),
+        ("gen_shr_st", "st.volatile.u32 [%rd5], %r2;"),
+    ]:
+        gptx = f""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry {nm}(.param .u32 k_param_0)
+.reqntid 32, 1, 1
+{{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u32 %r1, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  add.u32 %r4, %r3, %r1;
+  mov.u64 %rd1, buf;
+  cvta.shared.u64 %rd2, %rd1;
+  shr.u64 %rd3, %rd2, 0;
+  cvt.u64.u32 %rd4, %r4;
+  add.u64 %rd5, %rd3, %rd4;
+  {mem_op}
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}}
+"""
+        rg, kg, ctg = _audit(nm, gptx)
+        assert rg == 1
+        assert kg["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+        assert kg["parametric_sites"][0]["worst_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ctg
+
+    #    8b. Laundered unknown pointer op (`brev.b64`) + `ld.param.u32` offset MUST fail closed as unresolved!
+    launder = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry gen_launder(.param .u32 k_param_0)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u32 %r1, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  add.u32 %r4, %r3, %r1;
+  mov.u64 %rd1, buf;
+  cvta.shared.u64 %rd2, %rd1;
+  brev.b64 %rd3, %rd2;
+  cvt.u64.u32 %rd4, %r4;
+  add.u64 %rd5, %rd3, %rd4;
+  ld.volatile.u32 %r5, [%rd5];
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}
+"""
+    rl, kl, ctl = _audit("gen_launder", launder)
+    assert rl == 1
+    assert kl["unresolved_generic_mem_ops"] == 1
+    assert "ptx_cfg_cert_theorem" not in ctl
+
+    #    8c. `.param .u64 .ptr .shared` generic load MUST be classified `.shared` (not `.nonShared`)!
+    ptr_shared = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry gen_ptr_shared(.param .u64 .ptr .shared .align 16 k_param_0)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u64 %rd3, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  cvt.u64.u32 %rd4, %r3;
+  add.u64 %rd5, %rd3, %rd4;
+  ld.volatile.u32 %r5, [%rd5];
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}
+"""
+    rp, kp, ctp = _audit("gen_ptr_shared", ptr_shared)
+    assert rp == 1
+    assert kp["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert "ptx_cfg_cert_theorem" not in ctp
+
+    #    8d. `--suggest-fix` on paired-broadcast wide load (`a_l = 64*(l/2)` under `b128`):
+    #        bijective swizzle preserves pairwise duplication outside `inValidatedNvidiaEnvelope`,
+    #        so `--suggest-fix` MUST NOT emit a clean suggestion or `BankConflictFree` cert!
+    pair6 = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry pair6_env()
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<9>;
+  .shared .align 16 .b8 buf[8192];
+  mov.u32 %r1, %laneid;
+  shr.u32 %r2, %r1, 1;
+  shl.b32 %r3, %r2, 6;
+  mov.u32 %r4, buf;
+  add.u32 %r4, %r3, %r4;
+  ld.volatile.shared.v4.u32 {%r5,%r6,%r7,%r8}, [%r4];
+  ret;
+}
+"""
+    p6_f = tmp_path / "pair6_env.ptx"
+    p6_c = tmp_path / "pair6_env.lean"
+    p6_f.write_text(pair6, encoding="utf-8")
+    r6 = _run_lean("audit-ptx", "--arch", "sm_90a", "--suggest-fix", "--json", "--emit-cert", str(p6_c), str(p6_f))
+    assert r6.returncode == 0
+    d6 = json.loads(r6.stdout)
+    assert d6["kernels"][0]["conflicts"] == 1
+    assert d6.get("suggested_fixes", []) == []
+    c6_txt = p6_c.read_text(encoding="utf-8") if p6_c.exists() else ""
+    assert "suggested_swizzle" not in c6_txt and "suggested_pad" not in c6_txt and "BankConflictFree" not in c6_txt
+
+    # 9. Finite NVIDIA parametric grid envelope, --suggest-fix unresolved-guard/opaque refusal,
+    #    and unannotated `.param .u64` generic-address provenance fail-closed regressions:
+    #    9a. `grid.json`: 1-point SM90 b128 transpose with row_bytes=16 exits `inValidatedNvidiaEnvelope`
+    grid_f = tmp_path / "grid_outside_env.json"
+    grid_c = tmp_path / "grid_outside_env.lean"
+    grid_f.write_text(
+        '{"arch":"sm90","width":"b128","points":[{"B":0,"M":4,"S":3,"vec_bytes":16,"row_bytes":16,"buf_bytes":512,"access_pattern":"transpose"}]}',
+        encoding="utf-8",
+    )
+    rg_env = _run_lean("check-parametric", "--grid-file", str(grid_f), "--json", "--emit-cert", str(grid_c))
+    assert rg_env.returncode == 1
+    dg_env = json.loads(rg_env.stdout)
+    assert dg_env["verified"] is False and dg_env["counterexample"]["reason"] == "outside_nvidia_envelope"
+    assert not grid_c.exists()
+
+    #    9b. `fix.ptx`: runtime predicate bitmask on b128 load (`has_unresolved_guard=true`) MUST NOT
+    #        receive a full-warp-only `Swizzle<3,4,3>` repair that conflicts under sparse mask `0x11111111`
+    fix_ptx = tmp_path / "fix_unresolved_guard.ptx"
+    fix_c = tmp_path / "fix_unresolved_guard.lean"
+    fix_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry fix(.param .u32 bits) .reqntid 32,1,1 {
+  .reg .b32 %r<16>;
+  .reg .pred %q<4>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, buf;
+  ld.param.u32 %r5, [bits];
+  shr.u32 %r6, %r5, %r0;
+  and.b32 %r7, %r6, 1;
+  setp.ne.u32 %q0, %r7, 0;
+  shl.b32 %r2, %r0, 7;
+  add.u32 %r3, %r1, %r2;
+  @%q0 ld.volatile.shared.v4.u32 {%r8,%r9,%r10,%r11}, [%r3];
+  ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_fix = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--suggest-fix", "--json", "--emit-cert", str(fix_c), str(fix_ptx))
+    assert r_fix.returncode == 0
+    d_fix = json.loads(r_fix.stdout)
+    assert d_fix["kernels"][0]["conflicts"] == 1 and d_fix.get("suggested_fixes", []) == []
+    assert "suggested_swizzle" not in (fix_c.read_text(encoding="utf-8") if fix_c.exists() else "")
+
+    #    9c. `opaque.ptx`: predicated `brev.b32` sibling path MUST NOT receive a single-vector repair proof
+    opaq_ptx = tmp_path / "opaque_sibling.ptx"
+    opaq_c = tmp_path / "opaque_sibling.lean"
+    opaq_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry opaque(.param .u32 a) .reqntid 32,1,1 {
+  .reg .b32 %r<16>;
+  .reg .pred %q<4>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, buf;
+  shl.b32 %r2, %r0, 7;
+  add.u32 %r3, %r1, %r2;
+  ld.param.u32 %r5, [a];
+  setp.ne.u32 %q0, %r5, 0;
+  @%q0 brev.b32 %r3, %r5;
+  ld.volatile.shared.v4.u32 {%r8,%r9,%r10,%r11}, [%r3];
+  ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_op = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--suggest-fix", "--json", "--emit-cert", str(opaq_c), str(opaq_ptx))
+    assert r_op.returncode == 0
+    d_op = json.loads(r_op.stdout)
+    assert d_op["kernels"][0]["conflicts"] == 1 and d_op.get("suggested_fixes", []) == []
+    assert "suggested_swizzle" not in (opaq_c.read_text(encoding="utf-8") if opaq_c.exists() else "")
+
+    #    9d. `generic.ptx`: unannotated `.param .u64 a` tested against `cvta.shared.u64 buf` MUST fail closed
+    #        as `.unresolved` (never omitted from `--strict` or whole-CFG certificate!)
+    unann_gen = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry generic_plain64(.param .u64 a) .reqntid 32,1,1 {
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<6>;
+  .reg .pred %q<2>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  ld.param.u64 %rd0, [a];
+  cvta.shared.u64 %rd1, buf;
+  setp.ne.u64 %q0, %rd0, %rd1;
+  @%q0 bra DONE;
+  mul.wide.u32 %rd2, %r0, 128;
+  add.u64 %rd3, %rd0, %rd2;
+  st.volatile.u32 [%rd3], %r0;
+DONE:
+  ld.volatile.shared.u32 %r4, [buf+4096];
+  ret;
+}
+"""
+    ru, ku, ctu = _audit("generic_plain64", unann_gen)
+    assert ru == 1 and ku["unresolved_generic_mem_ops"] == 1
+    assert "ptx_cfg_cert_theorem" not in ctu
+
+
+def test_v14_multiwarp_envelope_padding_sass_soundness(tmp_path: Path):
+    """Regression suite for multi-warp PTX parametric/concrete soundness, consistent NVIDIA
+    applicability envelope across check/optimize/export/gf2, multi-vector SuggestFix gating,
+    complete cyclic-subgroup parametric padding (non-divisor elem_bytes=12), dual-CDNA b32
+    quantified certs, and SASS SR_TID.X multi-warp probing."""
+    # 1. Multi-warp parametric conflict (`parammix.ptx`: a + 4*l*(w+1) under .reqntid 64,1,1)
+    pm_ptx = tmp_path / "parammix.ptx"
+    pm_cert = tmp_path / "parammix.lean"
+    pm_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry parammix(.param .u32 arg)
+.reqntid 64, 1, 1
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 31;
+shr.u32 %r3, %r1, 5;
+add.u32 %r3, %r3, 1;
+mul.lo.u32 %r4, %r2, %r3;
+shl.b32 %r5, %r4, 2;
+ld.param.u32 %r6, [arg];
+and.b32 %r7, %r6, 124;
+add.u32 %r8, %r7, %r5;
+ld.volatile.shared.u32 %r9, [%r8];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_pm = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(pm_cert), str(pm_ptx))
+    assert r_pm.returncode == 1
+    d_pm = json.loads(r_pm.stdout)["kernels"][0]
+    assert d_pm["conflict_free"] is False
+    assert d_pm["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert d_pm["parametric_sites"][0]["worst_way"] >= 2
+    assert not pm_cert.exists() or "theorem " not in pm_cert.read_text(encoding="utf-8")
+
+    # 2. Unspecified launch later-warp conflict (`later.ptx`: warp 8 hits 2-way conflict)
+    lt_ptx = tmp_path / "later.ptx"
+    lt_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry later()
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 256;
+shr.u32 %r3, %r2, 8;
+and.b32 %r4, %r1, 31;
+add.u32 %r5, %r4, %r3;
+shl.b32 %r6, %r5, 2;
+mul.lo.u32 %r7, %r3, %r4;
+shl.b32 %r8, %r7, 2;
+add.u32 %r9, %r6, %r8;
+ld.volatile.shared.u32 %r0, [%r9];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_lt = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", str(lt_ptx))
+    d_lt = json.loads(r_lt.stdout)["kernels"][0]
+    assert d_lt["conflict_free"] is False
+    assert d_lt["smem_site_reports"][0]["bank_conflict_free"] is False
+    assert d_lt["smem_site_reports"][0]["max_way"] == 2
+
+    # 3. Consistent NVIDIA applicability envelope on check / optimize / export for paired broadcasts
+    r_chk = _run_lean("check", "--arch", "sm86", "--width", "b128", "--layout", "cute.make_layout((2, 16), stride=(0, 16))")
+    assert r_chk.returncode == 1 and "outside validated NVIDIA" in (r_chk.stdout + r_chk.stderr)
+    r_opt1 = _run_lean("optimize", "--arch", "sm86", "--width", "b128", "--ptx-expr", "(mul (shr l 1) 16)")
+    assert r_opt1.returncode == 1
+    p_lean = tmp_path / "Pairs.lean"
+    r_opt2 = _run_lean("optimize", "--arch", "sm90", "--width", "b128", "--ptx-expr", "(mul (shr l 1) 128)", "--name", "Pairs", "--out-lean", str(p_lean))
+    assert r_opt2.returncode == 1 and not p_lean.exists()
+    p_hpp = tmp_path / "Pairs.hpp"
+    r_exp = _run_lean("export", "--arch", "sm90", "--width", "b128", "--layout", "cute.make_layout((2, 16), stride=(0, 16))", "--name", "Pairs", "-o", str(p_hpp))
+    assert r_exp.returncode == 1 and not p_hpp.exists()
+
+    # 4. Multi-warp `--suggest-fix` rejection (`multifix.ptx`: Swizzle<3,4,3> fixes warp 0 but collides on warp 1)
+    mf_ptx = tmp_path / "multifix.ptx"
+    mf_cert = tmp_path / "multifix.lean"
+    mf_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry multifix()
+.reqntid 64, 1, 1
+{
+.shared .align 16 .b8 smem[16384];
+.reg .b32 %r<16>;
+mov.u32 %r1, %tid.x;
+and.b32 %r2, %r1, 31;
+shr.u32 %r3, %r1, 5;
+add.u32 %r3, %r3, 1;
+mul.lo.u32 %r4, %r2, %r3;
+shl.b32 %r5, %r4, 7;
+ld.volatile.shared.v4.u32 {%r6,%r7,%r8,%r9}, [%r5];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_mf = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--suggest-fix", "--json", "--emit-cert", str(mf_cert), str(mf_ptx))
+    d_mf = json.loads(r_mf.stdout)
+    assert d_mf.get("suggested_fixes") == []
+    assert not mf_cert.exists() or "suggested_swizzle" not in mf_cert.read_text(encoding="utf-8")
+
+    # 5. Complete cyclic-subgroup parametric padding (elem_bytes=12) + dual CDNA b32 + semantic GF(2) certs
+    pad_lean = tmp_path / "Pad12.lean"
+    r_pad = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "12", "--json", "--name", "Pad12", "--emit-cert", str(pad_lean))
+    assert r_pad.returncode == 0
+    d_pad = json.loads(r_pad.stdout)
+    assert d_pad["bad_residues"] == list(range(0, 128, 8))
+    assert "ValidatedNvidiaBankConflictFree" in pad_lean.read_text(encoding="utf-8")
+
+    both_lean = tmp_path / "BothB32.lean"
+    r_both = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "cdna3And4", "--width", "b32", "--elem-bytes", "4", "--json", "--name", "BothB32", "--emit-cert", str(both_lean))
+    assert r_both.returncode == 0
+    assert "universal_bcf_cdna3_and_cdna4" in both_lean.read_text(encoding="utf-8")
+
+    gf2_lean = tmp_path / "GridSm90.lean"
+    r_gf2 = _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "7", "--max-log-row", "7", "--json", "--name", "GridSm90", "--emit-cert", str(gf2_lean))
+    assert r_gf2.returncode == 0
+    assert "checkParamGf2Rule_sound" in gf2_lean.read_text(encoding="utf-8")
+
+    # 6. SASS SR_TID.X multi-warp probing (`tid.sass`: warp 1 >= 32 hits 32-way conflict + probe_domain exposed)
+    tid_sass = tmp_path / "tid.sass"
+    tid_sass.write_text(
+        """    code for sm_90
+        Function : tid
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  ISETP.GE.U32.AND P0, PT, R0, 0x20, PT ;
+        /*0020*/  LEA R2, R0, RZ, 0x2 ;
+        /*0030*/  @P0 LEA R2, R0, RZ, 0x7 ;
+        /*0040*/  LDS R4, [R2] ;
+        /*0050*/  EXIT ;
+""",
+        encoding="utf-8",
+    )
+    r_tid = _run_lean("audit-sass", "--strict", "--json", str(tid_sass))
+    d_tid = json.loads(r_tid.stdout)["kernels"][0]
+    assert d_tid["conflict_free"] is False
+    assert d_tid["sites"][0]["bank_conflict_free"] is False
+    assert d_tid["sites"][0]["max_way"] == 32
+    assert 32 in d_tid["probe_domain"]["warp_x_bases"]
+
+
+def test_v15_shfl_launch_sass_guard_and_b256_pad(tmp_path: Path):
+    """Regression suite for exact PTX ISA §9.7.8.20 shfl.sync clamp+segment semantics
+    (`shuffle.ptx`, `segmented.ptx`), unconstrained-launch `blockDim.x % 32 == 0` assumption
+    emission (`shape.ptx`), guarded symbolic SASS compaction (`guard.sass`), and universal
+    `b256`/`b8`/`b16` parametric padding certificates."""
+    # 1. shfl.sync.down clamp=0 (`shuffle.ptx`) -> maxLane=0, lanes keep own id -> 2-way conflict
+    sh1 = tmp_path / "shuffle.ptx"
+    sh1_c = tmp_path / "shuffle.lean"
+    sh1.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shuffle()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[320];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+shfl.sync.down.b32 %r2, %r1, 16, 0, 0xffffffff;
+and.b32 %r3, %r2, 16;
+shl.b32 %r5, %r1, 2;
+mad.lo.u32 %r6, %r3, 12, %r5;
+st.volatile.shared.u32 [%r6], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r1 = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(sh1_c), str(sh1))
+    d1 = json.loads(r1.stdout)["kernels"][0]
+    assert d1["conflict_free"] is False and d1["smem_site_reports"][0]["max_way"] == 2
+    assert not sh1_c.exists() or "theorem " not in sh1_c.read_text(encoding="utf-8")
+
+    # 2. shfl.sync.down segmented clamp=0x100f (`segmented.ptx`) -> upper half maxLane=31 -> 2-way conflict
+    sh2 = tmp_path / "segmented.ptx"
+    sh2_c = tmp_path / "segmented.lean"
+    sh2.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry segmented()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[256];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+shfl.sync.down.b32 %r2, %r1, 1, 0x100f, 0xffffffff;
+sub.u32 %r3, %r2, %r1;
+and.b32 %r4, %r1, 16;
+mad.lo.u32 %r5, %r3, %r4, %r1;
+shl.b32 %r6, %r5, 2;
+st.volatile.shared.u32 [%r6], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r2 = _run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", "--emit-cert", str(sh2_c), str(sh2))
+    d2 = json.loads(r2.stdout)["kernels"][0]
+    assert d2["conflict_free"] is False and d2["smem_site_reports"][0]["max_way"] == 2
+    assert not sh2_c.exists() or "theorem " not in sh2_c.read_text(encoding="utf-8")
+
+    # 3. Unconstrained launch (`shape.ptx`) exposes `blockDim.x % 32 == 0` assumption in JSON
+    shp = tmp_path / "shape.ptx"
+    shp.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shape()
+{
+.shared .align 128 .b8 buf[256];
+.reg .b32 %r<9>;
+mov.u32 %r1, %laneid;
+mov.u32 %r2, %tid.x;
+and.b32 %r3, %r2, 31;
+sub.u32 %r4, %r1, %r3;
+add.u32 %r5, %r1, %r4;
+shl.b32 %r6, %r5, 2;
+ld.volatile.shared.u32 %r7, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    d3 = json.loads(_run_lean("audit-ptx", "--strict", "--arch", "sm_90a", "--json", str(shp)).stdout)["kernels"][0]
+    assert any("blockDim.x % 32 == 0" in a for a in d3["assumptions"])
+
+    # 4. Guarded symbolic SASS (`guard.sass`) enforces conservative compaction on symbolic `c[0x0][0x168]`
+    gs = tmp_path / "guard.sass"
+    gs.write_text(
+        """\tcode for sm_90
+\t\tFunction : param_guard
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.NE.AND P0, PT, R1, RZ, PT ;
+        /*0030*/  LDC R9, c[0x0][0x168] ;
+        /*0040*/  IMAD R4, R0, R9, RZ ;
+        /*0050*/  LEA R4, R4, RZ, 0x7 ;
+        /*0060*/  LEA R4, R0, R4, 0x4 ;
+        /*0070*/  @P0 LDS.128 R12, [R4] ;
+        /*0080*/  EXIT ;
+""",
+        encoding="utf-8",
+    )
+    d4 = json.loads(_run_lean("audit-sass", "--strict", "--json", str(gs)).stdout)["kernels"][0]
+    assert d4["conflict_free"] is False
+    assert d4["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert d4["parametric_sites"][0]["worst_way"] >= 2
+
+    # 5. Universal `b256` / `b8` / `b16` padding certificates (no `= some true` fallback)
+    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16")):
+        pc = tmp_path / f"pad_{w}.lean"
+        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{w}", "--emit-cert", str(pc), "--json")
+        assert rp.returncode == 0
+        ptxt = pc.read_text(encoding="utf-8")
+        assert f"ValidatedNvidiaBankConflictFree .load .{w}" in ptxt and f"Pad_{w}_universal_bcf" in ptxt
 
 
 def test_oracle_triton_cpp_script():

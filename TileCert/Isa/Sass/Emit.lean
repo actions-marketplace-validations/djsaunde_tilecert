@@ -94,15 +94,26 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       let wC := sassWidthCtor s.accessWidth
       let arrStr := String.intercalate ", " (s.sampleAddrs.toList.map toString)
       let opDoc := sanitizeCommentStr s.opcode
-      -- 1. Masked bank-conflict-freedom
-      if s.bankConflictFree && (fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then
-        let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
-        lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    MaskedBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-        lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
-        lines := lines.push ""
-        smemEmitted := smemEmitted + 1
+      -- 1. Hardware-validated masked (or conservative compacted) bank-conflict-freedom
+      if s.bankConflictFree && s.inValidatedEnvelope &&
+         fastInValidatedNvidiaEnvelopeArr s.kind s.accessWidth s.activeMask s.sampleAddrs then
+        if s.compacted then
+          if (fastMaskedBankStatsArrC s.kind s.accessWidth true s.activeMask s.sampleAddrs).1 then
+            let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
+            lines := lines.push s!"/-- Verified conservative compacted NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
+            lines := lines.push s!"theorem {thmName} :"
+            lines := lines.push s!"    CompactedBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+            lines := lines.push s!"  (fastCompactedBankConflictFree_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
+            lines := lines.push ""
+            smemEmitted := smemEmitted + 1
+        else if (fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then
+          let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
+          lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
+          lines := lines.push s!"theorem {thmName} :"
+          lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+          lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
+          lines := lines.push ""
+          smemEmitted := smemEmitted + 1
       -- 2. Byte-level write-race-freedom (disjoint `STS`) or idempotent post-`SHFL.BFLY` broadcast safety
       if s.kind == .store && !s.writeRace then
         if fastCheckMaskedWarpByteWriteRaceFreeArr s.accessWidth s.activeMask s.sampleAddrs then
@@ -386,10 +397,17 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let loopWarErrs := k.loopWarFindings.toList.map fun lw =>
     s!"LOOP-WAR-RACE pc=0x{toHexStr lw.readPc} ({lw.readLoc}): `{lw.readOp}` at end of loop (hdr pc=0x{toHexStr lw.hdrPc}) races across back-edge with `{lw.writeOp}` at pc=0x{toHexStr lw.writePc} ({lw.writeLoc}) on `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi}) without trailing `BAR.SYNC 0x0` (proved by `BarrierSoundness.checkLoopWarRaceFree_false_implies_race`)"
   let allErrs := errList ++ loopWarErrs
+  let probeDomainJson :=
+    s!"\{\"warp_x_bases\":{jsonNatList k.probeWarpXBases},\"tid_y\":{jsonNatList k.probeTidYs},\"warp_id\":{jsonNatList k.probeWarpIds}}"
+  let conflictFree := k.conflictSites == 0 && !(k.parametricSites.any fun p => p.verdict == .alwaysConflict)
+  let coverageOk := k.unresolvedSites == 0
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
     s!"\"arch\":{jsonStr k.arch}," ++
     s!"\"ok\":{allErrs.isEmpty}," ++
+    s!"\"conflict_free\":{conflictFree}," ++
+    s!"\"coverage_ok\":{coverageOk}," ++
+    s!"\"probe_domain\":{probeDomainJson}," ++
     s!"\"total_instrs\":{k.totalInstrs}," ++
     s!"\"conflicts\":{k.conflictSites}," ++
     s!"\"hot_conflicts\":{hotConflicts}," ++

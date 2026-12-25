@@ -160,9 +160,10 @@ structure SassState where
   pMasks         : Std.HashMap Nat KnownBits32   := {}  -- P0..P6 3-valued 32-lane predicate masks
   upVals         : Std.HashMap Nat Bool          := {}  -- UP0..UP6 uniform predicates
   localMem       : Std.HashMap Nat SassVal       := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
-  activeWarpMask : Nat                           := fullWarpMask32
-  seenCondBranch : Bool                          := false
-  sttmPending    : Bool                          := false  -- `STTM` issued without intervening TMEM fence/sync
+  activeWarpMask       : Nat                           := fullWarpMask32
+  seenCondBranch       : Bool                          := false
+  hasUnknownBranchMask : Bool                          := false
+  sttmPending          : Bool                          := false  -- `STTM` issued without intervening TMEM fence/sync
 
 instance : Inhabited SassState := ⟨{}⟩
 

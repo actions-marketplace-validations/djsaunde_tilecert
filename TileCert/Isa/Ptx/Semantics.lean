@@ -228,25 +228,29 @@ def PtxWarpState.init (warpX : UInt32 := 0) : PtxWarpState := {
     acc ||| (outByte <<< (8 * i))) 0
   UInt32.ofNat res
 
+/-- Exact NVIDIA PTX ISA §9.7.8.20 `shfl.sync.{up,down,bfly,idx}.b32` source-lane calculation.
+    Decodes `bval = off[4:0]`, `cval = clamp[4:0]`, and `segMask = clamp[12:8]`, computing
+    `bound = (lane & segMask) | (cval & ~segMask)` and clamping out-of-range lanes back to `lane`. -/
 @[inline] def evalPtxShflLane (mode : PtxShflMode) (lane : Nat) (off : Nat) (clamp : Nat) : Nat :=
   let l := lane % 32
+  let bval := off &&& 0x1F
+  let cval := clamp &&& 0x1F
+  let segMask := (clamp >>> 8) &&& 0x1F
+  let invMask := 0x1F ^^^ segMask
+  let bound := (l &&& segMask) ||| (cval &&& invMask)
   match mode with
-  | .bfly =>
-      let seg := if clamp == 0 then 31 else clamp &&& 0x1F
-      let src := l ^^^ (off % 32)
-      if src ≤ (l ||| seg) then src else l
-  | .down =>
-      let maxL := if clamp == 0 then 31 else clamp &&& 0x1F
-      if l + off ≤ maxL then l + off else l
   | .up =>
-      let minL := clamp &&& 0x1F
-      if l ≥ minL + off then l - off else l
+      if l ≥ bval && (l - bval) ≥ bound then l - bval else l
+  | .down =>
+      let src := l + bval
+      if src ≤ bound then src else l
+  | .bfly =>
+      let src := l ^^^ bval
+      if src ≤ bound then src else l
   | .idx =>
-      let segMask := (clamp >>> 8) &&& 0x1F
       let minL := l &&& segMask
-      let maxL := clamp &&& 0x1F
-      let src := minL ||| (off &&& (31 ^^^ segMask))
-      if src ≤ maxL then src else l
+      let src := minL ||| (bval &&& invMask)
+      if src ≤ bound then src else l
 
 @[inline] def evalPtxLop3U32 (a b c : UInt32) (imm : Nat) : UInt32 :=
   let an := a.toNat

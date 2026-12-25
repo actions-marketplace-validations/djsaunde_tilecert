@@ -183,12 +183,17 @@ private def verifyExpr (expr : LayoutExpr) (arch : GpuArch) (elemBytesOpt : Opti
   | some L, some w =>
       let eb := elemBytesOpt.getD 1
       let addr := buildWarpAddr L eb accessMode
-      let bcf := checkBankConflictFree w addr
+      let envOk := inValidatedNvidiaEnvelope .load w fullWarpMask32 addr
+      let rawBcf := checkBankConflictFree w addr
+      let bcf := envOk && rawBcf
       let mw := warpMaxWay w addr
       let diag :=
-        match findFirstConflict w addr with
-        | none => s!"bank-conflict-free ({widthName w}, maxWay={mw})"
-        | some wit => s!"bank conflict ({widthName w}, maxWay={mw}): {wit}"
+        if !envOk then
+          s!"outside validated NVIDIA wide-load envelope ({widthName w}: partial/paired non-uniform broadcast; see ValidatedNvidiaBankConflictFree)"
+        else
+          match findFirstConflict w addr with
+          | none => s!"bank-conflict-free ({widthName w}, maxWay={mw})"
+          | some wit => s!"bank conflict ({widthName w}, maxWay={mw}): {wit}"
       return {
         passed := bcf, swizzleValid := true, archCompatible := true,
         bankConflictFree := bcf, swizzle := sw, byteSwizzle := byteSw,
@@ -1217,8 +1222,8 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
           findings := findings.push { ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: {s.opcode} concurrent shared-memory write race", uri := uri, line := ln }
         if !s.bankConflictFree && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
-            if o.suggestFix then
-              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs with
+            if o.suggestFix && !s.hasUnresolvedPaths then
+              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1258,8 +1263,8 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       let mut fixes : Array (String × Nat × String × String) := #[]
       for k in kernels do
         for s in k.sites do
-          if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs then
+          if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
+            if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors then
               fixes := fixes.push (k.name, s.pc, s.opcode, f)
       IO.println (injectJsonFixes baseJson fixes.toList)
     else
@@ -1296,8 +1301,8 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       if o.suggestFix then
         let mut fixEntries : Array (Option String × Option Nat × Nat × String × String) := #[]
         for s in k.sites do
-          if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs with
+          if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
+            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors with
             | some f => fixEntries := fixEntries.push (s.sourceFile, s.sourceLine, s.pc, s.opcode, f)
             | none => pure ()
         printGroupedFixes fixEntries
@@ -1372,7 +1377,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         if s.resolved && !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
-              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs s.kind s.activeMask s.compacted s.evaluatedVectors with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1446,7 +1451,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         else if !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
-              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs s.kind s.activeMask s.compacted s.evaluatedVectors with
               | some f => s!" -> FIX: {f}"
               | none => ""
             else ""
@@ -1686,6 +1691,7 @@ private def paramFailReasonName : ParamFailureKind → String
   | .vectorAlignmentBroken => "vector_alignment_broken"
   | .bufferSpanMismatch => "buffer_span_mismatch"
   | .outOfBoundsAccess => "out_of_bounds_access"
+  | .outsideNvidiaEnvelope => "outside_nvidia_envelope"
   | .loadBankConflict w => s!"load_bank_conflict_{w}_way"
   | .storeBankConflict w => s!"store_bank_conflict_{w}_way"
 

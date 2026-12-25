@@ -36,9 +36,12 @@ structure SassSiteResult where
   writeRace        : Bool
   hasParamBase     : Bool           -- address includes a uniform constant-bank base
   resolved         : Bool           -- true if concrete 32-lane address was recovered
-  idempotentRedMask : Option Nat := none -- non-zero XOR symmetry mask when colliding STS is proved idempotent
-  sourceFile       : Option String := none
-  sourceLine       : Option Nat := none
+  idempotentRedMask   : Option Nat := none -- non-zero XOR symmetry mask when colliding STS is proved idempotent
+  inValidatedEnvelope : Bool := true       -- false when partial wide-load broadcast exits validated NVIDIA envelope
+  compacted           : Bool := false      -- true when conservative compacted phases were required (sparse/unknown guard or branch)
+  evaluatedVectors    : Array (Nat × Array Nat) := #[]
+  sourceFile          : Option String := none
+  sourceLine          : Option Nat := none
   deriving Repr
 
 /-- Parametric shared-memory access site whose address is affine in a `c[0x0][off]` runtime stride. -/
@@ -61,10 +64,11 @@ structure SassParamSiteResult where
   badResidues       : List Nat
   worstWay          : Nat
   worstWitness      : Option Nat
-  periodicityProved : Bool := false
-  proofMethod       : String := "bounded_sample"
-  sourceFile        : Option String := none
-  sourceLine        : Option Nat := none
+  periodicityProved   : Bool := false
+  proofMethod         : String := "bounded_sample"
+  inValidatedEnvelope : Bool := true
+  sourceFile          : Option String := none
+  sourceLine          : Option Nat := none
   deriving Repr
 
 /-- Global-memory access site result (32-byte sector coalescing via `CoalesceModel`). -/
@@ -199,6 +203,9 @@ structure SassKernelResult where
   addrIrCertStatus : String := "none"
   loopWarFindings  : Array LoopWarFinding := #[]
   barrierCertStatus : String := "none"
+  probeWarpXBases  : List Nat := [0]
+  probeTidYs       : List Nat := [0]
+  probeWarpIds     : List Nat := [0]
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/

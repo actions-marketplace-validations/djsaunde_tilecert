@@ -861,6 +861,14 @@ def allDistinctActiveWords32 (mask : Nat) (addr : Fin 32 → Nat) : Bool :=
     isUniformActiveWord32 mask addr || allDistinctActiveWords32 mask addr
   else true
 
+/-- Hardware-validated NVIDIA masked bank-conflict-freedom: enforces BOTH membership in the
+    silicon-validated wide-load applicability envelope (`inValidatedNvidiaEnvelope`) AND
+    conflict-freedom under `MaskedBankConflictFree`. -/
+def ValidatedNvidiaBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Prop :=
+  inValidatedNvidiaEnvelope kind w mask addr = true ∧
+  MaskedBankConflictFree kind w mask addr
+
 /-- Worst-case compacted bank-conflict-free specification: requires membership in the
     silicon-validated NVIDIA envelope (`inValidatedNvidiaEnvelope`) and evaluates `.load .b64`/`.b128`
     using merged phases (`1×32` / `2×16`) regardless of mask density. Soundly over-approximates
@@ -2342,13 +2350,116 @@ theorem fastCompactedBankConflictFree_iff (kind : AccessKind) (w : AccessWidth) 
 /-- **RTX 3090 Paired-Broadcast Applicability Boundary Theorems:**
     Both measured paired-broadcast wide-load counterexamples (`32*floor(l/2)` and `16*floor(l/2)`
     under `ld.shared.b128`) are provably excluded from `inValidatedNvidiaEnvelope` and therefore
-    cannot satisfy `CompactedBankConflictFree`. -/
+    cannot satisfy `ValidatedNvidiaBankConflictFree` or `CompactedBankConflictFree`. -/
 theorem paired_broadcast_b128_excluded :
     inValidatedNvidiaEnvelope .load .b128 fullWarpMask32 (fun l => 32 * (l.val / 2)) = false ∧
     inValidatedNvidiaEnvelope .load .b128 fullWarpMask32 (fun l => 16 * (l.val / 2)) = false ∧
+    ¬ ValidatedNvidiaBankConflictFree .load .b128 fullWarpMask32 (fun l => 32 * (l.val / 2)) ∧
+    ¬ ValidatedNvidiaBankConflictFree .load .b128 fullWarpMask32 (fun l => 16 * (l.val / 2)) ∧
     ¬ CompactedBankConflictFree .load .b128 fullWarpMask32 (fun l => 32 * (l.val / 2)) ∧
     ¬ CompactedBankConflictFree .load .b128 fullWarpMask32 (fun l => 16 * (l.val / 2)) := by
-  decide
+  refine ⟨by decide, by decide, ?_, ?_, ?_, ?_⟩
+  · intro h; exact absurd h.1 (by decide)
+  · intro h; exact absurd h.1 (by decide)
+  · intro h; exact absurd h.1 (by decide)
+  · intro h; exact absurd h.1 (by decide)
+
+theorem validatedNvidiaBankConflictFree_iff (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) :
+    (inValidatedNvidiaEnvelope kind w mask addr && (fastMaskedBankStats kind w mask addr).1) = true ↔
+      ValidatedNvidiaBankConflictFree kind w mask addr := by
+  rw [Bool.and_eq_true, fastMaskedBankStats_bcf_iff]
+  rfl
+
+theorem validatedNvidiaBankConflictFree_const (kind : AccessKind) (w : AccessWidth)
+    (hk : kind ≠ .atomic) (mask : Nat) (c : Nat) :
+    ValidatedNvidiaBankConflictFree kind w mask (fun _ => c) := by
+  refine ⟨inValidatedNvidiaEnvelope_const kind w mask c, ?_⟩
+  unfold MaskedBankConflictFree
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    intro _ _ j1 j2 _ _ hbank
+    have hj : j1.val = j2.val := by
+      have hlt1 : j1.val < 32 := by have := j1.isLt; cases w <;> simp [AccessWidth.wordsPerLane] at this <;> omega
+      have hlt2 : j2.val < 32 := by have := j2.isLt; cases w <;> simp [AccessWidth.wordsPerLane] at this <;> omega
+      simp only [bankOf, wordAddr, bankWidthBytes, numBanks] at hbank
+      omega
+    simp [wordAddr, hj]
+
+theorem validatedNvidiaBankConflictFree_of_compacted (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (hc : CompactedBankConflictFree kind w m2 addr) :
+    ValidatedNvidiaBankConflictFree kind w m1 addr :=
+  ⟨inValidatedNvidiaEnvelope_of_compacted kind w m1 m2 addr hsub hc,
+   maskedBankConflictFree_of_compacted kind w m1 m2 addr hsub hc⟩
+
+theorem validatedNvidiaBankConflictFree_add_const_mul_128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (c : Nat) :
+    ValidatedNvidiaBankConflictFree kind w mask (fun l => addr l + 128 * c) ↔
+      ValidatedNvidiaBankConflictFree kind w mask addr := by
+  unfold ValidatedNvidiaBankConflictFree
+  rw [inValidatedNvidiaEnvelope_add_const_mul_128]
+  exact and_congr_right fun _ => maskedBankConflictFree_add_const_mul_128 kind w mask addr c
+
+theorem validatedNvidiaBankConflictFree_add_aligned128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (base : Nat) (hBase : base % 128 = 0) :
+    ValidatedNvidiaBankConflictFree kind w mask (fun l => addr l + base) ↔
+      ValidatedNvidiaBankConflictFree kind w mask addr := by
+  have h : base = 128 * (base / 128) := by omega
+  rw [h]
+  exact validatedNvidiaBankConflictFree_add_const_mul_128 kind w mask addr (base / 128)
+
+theorem validatedNvidiaBankConflictFree_affine_forall_k_of_check32 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (base : Fin 32 → Nat) (stride : Nat)
+    (halign : stride % 4 = 0)
+    (hchk : (List.range 32).all (fun k =>
+      inValidatedNvidiaEnvelope kind w mask (fun l => base l + k * stride) &&
+      (fastMaskedBankStats kind w mask (fun l => base l + k * stride)).1) = true) :
+    ∀ k : Nat, ValidatedNvidiaBankConflictFree kind w mask (fun l => base l + k * stride) := by
+  intro k
+  have hst : stride = 4 * (stride / 4) := by omega
+  have hk : k = k % 32 + 32 * (k / 32) := by omega
+  have hfun : (fun l => base l + k * stride) =
+      (fun l => (base l + (k % 32) * stride) + 128 * ((k / 32) * (stride / 4))) := by
+    funext l
+    have hmul : (32 * (k / 32)) * stride = 128 * ((k / 32) * (stride / 4)) := by
+      have h1 : (32 * (k / 32)) * stride = (32 * (k / 32)) * (4 * (stride / 4)) := by rw [← hst]
+      rw [h1]
+      calc (32 * (k / 32)) * (4 * (stride / 4))
+          = 32 * ((k / 32) * (4 * (stride / 4))) := by rw [Nat.mul_assoc]
+        _ = 32 * (4 * ((k / 32) * (stride / 4))) := by rw [Nat.mul_left_comm (k / 32) 4 (stride / 4)]
+        _ = (32 * 4) * ((k / 32) * (stride / 4)) := by rw [← Nat.mul_assoc]
+        _ = 128 * ((k / 32) * (stride / 4)) := rfl
+    calc base l + k * stride
+        = base l + (k % 32 + 32 * (k / 32)) * stride := by rw [← hk]
+      _ = base l + ((k % 32) * stride + (32 * (k / 32)) * stride) := by rw [Nat.add_mul]
+      _ = (base l + (k % 32) * stride) + (32 * (k / 32)) * stride := by rw [Nat.add_assoc]
+      _ = (base l + (k % 32) * stride) + 128 * ((k / 32) * (stride / 4)) := by rw [hmul]
+  rw [hfun, validatedNvidiaBankConflictFree_add_const_mul_128]
+  rw [List.all_eq_true] at hchk
+  exact (validatedNvidiaBankConflictFree_iff kind w mask _).mp (hchk (k % 32) (List.mem_range.mpr (Nat.mod_lt k (by decide))))
+
+theorem validatedNvidiaBankConflictFree_affine_forall_k_of_check128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (base : Fin 32 → Nat) (stride : Nat)
+    (hchk : (List.range 128).all (fun k =>
+      inValidatedNvidiaEnvelope kind w mask (fun l => base l + k * stride) &&
+      (fastMaskedBankStats kind w mask (fun l => base l + k * stride)).1) = true) :
+    ∀ k : Nat, ValidatedNvidiaBankConflictFree kind w mask (fun l => base l + k * stride) := by
+  intro k
+  have hk : k = k % 128 + 128 * (k / 128) := by omega
+  have hfun : (fun l => base l + k * stride) =
+      (fun l => (base l + (k % 128) * stride) + 128 * ((k / 128) * stride)) := by
+    funext l
+    calc base l + k * stride
+        = base l + (k % 128 + 128 * (k / 128)) * stride := by rw [← hk]
+      _ = base l + ((k % 128) * stride + 128 * ((k / 128) * stride)) := by rw [Nat.add_mul, Nat.mul_assoc]
+      _ = (base l + (k % 128) * stride) + 128 * ((k / 128) * stride) := by rw [Nat.add_assoc]
+  rw [hfun, validatedNvidiaBankConflictFree_add_const_mul_128]
+  rw [List.all_eq_true] at hchk
+  exact (validatedNvidiaBankConflictFree_iff kind w mask _).mp (hchk (k % 128) (List.mem_range.mpr (Nat.mod_lt k (by decide))))
 
 /-- **Hopper (`sm_90a`) Sparse-Mask LSU Compaction Separation Theorem (Silicon-Validated on H100):**
     Demonstrates the non-monotonicity and load/store asymmetry of Hopper's warp-wide 4-lane-quad
@@ -2521,6 +2632,118 @@ def affineDot : List Nat → List Nat → Nat
   | [], _ => 0
   | _, [] => 0
   | k :: ks, s :: ss => k * s + affineDot ks ss
+
+/-- Recursive finite-domain checker over arbitrary-depth affine loop strides modulo 128B,
+    enforcing both `inValidatedNvidiaEnvelope` and `MaskedBankConflictFree`. -/
+def checkValidatedAffineList128 (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : List Nat → Bool
+  | [] => inValidatedNvidiaEnvelope kind w mask addr && (fastMaskedBankStats kind w mask addr).1
+  | s :: ss =>
+      (List.range (ptxPeriod128 s)).all fun k =>
+        checkValidatedAffineList128 kind w mask (fun l => addr l + k * s) ss
+
+theorem validatedNvidiaBankConflictFree_affineList_of_check (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (strides : List Nat) (addr : Fin 32 → Nat)
+    (hchk : checkValidatedAffineList128 kind w mask addr strides = true) :
+    ∀ ks : List Nat, ValidatedNvidiaBankConflictFree kind w mask (fun l => addr l + affineDot ks strides) := by
+  induction strides generalizing addr with
+  | nil =>
+      intro ks
+      have h0 : affineDot ks [] = 0 := by cases ks <;> rfl
+      have hfun : (fun l => addr l + affineDot ks []) = addr := by
+        funext l; rw [h0, Nat.add_zero]
+      rw [hfun]
+      exact (validatedNvidiaBankConflictFree_iff kind w mask addr).mp hchk
+  | cons s ss ih =>
+      intro ks
+      unfold checkValidatedAffineList128 at hchk
+      rw [List.all_eq_true] at hchk
+      cases ks with
+      | nil =>
+          have h0 : affineDot [] (s :: ss) = 0 := rfl
+          have hfun : (fun l => addr l + affineDot [] (s :: ss)) =
+              (fun l => (addr l + 0 * s) + affineDot [] ss) := by
+            funext l; simp [affineDot]
+          rw [hfun]
+          exact ih (fun l => addr l + 0 * s)
+            (hchk 0 (List.mem_range.mpr (ptxPeriod128_pos s))) []
+      | cons k kt =>
+          let p := ptxPeriod128 s
+          have hp : 0 < p := ptxPeriod128_pos s
+          have hk : k = k % p + p * (k / p) := by
+            have := Nat.div_add_mod k p
+            omega
+          have hs : p * s = 128 * (s / Nat.gcd 128 s) := ptxPeriod128_mul_eq s
+          let q := (k / p) * (s / Nat.gcd 128 s)
+          have hks : k * s = (k % p) * s + 128 * q := by
+            calc k * s
+                = (k % p + p * (k / p)) * s := by rw [← hk]
+              _ = (k % p) * s + (p * (k / p)) * s := Nat.add_mul _ _ _
+              _ = (k % p) * s + (k / p) * (p * s) := by congr 1; ac_rfl
+              _ = (k % p) * s + (k / p) * (128 * (s / Nat.gcd 128 s)) := by rw [hs]
+              _ = (k % p) * s + 128 * q := by congr 1; dsimp only [q]; ac_rfl
+          have hfun : (fun l => addr l + affineDot (k :: kt) (s :: ss)) =
+              (fun l => ((addr l + (k % p) * s) + affineDot kt ss) + 128 * q) := by
+            funext l
+            simp only [affineDot]
+            rw [hks]
+            omega
+          rw [hfun, validatedNvidiaBankConflictFree_add_const_mul_128]
+          exact ih (fun l => addr l + (k % p) * s)
+            (hchk (k % p) (List.mem_range.mpr (Nat.mod_lt k hp))) kt
+
+theorem validatedNvidiaBankConflictFree_multiAffine_of_check (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (s1 s2 sStage N : Nat) (hN : 0 < N)
+    (hchk :
+      (List.range (ptxPeriod128 s1)).all (fun k1 =>
+        (List.range (ptxPeriod128 s2)).all (fun k2 =>
+          (List.range N).all (fun stage =>
+            inValidatedNvidiaEnvelope kind w mask
+              (fun l => addr l + k1 * s1 + k2 * s2 + (stage % N) * sStage) &&
+            (fastMaskedBankStats kind w mask
+              (fun l => addr l + k1 * s1 + k2 * s2 + (stage % N) * sStage)).1))) = true) :
+    ∀ k1 k2 stage : Nat,
+      ValidatedNvidiaBankConflictFree kind w mask
+        (fun l => addr l + k1 * s1 + k2 * s2 + (stage % N) * sStage) := by
+  intro k1 k2 stage
+  let p1 := ptxPeriod128 s1
+  let p2 := ptxPeriod128 s2
+  have hp1 : 0 < p1 := ptxPeriod128_pos s1
+  have hp2 : 0 < p2 := ptxPeriod128_pos s2
+  have hk1 : k1 = k1 % p1 + p1 * (k1 / p1) := by have := Nat.div_add_mod k1 p1; omega
+  have hk2 : k2 = k2 % p2 + p2 * (k2 / p2) := by have := Nat.div_add_mod k2 p2; omega
+  have hs1 : p1 * s1 = 128 * (s1 / Nat.gcd 128 s1) := ptxPeriod128_mul_eq s1
+  have hs2 : p2 * s2 = 128 * (s2 / Nat.gcd 128 s2) := ptxPeriod128_mul_eq s2
+  let q1 := (k1 / p1) * (s1 / Nat.gcd 128 s1)
+  let q2 := (k2 / p2) * (s2 / Nat.gcd 128 s2)
+  have h1 : k1 * s1 = (k1 % p1) * s1 + 128 * q1 := by
+    calc k1 * s1
+        = (k1 % p1 + p1 * (k1 / p1)) * s1 := by rw [← hk1]
+      _ = (k1 % p1) * s1 + (p1 * (k1 / p1)) * s1 := Nat.add_mul _ _ _
+      _ = (k1 % p1) * s1 + (k1 / p1) * (p1 * s1) := by congr 1; ac_rfl
+      _ = (k1 % p1) * s1 + (k1 / p1) * (128 * (s1 / Nat.gcd 128 s1)) := by rw [hs1]
+      _ = (k1 % p1) * s1 + 128 * q1 := by congr 1; dsimp only [q1]; ac_rfl
+  have h2 : k2 * s2 = (k2 % p2) * s2 + 128 * q2 := by
+    calc k2 * s2
+        = (k2 % p2 + p2 * (k2 / p2)) * s2 := by rw [← hk2]
+      _ = (k2 % p2) * s2 + (p2 * (k2 / p2)) * s2 := Nat.add_mul _ _ _
+      _ = (k2 % p2) * s2 + (k2 / p2) * (p2 * s2) := by congr 1; ac_rfl
+      _ = (k2 % p2) * s2 + (k2 / p2) * (128 * (s2 / Nat.gcd 128 s2)) := by rw [hs2]
+      _ = (k2 % p2) * s2 + 128 * q2 := by congr 1; dsimp only [q2]; ac_rfl
+  have hfun :
+      (fun l => addr l + k1 * s1 + k2 * s2 + (stage % N) * sStage) =
+      (fun l => (addr l + (k1 % p1) * s1 + (k2 % p2) * s2 + ((stage % N) % N) * sStage) + 128 * (q1 + q2)) := by
+    funext l
+    rw [h1, h2, Nat.mod_mod]
+    omega
+  rw [hfun, validatedNvidiaBankConflictFree_add_const_mul_128]
+  rw [List.all_eq_true] at hchk
+  have h1' := hchk (k1 % p1) (List.mem_range.mpr (Nat.mod_lt k1 hp1))
+  rw [List.all_eq_true] at h1'
+  have h2' := h1' (k2 % p2) (List.mem_range.mpr (Nat.mod_lt k2 hp2))
+  rw [List.all_eq_true] at h2'
+  have h3' := h2' (stage % N) (List.mem_range.mpr (Nat.mod_lt stage hN))
+  exact (validatedNvidiaBankConflictFree_iff kind w mask _).mp h3'
 
 /-- Recursive finite-domain checker over arbitrary-depth affine loop strides modulo 128B. -/
 def checkAffineList128 (kind : AccessKind) (w : AccessWidth) (mask : Nat)

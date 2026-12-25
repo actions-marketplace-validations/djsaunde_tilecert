@@ -447,6 +447,13 @@ structure ParsedPtxKernel where
   /-- Independent raw-source count of explicit `.shared` load/store/atomic/`ldmatrix`/`stmatrix`/`cp.async`
       opcode tokens scanned directly from the comment-stripped kernel body before statement parsing. -/
   rawSmemOpCount    : Nat := 0
+  /-- Independent raw-source count of generic-space `ld.*`/`st.*`/`atom.*`/`red.*` opcode tokens
+      (without explicit state-space qualifier) scanned directly from the comment-stripped kernel body. -/
+  rawGenericMemOpCount : Nat := 0
+  /-- Kernel `.entry` parameter address-space hints parsed from the `.entry (...)` header:
+      `"shared"` (`.ptr .shared`), `"nonshared"` (`.ptr .global/.local/.const`), `"generic"`
+      (bare `.ptr` without state space), `"plain64"` (plain `.u64/.b64/.s64`), or `"scalar"`. -/
+  paramSpaces       : Std.HashMap String String := {}
   /-- Parsed `.branchtargets` jump tables (`label ↦ target labels`) for `brx.idx` CFG edges. -/
   branchTargets     : Std.HashMap String (Array String) := {}
   /-- True if any unrecognized or malformed statement was encountered during parsing (forces
@@ -582,6 +589,45 @@ private def countRawPtxSmemOps (bodyText : String) : Nat := Id.run do
       i := i + 1
   return cnt
 
+/-- Independent raw-token counter for generic-space memory opcodes (`ld.*`/`st.*`/`atom.*`/`red.*`
+    without an explicit state-space qualifier) in a comment-stripped kernel body. Cross-checked
+    by `CfgEmit.lean` so no generic memory op can be dropped before provenance classification. -/
+private def countRawPtxGenericMemOps (bodyText : String) : Nat := Id.run do
+  let n := bodyText.utf8ByteSize
+  let mut cnt : Nat := 0
+  let mut i : Nat := 0
+  let mut inStr : Bool := false
+  while i < n do
+    let b := fastByteAt bodyText i
+    if inStr then
+      if b == 92 && i + 1 < n then i := i + 2
+      else
+        if b == 34 then inStr := false
+        i := i + 1
+    else if b == 34 then
+      inStr := true
+      i := i + 1
+    else if isPtxIdentByte b then
+      let start := i
+      i := i + 1
+      while i < n && (isPtxIdentByte (fastByteAt bodyText i) || fastByteAt bodyText i == 58) do
+        i := i + 1
+      let mut e := i
+      if e > start && fastByteAt bodyText (e - 1) == 58 then e := e - 1
+      let tok := fastSlice bodyText start e
+      let isGen :=
+        (tok.startsWith "ld." || tok.startsWith "st." ||
+         tok.startsWith "atom." || tok.startsWith "red.") &&
+        !(fastHasSub tok ".shared" || fastHasSub tok ".global" || fastHasSub tok ".param" ||
+          fastHasSub tok ".local" || fastHasSub tok ".const" || fastHasSub tok ".tensor" ||
+          fastHasSub tok ".ldu" || tok.startsWith "ldmatrix" || tok.startsWith "stmatrix" ||
+          tok.startsWith "st.bulk" || tok.startsWith "st.async")
+      if isGen then
+        cnt := cnt + 1
+    else
+      i := i + 1
+  return cnt
+
 private def rewriteSingleScopedReg (regScopes : Array (Std.HashMap String (String × Option Nat)))
     (ident : String) : String := Id.run do
   let n := ident.utf8ByteSize
@@ -674,7 +720,8 @@ private def isLineDirectiveAt (body : String) (pos : Nat) : Bool :=
 
 def parsePtxKernelBody (name : String) (rawLines : Array String)
     (globalSmem : Std.HashMap String PtxSmemDecl)
-    (fileTable0 : Std.HashMap Nat String := {}) : ParsedPtxKernel := Id.run do
+    (fileTable0 : Std.HashMap Nat String := {})
+    (paramSpaces : Std.HashMap String String := {}) : ParsedPtxKernel := Id.run do
   let mut insts : Array RawPtxInst := Array.mkEmpty (rawLines.size / 2 + 8)
   let mut labels : Std.HashMap String Nat := {}
   let mut scopedLabels : Std.HashMap (Nat × String) Nat := {}
@@ -717,6 +764,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   -- lexical `{ ... }` blocks spanning arbitrary newlines/whitespace/same-line braces parse faithfully.
   let bodyText := String.intercalate "\n" rawLines.toList
   let rawSmemOpCount := countRawPtxSmemOps bodyText
+  let rawGenericMemOpCount := countRawPtxGenericMemOps bodyText
   let bn := bodyText.utf8ByteSize
   -- Compute a collision-proof fresh alpha-rename prefix not occurring anywhere in `bodyText`
   let mut salt : Nat := 0
@@ -1096,10 +1144,64 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
     ntidX? := ntidX?, ntidY? := ntidY?, ntidZ? := ntidZ?, maxThreadsPerCta? := maxThreadsPerCta?,
-    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount, branchTargets := branchTargets,
+    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount,
+    rawGenericMemOpCount := rawGenericMemOpCount, paramSpaces := paramSpaces,
+    branchTargets := branchTargets,
     hasParseError := hasParseError, hasBareRegDecl := hasBareRegDecl,
     hasInnerScopeDecl := hasInnerScopeDecl, hasNonCanonicalSyntax := hasNonCanonicalSyntax
   }
+
+/-- Parse `.entry (...)` parameter declarations into `paramName ↦ spaceClass`:
+    - `"shared"` for `.ptr .shared`
+    - `"nonshared"` for `.ptr .global` / `.ptr .local` / `.ptr .const`
+    - `"generic"` for bare `.ptr` without state space or `.b8[...]` by-value structs
+    - `"plain64"` for plain `.u64` / `.b64` / `.s64` (standard host global pointers or 64-bit ints)
+    - `"scalar"` for 8/16/32-bit scalar parameters. -/
+private def parseHeaderParamSpaces (hdrRaw : String) : Std.HashMap String String := Id.run do
+  let hdr := hdrRaw.replace "\r" " " |>.replace "\n" " " |>.replace "\t" " "
+  let n := hdr.utf8ByteSize
+  let mut lp : Option Nat := none
+  let mut rp : Option Nat := none
+  let mut depth : Int := 0
+  let mut i : Nat := 0
+  while i < n do
+    let b := fastByteAt hdr i
+    if b == 40 then
+      if lp.isNone then lp := some i
+      depth := depth + 1
+    else if b == 41 then
+      if depth > 0 then
+        depth := depth - 1
+        if depth == 0 && lp.isSome then
+          rp := some i
+          break
+    i := i + 1
+  let (some lIdx, some rIdx) := (lp, rp) | return {}
+  let inner := fastSlice hdr (lIdx + 1) rIdx
+  let mut out : Std.HashMap String String := {}
+  for clauseRaw in inner.splitOn "," do
+    let clause := trimS clauseRaw
+    if clause.isEmpty then continue
+    let toks := (clause.splitOn " ").filter (fun t => !(trimS t).isEmpty) |>.map trimS
+    if toks.isEmpty then continue
+    let lastTok := toks.getLast!
+    let pname := match lastTok.splitOn "[" with | h :: _ => trimS h | [] => lastTok
+    if pname.isEmpty || pname.startsWith "." then continue
+    let hasPtr := toks.any (· == ".ptr")
+    let hasShared := toks.any (· == ".shared")
+    let hasNonSharedSpace := toks.any (fun t => t == ".global" || t == ".local" || t == ".const")
+    let has64 := toks.any (fun t => t == ".u64" || t == ".b64" || t == ".s64")
+    let hasArray := fastHasSub lastTok "["
+    let cls :=
+      if hasPtr then
+        if hasShared then "shared"
+        else if hasNonSharedSpace then "nonshared"
+        else "generic"
+      else if hasArray then "generic"
+      else if has64 then "plain64"
+      else "scalar"
+    out := out.insert pname cls
+  return out
 
 /-- Extract `.reqntid` / `.maxntid` directives from a normalized (single-line) `.entry` header. -/
 private def extractHeaderNtidDirectives (hdrRaw : String) : Array String := Id.run do
@@ -1127,12 +1229,12 @@ private def extractHeaderNtidDirectives (hdrRaw : String) : Array String := Id.r
     (`k\n()`), multi-line `.reqntid` directives, and multiple `.entry` definitions on the same
     line (`} .visible .entry next() { ... }`). -/
 def scanPtxRawEntries (ptx : String) :
-    Array (String × Array String) × Std.HashMap String PtxSmemDecl × Std.HashMap Nat String := Id.run do
+    Array (String × Array String × Std.HashMap String String) × Std.HashMap String PtxSmemDecl × Std.HashMap Nat String := Id.run do
   let clean := stripPtxComments ptx
   let n := clean.utf8ByteSize
   let mut globalSmem : Std.HashMap String PtxSmemDecl := {}
   let mut fileTable : Std.HashMap Nat String := {}
-  let mut out : Array (String × Array String) := #[]
+  let mut out : Array (String × Array String × Std.HashMap String String) := #[]
   let mut pos : Nat := 0
   let mut topDepth : Int := 0
   let mut inStr : Bool := false
@@ -1226,6 +1328,7 @@ def scanPtxRawEntries (ptx : String) :
             else p := p + 1
           if foundOpen then
             let hdrSlice := fastSlice clean hdrStart p
+            let paramSpaces := parseHeaderParamSpaces hdrSlice
             let mut body := extractHeaderNtidDirectives hdrSlice
             let bodyStart := p + 1
             p := bodyStart
@@ -1248,7 +1351,7 @@ def scanPtxRawEntries (ptx : String) :
             let bodySlice := fastSlice clean bodyStart p
             for ln in fastSplitLines bodySlice do
               body := body.push ln
-            out := out.push (kname, body)
+            out := out.push (kname, body, paramSpaces)
             pos := if p < n then p + 1 else p
             lastDeclStart := pos
             continue
@@ -1264,7 +1367,7 @@ def scanPtxRawEntries (ptx : String) :
 /-- Split a PTX module into parsed `.entry` kernels. -/
 def parsePtxModuleEntries (ptx : String) : Array ParsedPtxKernel :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
-  rawEntries.map fun (kname, body) => parsePtxKernelBody kname body globalSmem fileTable
+  rawEntries.map fun (kname, body, paramSpaces) => parsePtxKernelBody kname body globalSmem fileTable paramSpaces
 
 
 end TileCert.Isa
