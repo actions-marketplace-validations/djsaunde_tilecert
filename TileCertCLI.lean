@@ -2120,12 +2120,15 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
   if let .error e := validateParamArchWidth arch width then
     IO.eprintln s!"ERROR: {e}"; return 2
 
-  if (kind == "swizzle" || kind == "gf2") && (minLogRow > maxLogRow || maxLogRow > 32) then
-    IO.eprintln s!"ERROR: invalid log-row bounds ({minLogRow}..{maxLogRow}; require min <= max <= 32)"
+  if (kind == "swizzle" || kind == "gf2") && (minLogRow > maxLogRow || maxLogRow > 24) then
+    IO.eprintln s!"ERROR: invalid log-row bounds ({minLogRow}..{maxLogRow}; require min <= max <= 24 for 32-bit C++/SMEM representability)"
     return 2
 
   match kind with
   | "pad" =>
+      if accessPat != .col then
+        IO.eprintln s!"ERROR: --kind pad only supports --access-pattern col (received '{accessPat.toStr}'); use --kind swizzle or --kind gf2 for {accessPat.toStr} layouts"
+        return 2
       match synthesizeParametricPad arch width elemBytes with
       | none =>
           if jsonMode then
@@ -2156,6 +2159,7 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
               "\"kind\":\"pad\"",
               s!"\"arch\":{jsonStr arch.toName}",
               s!"\"width\":{jsonStr (widthName width)}",
+              "\"access_pattern\":\"col\"",
               "\"synthesized\":true",
               s!"\"elem_bytes\":{rule.elemBytes}",
               s!"\"period_bytes\":{rule.periodBytes}",

@@ -97,14 +97,21 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     else if k.ldsSitesConf > 0 || anyParamAlwaysConf then "refuted"
     else if !coverageOk then "unknown"
     else if anyParamCondOrUnproved then "conditional"
-    else "proved"
+    else if k.waveCoverageComplete then "native_pass"
+    else "local_probe_pass"
   let boundsOblig :=
     if k.ldsSitesTotal == 0 then "inapplicable"
     else if k.ldsBoundsViolations > 0 then "refuted"
-    else if coverageOk then "proved"
+    else if coverageOk then "native_pass"
     else "unknown"
-  let covOblig := if k.ldsSitesTotal == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let covOblig :=
+    if k.ldsSitesTotal == 0 then "inapplicable"
+    else if !coverageOk then "unknown"
+    else if k.waveCoverageComplete then "native_pass"
+    else "pc_covered_wave_bounded"
   let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
+  let probeDomainJson :=
+    s!"\{\"wave_bases\":{jsonNatList k.probedWaveBases},\"v1_v2\":[0,0],\"wave_coverage_complete\":{k.waveCoverageComplete}}"
   let boundaryJson := jsonVerificationBoundary
     ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]
     ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
@@ -114,6 +121,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"ok\":{k.errors.isEmpty}",
     s!"\"conflict_free\":{conflictFree}",
     s!"\"coverage_ok\":{coverageOk}",
+    s!"\"probe_domain\":{probeDomainJson}",
     s!"\"smem_sites_total\":{k.ldsSitesTotal}",
     s!"\"resolved_sites\":{resolvedTotal}",
     s!"\"conflicts\":{k.ldsSitesConf}",

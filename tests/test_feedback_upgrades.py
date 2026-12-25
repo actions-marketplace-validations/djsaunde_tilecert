@@ -2552,6 +2552,98 @@ ret;
     assert r_exp.returncode == 0 and "bankConflictFree=unchecked|accessWidth=static" in r_exp.stdout
 
 
+def test_v17_pad_pattern_amd_multiwave_and_cpp_exports(tmp_path: Path):
+    """Regressions for v17 findings:
+    - P0.1: optimize-parametric --kind pad rejects non-column --access-pattern (transpose/ldmatrix)
+    - P0.2: audit-amdgpu probes all waves even when static sites are live on wave 0, catches Wave6.s,
+            emits zero BCF/AST theorems on conflict, and reports probe_domain / local_probe_pass
+    - P1.1: GF(2) caps --max-log-row <= 24 and exported C++20 headers enforce domain & alignment static_asserts
+    - P2: unreplayed native JSON obligations report native_pass / local_probe_pass (not proved)."""
+    # 1. P0.1: --kind pad rejects transpose and ldmatrix with exit 2, accepts col
+    for pat in ("transpose", "ldmatrix"):
+        r = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "4", "--access-pattern", pat, "--json")
+        assert r.returncode == 2
+    rc = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "4", "--access-pattern", "col", "--json")
+    assert rc.returncode == 0 and json.loads(rc.stdout)["access_pattern"] == "col"
+
+    # 2. P0.2: Wave6.s (unbounded workgroup -> waves 0..7, 32-way conflict; wg=128 -> waves 0..1, 2-way conflict)
+    w6 = tmp_path / "Wave6.s"
+    w6.write_text(
+        '.amdgcn_target "amdgcn-amd-amdhsa--gfx942"\n.globl probe\n.type probe,@function\nprobe:\n'
+        ' v_lshrrev_b32_e32 v3, 6, v0\n v_lshlrev_b32_e32 v1, 2, v0\n v_lshlrev_b32_e32 v1, v3, v1\n'
+        ' ds_read_b32 v2, v1\n s_endpgm\n'
+        '.amdhsa_kernel probe\n .amdhsa_group_segment_fixed_size 8192\n.end_amdhsa_kernel\n',
+        encoding="utf-8",
+    )
+    w6_lean = tmp_path / "Wave6.lean"
+    rw = _run_lean("audit-amdgpu", str(w6), "--arch", "gfx942", "--json", "--fail-on-conflict", "--emit-cert", str(w6_lean))
+    assert rw.returncode == 1
+    kw = json.loads(rw.stdout)["kernels"][0]
+    assert kw["conflict_free"] is False and kw["lds_site_reports"][0]["max_way"] == 32
+    assert kw["obligations"]["bank_conflicts"] == "refuted"
+    assert kw["probe_domain"]["wave_bases"] == [0, 64, 128, 192, 256, 320, 384, 448]
+    assert kw["probe_domain"]["wave_coverage_complete"] is False
+    w6_txt = w6_lean.read_text(encoding="utf-8") if w6_lean.exists() else ""
+    assert "MaskedAmdLdsConflictFree" not in w6_txt and "_ast_sound" not in w6_txt and "_bcf" not in w6_txt
+
+    w6_128 = tmp_path / "Wave6_128.s"
+    w6_128.write_text(
+        w6.read_text(encoding="utf-8")
+        + ".amdgpu_metadata\n---\namdhsa.kernels:\n  - .name: probe\n    .max_flat_workgroup_size: 128\n...\n.end_amdgpu_metadata\n",
+        encoding="utf-8",
+    )
+    rw128 = _run_lean("audit-amdgpu", str(w6_128), "--arch", "gfx942", "--json", "--fail-on-conflict")
+    assert rw128.returncode == 1
+    kw128 = json.loads(rw128.stdout)["kernels"][0]
+    assert kw128["lds_site_reports"][0]["max_way"] == 2
+    assert kw128["probe_domain"]["wave_bases"] == [0, 64] and kw128["probe_domain"]["wave_coverage_complete"] is True
+
+    # Clean AMD kernels report local_probe_pass (unbounded) vs native_pass (max_flat_workgroup_size <= 512)
+    c1 = tmp_path / "clean_amd.s"
+    c1.write_text(
+        '.amdgcn_target "amdgcn-amd-amdhsa--gfx942"\n.globl k\n.type k,@function\nk:\n'
+        ' v_lshlrev_b32_e32 v1, 2, v0\n ds_read_b32 v2, v1\n s_endpgm\n'
+        '.amdhsa_kernel k\n .amdhsa_group_segment_fixed_size 8192\n.end_amdhsa_kernel\n',
+        encoding="utf-8",
+    )
+    k1 = json.loads(_run_lean("audit-amdgpu", str(c1), "--arch", "gfx942", "--json").stdout)["kernels"][0]
+    assert k1["conflict_free"] is True and k1["obligations"]["bank_conflicts"] == "local_probe_pass"
+    assert k1["obligations"]["coverage"] == "pc_covered_wave_bounded"
+
+    c2 = tmp_path / "clean_amd64.s"
+    c2.write_text(
+        c1.read_text(encoding="utf-8")
+        + ".amdgpu_metadata\n---\namdhsa.kernels:\n  - .name: k\n    .max_flat_workgroup_size: 64\n...\n.end_amdgpu_metadata\n",
+        encoding="utf-8",
+    )
+    k2 = json.loads(_run_lean("audit-amdgpu", str(c2), "--arch", "gfx942", "--json").stdout)["kernels"][0]
+    assert k2["conflict_free"] is True and k2["obligations"]["bank_conflicts"] == "native_pass"
+    assert k2["probe_domain"]["wave_coverage_complete"] is True
+
+    # 3. P1.1: GF(2) max-log-row <= 24 + C++20 g++ -Wall -Werror static_assert checks
+    r32 = _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "32", "--max-log-row", "32")
+    assert r32.returncode == 2
+    g24_h = tmp_path / "G24.hpp"
+    assert _run_lean("optimize-parametric", "--kind", "gf2", "--arch", "sm90", "--width", "b128", "--min-log-row", "24", "--max-log-row", "24", "--name", "G24", "--out-hpp", str(g24_h)).returncode == 0
+    g24_ok = tmp_path / "G24_ok.cpp"
+    g24_ok.write_text(f'#include "{g24_h}"\nstatic_assert(G24_gf2_swizzle_bytes<24>(G24_gf2_swizzle_bytes<24>(0x1234560u)) == 0x1234560u);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(g24_ok)], text=True, capture_output=True).returncode == 0
+    g24_bad = tmp_path / "G24_bad.cpp"
+    g24_bad.write_text(f'#include "{g24_h}"\nstatic_assert(G24_gf2_swizzle_bytes<25>(0u) == 0u);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(g24_bad)], text=True, capture_output=True).returncode != 0
+
+    pad2_h = tmp_path / "Pad2.hpp"
+    assert _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "2", "--name", "Pad2", "--out-hpp", str(pad2_h)).returncode == 0
+    p2_txt = pad2_h.read_text(encoding="utf-8")
+    assert "column-load bank conflicts" in p2_txt and "load+store" not in p2_txt
+    p2_ok = tmp_path / "Pad2_ok.cpp"
+    p2_ok.write_text(f'#include "{pad2_h}"\nstatic_assert(Pad2_pad_elems<2>() == 0);\nstatic_assert(Pad2_pad_elems<4>() == 2);\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(p2_ok)], text=True, capture_output=True).returncode == 0
+    p2_bad = tmp_path / "Pad2_bad.cpp"
+    p2_bad.write_text(f'#include "{pad2_h}"\nconstexpr int x = Pad2_pad_elems<1>();\n', encoding="utf-8")
+    assert subprocess.run(["g++", "-std=c++20", "-Wall", "-Werror", "-fsyntax-only", str(p2_bad)], text=True, capture_output=True).returncode != 0
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

@@ -139,13 +139,13 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     else if k.smemSitesConf > 0 || anyParamAlwaysConf then "refuted"
     else if !coverageOk then "unknown"
     else if anyParamCondOrUnproved then "conditional"
-    else "proved"
+    else "native_pass"
   let boundsOblig :=
     if k.smemSitesTotal == 0 then "inapplicable"
     else if k.smemBoundsViolations > 0 then "refuted"
-    else if coverageOk then "proved"
+    else if coverageOk then "native_pass"
     else "unknown"
-  let covOblig := if k.smemSitesTotal == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let covOblig := if k.smemSitesTotal == 0 then "inapplicable" else if coverageOk then "native_pass" else "unknown"
   let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]

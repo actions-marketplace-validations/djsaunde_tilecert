@@ -408,13 +408,13 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     else if k.conflictSites > 0 || anyParamAlwaysConf then "refuted"
     else if !coverageOk then "unknown"
     else if anyParamCondOrUnproved then "conditional"
-    else "proved"
+    else "local_probe_pass"
   let boundsOblig :=
     if totalSmemSites == 0 then "inapplicable"
     else if k.errorSites > 0 then "refuted"
-    else if coverageOk then "proved"
+    else if coverageOk then "native_pass"
     else "unknown"
-  let covOblig := if totalSmemSites == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let covOblig := if totalSmemSites == 0 then "inapplicable" else if coverageOk then "pc_covered_wave_bounded" else "unknown"
   let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
