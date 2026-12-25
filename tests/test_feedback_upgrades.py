@@ -1462,6 +1462,85 @@ ret;
     assert "ptx_cfg_cert_theorem" not in ct10 and "ptx_ast_cert_theorem" not in ct10
 
 
+def test_ptx_v9_edge_case_soundness_regressions(tmp_path):
+    """Regressions for spaced/digit-stem scoped `.reg`, `brx.idx` jump tables, multi-line/same-line
+    `.entry` headers, octal/hex/multiline `.reqntid`, `%warpid` widening, signed `cvt.s8/s16`,
+    `bfe.u32`/`bfi.b32` 8-bit `pos`/`len` semantics, and straight-line register self-updates."""
+    bin_path = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+    if not bin_path.is_file():
+        pytest.skip("tilecert-lean binary not built")
+
+    def _audit_all(name: str, body: str):
+        p = tmp_path / f"{name}.ptx"
+        c = tmp_path / f"{name}.lean"
+        p.write_text(body, encoding="utf-8")
+        r = subprocess.run(
+            [str(bin_path), "audit-ptx", str(p), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(c)],
+            capture_output=True, text=True, check=False,
+        )
+        ct = c.read_text(encoding="utf-8") if c.exists() else ""
+        return r.returncode, json.loads(r.stdout)["kernels"], ct
+
+    def _wrap(ins: str, dim: str = "32,1,1", header: str = "k()", decl: str = "", addr: str = "%r2", extra: str = ""):
+        return f""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry {header} .reqntid {dim} {{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+.reg .pred %p<5>;
+{decl}
+mov.u32 %r1, %laneid;
+shl.b32 %r2, %r1, 7;
+{ins}
+ld.volatile.shared.u32 %r0, [{addr}];
+ret;
+}}{extra}
+"""
+
+    # 1. Spaced inner `.reg .b32 %r <4>;` and digit-stem `.reg .b32 %r1<4>;`
+    _, ks, ct = _audit_all("shadow", _wrap("{ .reg .b32 %r <4>; mov.u32 %r2, 0; }"))
+    assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_cfg_cert_theorem" not in ct
+
+    _, ks, ct = _audit_all("digitshadow", _wrap("{ .reg .b32 %r1<4>; mov.u32 %r12, 0; }", decl="mov.u32 %r11,%laneid; shl.b32 %r12,%r11,7;", addr="%r12"))
+    assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_cfg_cert_theorem" not in ct
+
+    # 2. `brx.idx` + `.branchtargets` must not fall through into skipped overwrite or emit CFG cert
+    _, ks, ct = _audit_all("brx", _wrap("JT: .branchtargets L;\nmov.u32 %r3, 0;\nbrx.idx %r3, JT;\nmov.u32 %r2, 0;\nL:"))
+    assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_cfg_cert_theorem" not in ct
+
+    # 3. Multiline `.entry k\n()` and two `.entry` kernels on the same line
+    _, ks, ct = _audit_all("header", _wrap("", header="k\n()"))
+    assert len(ks) == 1 and ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32
+
+    _, ks, ct = _audit_all("two", _wrap("mov.u32 %r2, 0;", extra=" .visible .entry next() .reqntid 32 { .shared .align 128 .b8 sm[8192]; .reg .b32 %r<4>; mov.u32 %r1,%laneid; shl.b32 %r2,%r1,7; ld.volatile.shared.u32 %r0,[%r2]; ret; }"))
+    assert len(ks) == 2 and ks[0]["conflicts"] == 0 and ks[1]["conflicts"] == 1 and ks[1]["smem_site_reports"][0]["max_way"] == 32
+
+    # 4. Multiline `.reqntid 32,\n2,1`, hex `.reqntid 32,0x2,1`, and octal `.reqntid 040,1,1`
+    for nm, dm in [("multi", "32,\n2,1"), ("hex", "32,0x2,1")]:
+        _, ks, ct = _audit_all(nm, _wrap("mov.u32 %r3, %tid.y;\nmul.lo.u32 %r2, %r2, %r3;", dim=dm))
+        assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_ast_cert_theorem" not in ct
+
+    rc_oct, ks_oct, _ = _audit_all("reqoct", _wrap("mov.u32 %r3, %tid.x;\nshr.u32 %r4, %r3, 5;\nmul.lo.u32 %r5, %r4, %r2;", dim="040,1,1", addr="%r5"))
+    assert rc_oct == 0 and ks_oct[0]["conflicts"] == 0 and ks_oct[0]["smem_site_reports"][0]["max_way"] == 1
+
+    # 5. `%warpid` must widen (never assumed 0): either parametric conflict caught or refused
+    rc_w, ks_w, ct_w = _audit_all("warpid", _wrap("mov.u32 %r3, %warpid;\nand.b32 %r4, %r3, 1;\nmul.lo.u32 %r2, %r2, %r4;"))
+    assert (ks_w[0]["conflicts"] == 1 or (rc_w != 0 and ks_w[0]["smem_sites_sliced"] == 0)) and "ptx_ast_cert_theorem" not in ct_w
+
+    # 6. Signed narrow `cvt.s8.s32` / `cvt.s16.s32` sign-extends into 32-bit registers
+    for nm, op in [("signed_s8", "cvt.s8.s32"), ("signed_s16", "cvt.s16.s32")]:
+        _, ks, ct = _audit_all(nm, _wrap(f"sub.s32 %r3, %r1, 16;\n{op} %r4, %r3;\nshr.u32 %r5, %r4, 31;\nshl.b32 %r2, %r5, 7;"))
+        assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 2 and "ptx_ast_cert_theorem" not in ct
+
+    # 7. `bfe.u32` and `bfi.b32` with `len=32` (8-bit pos/len per PTX ISA §9.7.1.12-13, NOT mod 32)
+    _, ks, ct = _audit_all("bfe2", _wrap("bfe.u32 %r3, %r2, 0, 32;", addr="%r3"))
+    assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_ast_cert_theorem" not in ct
+
+    _, ks, ct = _audit_all("bfi2", _wrap("bfi.b32 %r3, %r2, 0, 0, 32;", addr="%r3"))
+    assert ks[0]["conflicts"] == 1 and ks[0]["smem_site_reports"][0]["max_way"] == 32 and "ptx_ast_cert_theorem" not in ct
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

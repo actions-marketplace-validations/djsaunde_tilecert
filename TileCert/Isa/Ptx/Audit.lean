@@ -952,6 +952,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         !(dominatingPredExits k cfg pcI).isEmpty ||
         (bbId < cfg.blocks.size && !(dominatingCondBranches k cfg bbId).isEmpty)
       let is2d3dCta := k.ntidY?.getD 1 > 1 || k.ntidZ?.getD 1 > 1
+      let mut hasOpaqueWarp := false
       if (usesTidXWarp || usesMultiWarp || usesUnmaskedTidX || hasGuardOrBranch || is2d3dCta) &&
          explicitWarpsX? != some 1 then
         let checkWarps : Nat :=
@@ -970,9 +971,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)
           let (wPaths, _) :=
             extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+          if wPaths.isEmpty then hasOpaqueWarp := true
           for wExprRaw in wPaths do
             let wExpr := (normalizeRingStage wExprRaw).stripAligned128
-            if !wExpr.onlyLK then continue
+            if !wExpr.onlyLK then
+              hasOpaqueWarp := true
+              continue
             let wp1 :=
               if !wExpr.hasK then 1
               else match wExpr.affineKStride? with
@@ -1296,7 +1300,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         sites := sites.push siteRec
         cleanCandidate? := none
         break
-      else if !hasOpaqueSibling && cleanCandidate?.isNone then
+      else if !hasOpaqueSibling && !hasOpaqueWarp && cleanCandidate?.isNone then
         cleanCandidate? := some siteRec
     if !didSlice then
       if let some siteRec := cleanCandidate? then

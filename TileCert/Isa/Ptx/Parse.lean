@@ -447,10 +447,12 @@ structure ParsedPtxKernel where
   /-- Independent raw-source count of explicit `.shared` load/store/atomic/`ldmatrix`/`stmatrix`/`cp.async`
       opcode tokens scanned directly from the comment-stripped kernel body before statement parsing. -/
   rawSmemOpCount    : Nat := 0
+  /-- Parsed `.branchtargets` jump tables (`label ↦ target labels`) for `brx.idx` CFG edges. -/
+  branchTargets     : Std.HashMap String (Array String) := {}
 
 /-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
-    Note: per NVIDIA PTX ISA, `.reqntid` fixes exact per-dimension CTA extents `(x, y, z)`,
-    whereas `.maxntid` only bounds the *total* CTA thread count `ntid.x * ntid.y * ntid.z ≤ x * y * z`. -/
+    Uses full PTX ISA §4.5.1 integer literal decoding (`0x` hex, `0b` binary, `0...` octal, decimal).
+    Fails closed (`none`) if any present dimension token fails to parse. -/
 def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat × Nat) := Id.run do
   let s := trimS stmt
   let (isReq, rest?) : (Bool × Option String) :=
@@ -462,20 +464,20 @@ def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat × Nat) 
   let parseDim (raw : String) : Option Nat :=
     let t := trimS raw
     let (tok, _) := splitFirstWsPtx t
-    tok.toNat?
+    parsePtxNat? tok
   match parts with
   | xStr :: yStr :: zStr :: _ =>
-      if let some x := parseDim xStr then
-        return some (isReq, x, (parseDim yStr).getD 1, (parseDim zStr).getD 1)
-      return none
+      match parseDim xStr, parseDim yStr, parseDim zStr with
+      | some x, some y, some z => return some (isReq, x, y, z)
+      | _, _, _ => return none
   | xStr :: yStr :: [] =>
-      if let some x := parseDim xStr then
-        return some (isReq, x, (parseDim yStr).getD 1, 1)
-      return none
+      match parseDim xStr, parseDim yStr with
+      | some x, some y => return some (isReq, x, y, 1)
+      | _, _ => return none
   | xStr :: [] =>
-      if let some x := parseDim xStr then
-        return some (isReq, x, 1, 1)
-      return none
+      match parseDim xStr with
+      | some x => return some (isReq, x, 1, 1)
+      | none => return none
   | [] => return none
 
 def resolvePtxLabel? (k : ParsedPtxKernel) (fromPc : Nat) (lbl : String) : Option Nat :=
@@ -487,20 +489,31 @@ def resolvePtxLabel? (k : ParsedPtxKernel) (fromPc : Nat) (lbl : String) : Optio
   else
     k.labels[lbl]?
 
-private def parseRegDeclEntries (stmt : String) : Array (String × Bool) := Id.run do
-  let mut out : Array (String × Bool) := #[]
-  let cleaned := stmt.replace ";" " " |>.replace "," " " |>.replace "\t" " " |>.replace "\r" " " |>.replace "\n" " "
-  for tok in cleaned.splitOn " " do
-    let t := trimS tok
+/-- Parse `.reg` declaration entries into `(baseName, rangeCount?)` where `rangeCount? = some N`
+    for parameterized register ranges `%r<N>` or `%r <N>` (handling arbitrary whitespace around `<`/`>`
+    and stems ending in digits such as `%r1<4>`). -/
+private def parseRegDeclEntries (stmt : String) : Array (String × Option Nat) := Id.run do
+  let mut out : Array (String × Option Nat) := #[]
+  let cleaned := stmt
+    |>.replace ";" " " |>.replace "," " "
+    |>.replace "\t" " " |>.replace "\r" " " |>.replace "\n" " "
+    |>.replace "<" " < " |>.replace ">" " > "
+  let toks := ((cleaned.splitOn " ").filter (fun t => !(trimS t).isEmpty)).toArray
+  let mut i : Nat := 0
+  while i < toks.size do
+    let t := trimS toks[i]!
     if t.startsWith "%" then
-      if hasSub t "<" then
-        let base := (t.splitOn "<").headD t
-        if !base.isEmpty then out := out.push (base, true)
-      else if hasSub t "[" then
-        let base := (t.splitOn "[").headD t
-        if !base.isEmpty then out := out.push (base, false)
-      else
-        out := out.push (t, false)
+      let base := if hasSub t "[" then (t.splitOn "[").headD t else t
+      if !base.isEmpty then
+        if i + 2 < toks.size && toks[i + 1]! == "<" then
+          let cnt? := parsePtxNat? toks[i + 2]!
+          out := out.push (base, some (cnt?.getD 1000000))
+          i := i + 3
+          if i < toks.size && toks[i]! == ">" then i := i + 1
+          continue
+        else
+          out := out.push (base, none)
+    i := i + 1
   return out
 
 /-- Independent raw-token counter for explicit shared-memory memory opcodes in a comment-stripped
@@ -543,30 +556,38 @@ private def countRawPtxSmemOps (bodyText : String) : Nat := Id.run do
       i := i + 1
   return cnt
 
-private def rewriteSingleScopedReg (regScopes : Array (Std.HashMap String (String × Bool)))
+private def rewriteSingleScopedReg (regScopes : Array (Std.HashMap String (String × Option Nat)))
     (ident : String) : String := Id.run do
   if !ident.startsWith "%" then return ident
-  -- Precompute stripped trailing-digit base for parameterized `%r<N>` declarations
+  -- Precompute earliest trailing digit index so stems ending in digits (`%r1<4>` vs `%r<16>`)
+  -- are checked at every valid split `k ∈ [dStart .. n - 1]` against the declared bound `cnt`.
   let n := ident.utf8ByteSize
   let mut dStart := n
   while dStart > 1 do
     let b := fastByteAt ident (dStart - 1)
     if 48 ≤ b && b ≤ 57 then dStart := dStart - 1 else break
-  let hasDigits := dStart < n
-  let digitBase := if hasDigits then fastSlice ident 0 dStart else ""
-  let digitSuffix := if hasDigits then fastSlice ident dStart n else ""
   let mut idx := regScopes.size
   while idx > 1 do
     idx := idx - 1
     let m := regScopes[idx]!
-    if let some (renamed, false) := m[ident]? then
+    if let some (renamed, none) := m[ident]? then
       return renamed
-    if hasDigits then
-      if let some (renamedBase, true) := m[digitBase]? then
-        return renamedBase ++ digitSuffix
+    if dStart < n then
+      let mut splitK := n
+      while splitK > dStart do
+        splitK := splitK - 1
+        let stem := fastSlice ident 0 splitK
+        if let some (renamedBase, some cnt) := m[stem]? then
+          let suf := fastSlice ident splitK n
+          -- Reject leading-zero mismatches like `%r01` matching `%r<4>` (`01` ≠ `1`)
+          let validNum := suf.utf8ByteSize == 1 || fastByteAt suf 0 != 48
+          if validNum then
+            if let some num := suf.toNat? then
+              if num < cnt then
+                return renamedBase ++ suf
   return ident
 
-private def rewriteScopedRegTok (regScopes : Array (Std.HashMap String (String × Bool)))
+private def rewriteScopedRegTok (regScopes : Array (Std.HashMap String (String × Option Nat)))
     (tok0 : String) : String := Id.run do
   let t := trimS tok0
   if t.isEmpty then return tok0
@@ -630,9 +651,11 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut labels : Std.HashMap String Nat := {}
   let mut scopedLabels : Std.HashMap (Nat × String) Nat := {}
   let mut scopeStack : Array Nat := #[0]
-  let mut regScopes : Array (Std.HashMap String (String × Bool)) := #[{}]
+  let mut regScopes : Array (Std.HashMap String (String × Option Nat)) := #[{}]
   let mut hasInnerRegRenames : Nat := 0
   let mut nextScopeId : Nat := 1
+  let mut branchTargets : Std.HashMap String (Array String) := {}
+  let mut lastLabel? : Option String := none
   let mut smemDecls : Std.HashMap String PtxSmemDecl := {}
   let mut nextOff : Nat := 0
   for (k, d) in globalSmem.toList do
@@ -769,6 +792,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           isLabel := true, label := lbl, raw := lbl ++ ":",
           sourceFile := curFile?, sourceLine := curLine?, scopeId := curScope
         }
+        lastLabel? := some lbl
         pos := li + 1
         continue
 
@@ -804,6 +828,16 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     if stmt.isEmpty then continue
 
     if fastByteAt stmt 0 == 46 then
+      if stmt.startsWith ".branchtargets" then
+        if let some jtLbl := lastLabel? then
+          let rest := trimS (fastSlice stmt 14 stmt.utf8ByteSize)
+          let tgts := ((rest.splitOn ",").filterMap fun t =>
+            let s := trimS t
+            if s.isEmpty then none else some s).toArray
+          branchTargets := branchTargets.insert jtLbl tgts
+        lastLabel? := none
+        continue
+      lastLabel? := none
       if stmt.startsWith ".reg" then
         let isPred := fastHasSub stmt ".pred"
         let entries := parseRegDeclEntries stmt
@@ -811,9 +845,9 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           let topIdx := regScopes.size - 1
           let wasEmpty := regScopes[topIdx]!.isEmpty
           let mut topM := regScopes[topIdx]!
-          for (base, isRange) in entries do
+          for (base, cnt?) in entries do
             let scopedName := s!"{base}__sc{curScope}"
-            topM := topM.insert base (scopedName, isRange)
+            topM := topM.insert base (scopedName, cnt?)
             if isPred && !predDecls.contains scopedName then
               predDecls := predDecls.push scopedName
           regScopes := regScopes.set! topIdx topM
@@ -857,6 +891,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
         stmt := rest
     let (op, tail) := splitOpcodeAndTail stmt
     if op.isEmpty then continue
+    lastLabel? := none
     let opsRaw := (splitPtxOperands tail).toArray
     let (predFin, ops) :=
       if hasInnerRegRenames > 0 then
@@ -892,116 +927,167 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
     ntidX? := ntidX?, ntidY? := ntidY?, ntidZ? := ntidZ?, maxThreadsPerCta? := maxThreadsPerCta?,
-    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount
+    predDecls := predDecls, rawSmemOpCount := rawSmemOpCount, branchTargets := branchTargets
   }
 
-/-- Scan a single line updating brace depth (skipping `"..."` strings); returns
-    `(newDepth, closePos?)` where `closePos? = some idx` if depth reached `0` at byte `idx`. -/
-private def scanPtxBraceLine (line : String) (startPos : Nat) (depth0 : Int) : Int × Option Nat := Id.run do
-  let n := line.utf8ByteSize
-  let mut depth := depth0
-  let mut inStr := false
-  let mut i := startPos
-  while i < n do
-    let b := fastByteAt line i
-    if inStr then
-      if b == 92 && i + 1 < n then i := i + 2
+/-- Extract `.reqntid` / `.maxntid` directives from a normalized (single-line) `.entry` header. -/
+private def extractHeaderNtidDirectives (hdrRaw : String) : Array String := Id.run do
+  let hdr := hdrRaw.replace "\r" " " |>.replace "\n" " " |>.replace "\t" " "
+  let n := hdr.utf8ByteSize
+  let mut out : Array String := #[]
+  for kw in [".reqntid", ".maxntid"] do
+    let kn := kw.utf8ByteSize
+    let mut i : Nat := 0
+    while i + kn ≤ n do
+      if fastByteAt hdr i == 46 && fastSlice hdr i (i + kn) == kw &&
+         (i + kn == n || isAsciiWs (fastByteAt hdr (i + kn))) then
+        let mut j := i + kn
+        while j < n && fastByteAt hdr j != 46 && fastByteAt hdr j != 123 && fastByteAt hdr j != 59 do
+          j := j + 1
+        let d := fastTrimSlice hdr i j
+        if !d.isEmpty then out := out.push d
+        i := j
       else
-        if b == 34 then inStr := false
         i := i + 1
-    else if b == 34 then
-      inStr := true; i := i + 1
-    else if b == 123 then
-      depth := depth + 1; i := i + 1
-    else if b == 125 then
-      depth := depth - 1
-      if depth ≤ 0 then return (0, some i)
-      i := i + 1
-    else
-      i := i + 1
-  return (depth, none)
+  return out
 
-/-- Fast single-pass scan extracting raw `(kernelName, bodyLines)` spans plus module-level
-    `.shared` and DWARF `.file` tables without parsing kernel bodies (enabling pre-parse
-    `--first-party-only` filtering and load-balanced parallel kernel parsing). -/
+/-- Single-pass byte-level PTX module scanner extracting raw `(kernelName, bodyLines)` spans
+    plus module-level `.shared` and DWARF `.file` tables. Handles multi-line `.entry` headers
+    (`k\n()`), multi-line `.reqntid` directives, and multiple `.entry` definitions on the same
+    line (`} .visible .entry next() { ... }`). -/
 def scanPtxRawEntries (ptx : String) :
     Array (String × Array String) × Std.HashMap String PtxSmemDecl × Std.HashMap Nat String := Id.run do
   let clean := stripPtxComments ptx
-  let lines := fastSplitLines clean
+  let n := clean.utf8ByteSize
   let mut globalSmem : Std.HashMap String PtxSmemDecl := {}
   let mut fileTable : Std.HashMap Nat String := {}
   let mut out : Array (String × Array String) := #[]
-  let mut i := 0
-  while i < lines.size do
-    let rawLn := lines[i]!
-    if firstNonWsByte rawLn != 46 then
-      i := i + 1
+  let mut pos : Nat := 0
+  let mut topDepth : Int := 0
+  let mut inStr : Bool := false
+  let mut lastDeclStart : Nat := 0
+  while pos < n do
+    let b := fastByteAt clean pos
+    if inStr then
+      if b == 92 && pos + 1 < n then pos := pos + 2
+      else
+        if b == 34 then inStr := false
+        pos := pos + 1
       continue
-    let ln := trimS rawLn
-    if ln.startsWith ".file" then
-      if let some (fid, fpath) := parsePtxFileDirective? ln then
-        fileTable := fileTable.insert fid fpath
-      i := i + 1
+    if b == 34 then
+      inStr := true; pos := pos + 1; continue
+    if b == 123 then
+      topDepth := topDepth + 1; pos := pos + 1; continue
+    if b == 125 then
+      if topDepth > 0 then topDepth := topDepth - 1
+      pos := pos + 1; lastDeclStart := pos; continue
+    if b == 59 then
+      pos := pos + 1; lastDeclStart := pos; continue
+    if topDepth == 0 && b == 46 then
+      let kwStart := pos
+      let mut kwEnd := pos + 1
+      while kwEnd < n && isPtxIdentByte (fastByteAt clean kwEnd) do
+        kwEnd := kwEnd + 1
+      let kw := fastSlice clean kwStart kwEnd
+      if kw == ".file" then
+        let mut e := kwEnd
+        let mut sIn := false
+        while e < n do
+          let eb := fastByteAt clean e
+          if sIn then
+            if eb == 92 && e + 1 < n then e := e + 2
+            else
+              if eb == 34 then sIn := false
+              e := e + 1
+          else if eb == 34 then sIn := true; e := e + 1
+          else if eb == 10 || eb == 59 then break
+          else e := e + 1
+        if let some (fid, fpath) := parsePtxFileDirective? (fastSlice clean kwStart e) then
+          fileTable := fileTable.insert fid fpath
+        pos := if e < n then e + 1 else e
+        lastDeclStart := pos
+        continue
+      if kw == ".shared" then
+        let mut e := kwEnd
+        let mut sIn := false
+        while e < n do
+          let eb := fastByteAt clean e
+          if sIn then
+            if eb == 92 && e + 1 < n then e := e + 2
+            else
+              if eb == 34 then sIn := false
+              e := e + 1
+          else if eb == 34 then sIn := true; e := e + 1
+          else if eb == 59 then break
+          else e := e + 1
+        let declTxt := fastTrimSlice clean lastDeclStart e
+        if isSmemDeclLine declTxt then
+          if let some d := parseSmemDecl? declTxt then
+            globalSmem := globalSmem.insert d.name d
+        else if let some d := parseSmemDecl? (fastTrimSlice clean kwStart e) then
+          globalSmem := globalSmem.insert d.name d
+        pos := if e < n then e + 1 else e
+        lastDeclStart := pos
+        continue
+      if kw == ".entry" then
+        -- Skip whitespace after `.entry` and read kernel name identifier
+        let mut p := kwEnd
+        while p < n && isAsciiWs (fastByteAt clean p) do p := p + 1
+        let nmStart := p
+        while p < n && isPtxIdentByte (fastByteAt clean p) do p := p + 1
+        let kname := fastSlice clean nmStart p
+        if !kname.isEmpty then
+          -- Scan full header across arbitrary newlines up to `{` (body) or `;` (forward decl)
+          let hdrStart := p
+          let mut sIn := false
+          let mut foundOpen := false
+          let mut foundSemi := false
+          while p < n do
+            let pb := fastByteAt clean p
+            if sIn then
+              if pb == 92 && p + 1 < n then p := p + 2
+              else
+                if pb == 34 then sIn := false
+                p := p + 1
+            else if pb == 34 then sIn := true; p := p + 1
+            else if pb == 123 then foundOpen := true; break
+            else if pb == 59 then foundSemi := true; break
+            else p := p + 1
+          if foundOpen then
+            let hdrSlice := fastSlice clean hdrStart p
+            let mut body := extractHeaderNtidDirectives hdrSlice
+            let bodyStart := p + 1
+            p := bodyStart
+            let mut depth : Int := 1
+            let mut bIn := false
+            while p < n && depth > 0 do
+              let pb := fastByteAt clean p
+              if bIn then
+                if pb == 92 && p + 1 < n then p := p + 2
+                else
+                  if pb == 34 then bIn := false
+                  p := p + 1
+              else if pb == 34 then bIn := true; p := p + 1
+              else if pb == 123 then depth := depth + 1; p := p + 1
+              else if pb == 125 then
+                depth := depth - 1
+                if depth == 0 then break
+                p := p + 1
+              else p := p + 1
+            let bodySlice := fastSlice clean bodyStart p
+            for ln in fastSplitLines bodySlice do
+              body := body.push ln
+            out := out.push (kname, body)
+            pos := if p < n then p + 1 else p
+            lastDeclStart := pos
+            continue
+          else if foundSemi then
+            pos := p + 1
+            lastDeclStart := pos
+            continue
+      pos := kwEnd
       continue
-    if isSmemDeclLine ln then
-      if let some d := parseSmemDecl? ln then
-        globalSmem := globalSmem.insert d.name d
-      i := i + 1
-      continue
-    match parseEntryName? ln with
-    | none => i := i + 1
-    | some kname =>
-        let mut hdrIdx := i
-        while hdrIdx < lines.size && !(fastHasSub lines[hdrIdx]! "{") && !(fastHasSub lines[hdrIdx]! ";") do
-          hdrIdx := hdrIdx + 1
-        if hdrIdx ≥ lines.size then break
-        let hLine := lines[hdrIdx]!
-        if fastHasSub hLine ";" && !(fastHasSub hLine "{") then
-          i := hdrIdx + 1
-          continue
-        let mut body : Array String := #[]
-        -- Preserve `.reqntid` / `.maxntid` directives appearing in the `.entry` header before `{`
-        for hi in [i : hdrIdx + 1] do
-          let hl := lines[hi]!
-          let hPrefix :=
-            if hi == hdrIdx then
-              match hl.splitOn "{" with
-              | pre :: _ => pre
-              | [] => hl
-            else hl
-          for kw in [".reqntid", ".maxntid"] do
-            if fastHasSub hPrefix kw then
-              match hPrefix.splitOn kw with
-              | _ :: tail :: _ => body := body.push (kw ++ tail)
-              | _ => pure ()
-        -- Find the opening `{` of the entry body and scan its remainder with exact brace matching
-        let mut openPos : Nat := 0
-        while openPos < hLine.utf8ByteSize && fastByteAt hLine openPos != 123 do
-          openPos := openPos + 1
-        let (depth1, closeOnHdr?) := scanPtxBraceLine hLine (openPos + 1) 1
-        let mut depth := depth1
-        match closeOnHdr? with
-        | some closeIdx =>
-            let seg := fastTrimSlice hLine (openPos + 1) closeIdx
-            if !seg.isEmpty then body := body.push seg
-        | none =>
-            let seg := fastTrimSlice hLine (openPos + 1) hLine.utf8ByteSize
-            if !seg.isEmpty then body := body.push seg
-        let mut j := hdrIdx + 1
-        while j < lines.size && depth > 0 do
-          let cur := lines[j]!
-          let (dNext, closeIdx?) := scanPtxBraceLine cur 0 depth
-          depth := dNext
-          match closeIdx? with
-          | some closeIdx =>
-              -- Retain all instructions/tokens appearing BEFORE the entry's closing `}`!
-              let prefixSeg := fastTrimSlice cur 0 closeIdx
-              if !prefixSeg.isEmpty then body := body.push prefixSeg
-          | none =>
-              body := body.push cur
-          j := j + 1
-        out := out.push (kname, body)
-        i := j
+    pos := pos + 1
   return (out, globalSmem, fileTable)
 
 /-- Split a PTX module into parsed `.entry` kernels. -/

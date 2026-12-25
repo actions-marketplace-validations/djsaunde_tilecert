@@ -65,7 +65,6 @@ def mapSpecialVar? (k : ParsedPtxKernel) (tok : String) (warpIdx : Nat := 0) : O
           match tok with
           | "%tid.x" => some (if wx == 0 then .var "l" else .bin .add (.var "l") (.const (wx * 32)))
           | "%laneid" => some (.var "l")
-          | "%warpid" => some (.const warpIdx)
           | "%tid.y" => some (.const wy)
           | "%tid.z" => some (.const wz)
           | _ => none
@@ -75,7 +74,6 @@ def mapSpecialVar? (k : ParsedPtxKernel) (tok : String) (warpIdx : Nat := 0) : O
           match tok with
           | "%tid.x" => some (.bin .rem tExpr (.const nx))
           | "%laneid" => some (.var "l")
-          | "%warpid" => some (.const warpIdx)
           | "%tid.y" => some (.bin .rem (.bin .div tExpr (.const nx)) (.const ny))
           | "%tid.z" => some (.bin .div tExpr (.const (nx * ny)))
           | _ => none
@@ -83,14 +81,12 @@ def mapSpecialVar? (k : ParsedPtxKernel) (tok : String) (warpIdx : Nat := 0) : O
         match tok with
         | "%tid.x" => some (if warpIdx == 0 then .var "l" else .bin .add (.var "l") (.const (warpIdx * 32)))
         | "%laneid" => some (.var "l")
-        | "%warpid" => some (.const warpIdx)
         | "%tid.y" | "%tid.z" => some (.const 0)
         | _ => none
   | none =>
       match tok with
       | "%tid.x" => some (if warpIdx == 0 then .var "l" else .bin .add (.var "l") (.const (warpIdx * 32)))
       | "%laneid" => some (.var "l")
-      | "%warpid" => some (.const warpIdx)
       | _ => none
 
 /-- Binary search for the last element in sorted `arr` strictly less than `bound`. -/
@@ -247,7 +243,7 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
     (alignedArgs : List (String × Nat))
     (constArgs : List (String × Nat))
     (siteLoopOrder : Array Nat)
-    (tok0 : String) (atPc depth maxPaths : Nat) (active : List String)
+    (tok0 : String) (atPc depth maxPaths : Nat) (active : List (String × Nat))
     (warpIdx : Nat := 0)
     (siteActiveMask : Nat := fullWarpMask32)
     (evalPred? : String → Nat → Option Nat := fun _ _ => none) :
@@ -279,16 +275,17 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
   | none => pure ()
   let st0 ← get
   if st0.budget == 0 then return #[.var "opaque_budget"]
-  if !(active.contains tok) then
+  let tokActive := active.any (fun p => p.1 == tok)
+  if !tokActive then
     if let some cached := st0.memo[(tok, atPc)]? then
       return if cached.size > maxPaths then cached.extract 0 maxPaths else cached
   set { st0 with budget := st0.budget - 1 }
   -- Check affine loop IV before chasing cyclic edges (inner loop -> `k`, outer loop -> `k2`)
   match loopIvs[tok]? with
   | some info =>
-      if !(active.contains tok) && info.hdrStart ≤ atPc && atPc < info.maxEnd then
+      if !tokActive && info.hdrStart ≤ atPc && atPc < info.maxEnd then
         let initPaths ← slicePtxDef k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder
-          k.insts[info.initPc]! info.initPc depth maxPaths (tok :: active) warpIdx siteActiveMask evalPred?
+          k.insts[info.initPc]! info.initPc depth maxPaths ((tok, info.initPc) :: active) warpIdx siteActiveMask evalPred?
         let ivExpr : SymPtxExpr :=
           match findArrayIdx siteLoopOrder info.hdrBb with
           | some idx => if idx == 0 then .var "k" else if idx == 1 then .k2 else .iv idx
@@ -308,7 +305,7 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
       match alignedArgs.find? (fun (nm, _) => nm == tok || (tok.startsWith "%" && nm == (tok.drop 1).toString)) with
       | some (_, al) => return #[.argAligned tok al]
       | none => return #[.var ("p_" ++ tok)]
-  else if active.contains tok then
+  else if rdefs.any (fun dPc => active.contains (tok, dPc)) then
     return #[.var ("phi_" ++ tok)]
   else
     let mut res : Array SymPtxExpr := #[]
@@ -326,14 +323,14 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
               pure (if cached.size > maxPaths then cached.extract 0 maxPaths else cached)
           | none => do
               let s ← slicePtxDef k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder
-                d dPc depth maxPaths (tok :: active) warpIdx siteActiveMask evalPred?
+                d dPc depth maxPaths ((tok, dPc) :: active) warpIdx siteActiveMask evalPred?
               let stAfter ← get
               if stAfter.budget > 0 && s.all (fun e => !symHasPhi e) then
                 modify fun st => { st with defMemo := st.defMemo.insert dPc s }
               pure s
         else
           slicePtxDef k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder
-            d dPc depth maxPaths (tok :: active) warpIdx siteActiveMask evalPred?
+            d dPc depth maxPaths ((tok, dPc) :: active) warpIdx siteActiveMask evalPred?
       for e in sub do
         res := res.push e
         if res.size ≥ maxPaths then break
@@ -353,7 +350,7 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
         if uniq.size > 1 then
           res := #[.var ("div_join_" ++ tok)]
     let stEnd ← get
-    if stEnd.budget > 0 && res.all (fun e => !symHasPhi e) then
+    if stEnd.budget > 0 && !tokActive && res.all (fun e => !symHasPhi e) then
       modify fun s => { s with memo := s.memo.insert (tok, atPc) res }
     return res
 where
@@ -363,7 +360,7 @@ where
       (alignedArgs : List (String × Nat))
       (constArgs : List (String × Nat))
       (siteLoopOrder : Array Nat)
-      (d : RawPtxInst) (dPc depth maxPaths : Nat) (active : List String)
+      (d : RawPtxInst) (dPc depth maxPaths : Nat) (active : List (String × Nat))
       (warpIdx : Nat := 0)
       (siteActiveMask : Nat := fullWarpMask32)
       (evalPred? : String → Nat → Option Nat := fun _ _ => none) :
@@ -400,7 +397,7 @@ where
     else if let some movW := decodePtxMov? dop d.srcs then
       -- Handle vector unpack `mov.b32 {%rs1, %rs2}, %r0` / `mov.b64 {%r1, %r2}, %rd0`
       match d.dst.bind parsePtxRegTuple?, active.head? with
-      | some dstElems, some targetReg =>
+      | some dstElems, some (targetReg, _) =>
           let srcPaths ← recSlice d.srcs[0]!
           match findStrIdx dstElems targetReg with
           | some 0 =>
@@ -432,8 +429,10 @@ where
         match cvtInfo.extOp? with
         | some uOp => applyUn uOp srcPaths
         | none => srcPaths
-      if cvtInfo.dstWidth == 16 then return applyUn .zext16 extPaths
-      else if cvtInfo.dstWidth == 8 then return applyUn .zext8 extPaths
+      if cvtInfo.dstWidth == 16 then
+        return applyUn (if cvtInfo.dstSigned then .sext16 else .zext16) extPaths
+      else if cvtInfo.dstWidth == 8 then
+        return applyUn (if cvtInfo.dstSigned then .sext8 else .zext8) extPaths
       else return extPaths
     else if decodePtxCvtaShared? dop d.srcs then
       recSlice d.srcs[0]!
@@ -802,7 +801,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
   if t == "%laneid" then
     return some (mapLanes32 UInt32.ofNat)
   if t == "%warpid" then
-    return some (Array.replicate 32 (UInt32.ofNat warpIdx))
+    return none
   -- Reject loop-carried registers (defined both before and at/after `defPc` inside a loop)
   let candsAll := allDefs.getD t #[]
   if defPc < cfg.loopPcs.size && cfg.loopPcs[defPc]! &&
@@ -870,8 +869,10 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
         let ext := match cvtInfo.extOp? with
           | some uOp => va.map (evalPtxUnOp uOp)
           | none => va
-        if cvtInfo.dstWidth == 16 then return some (ext.map (evalPtxUnOp .zext16))
-        else if cvtInfo.dstWidth == 8 then return some (ext.map (evalPtxUnOp .zext8))
+        if cvtInfo.dstWidth == 16 then
+          return some (ext.map (evalPtxUnOp (if cvtInfo.dstSigned then .sext16 else .zext16)))
+        else if cvtInfo.dstWidth == 8 then
+          return some (ext.map (evalPtxUnOp (if cvtInfo.dstSigned then .sext8 else .zext8)))
         else return some ext
     | none => return none
   else if let some binInfo := decodePtxBinOp? dop si.srcs then

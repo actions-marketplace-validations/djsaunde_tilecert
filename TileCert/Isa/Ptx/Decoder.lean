@@ -55,6 +55,7 @@ structure PtxDecodedUnOp where
 structure PtxDecodedCvt where
   extOp?           : Option PtxUnOp
   dstWidth         : Nat
+  dstSigned        : Bool := false
   /-- `true` iff both source and destination are 32-bit or 64-bit integers (so low 32
       bits are preserved identically by a plain `.mov` in 32-bit CFG certificates). -/
   cfgExact32Ident  : Bool
@@ -198,13 +199,13 @@ def decodePtxCvt? (op : String) (srcs : Array String) : Option PtxDecodedCvt :=
   else match op.splitOn "." with
   | ["cvt", dtype, stype] =>
       match intCvtTypeWidth? dtype, intCvtTypeWidth? stype with
-      | some (dw, _), some (sw, sSigned) =>
+      | some (dw, dSigned), some (sw, sSigned) =>
           let extOp? : Option PtxUnOp :=
             if sw == 8 then some (if sSigned then .sext8 else .zext8)
             else if sw == 16 then some (if sSigned then .sext16 else .zext16)
             else none
           let cfgExact := (dw == 32 || dw == 64) && (sw == 32 || sw == 64)
-          some { extOp? := extOp?, dstWidth := dw, cfgExact32Ident := cfgExact }
+          some { extOp? := extOp?, dstWidth := dw, dstSigned := dSigned, cfgExact32Ident := cfgExact }
       | _, _ => none
   | _ => none
 

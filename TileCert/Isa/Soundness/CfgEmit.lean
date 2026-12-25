@@ -302,7 +302,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   for ins in k.insts do
     if ins.isLabel then continue
     let op := ins.opcode
-    if op.startsWith "call" || op.startsWith "st.param" || isUnmodeledSmemOpForCfg op then
+    if op.startsWith "call" || op.startsWith "st.param" || op.startsWith "brx" || isUnmodeledSmemOpForCfg op then
       return none
     if (classifyExplicitSmemOp? op).isSome then
       expectedSmemCount := expectedSmemCount + 1
