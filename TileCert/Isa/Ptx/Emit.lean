@@ -130,6 +130,23 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     addrIrCertStatus := k.addrIrCertStatus,
     barrierCertStatus := k.barrierCertStatus
   } : CertCoverage).toJson
+  let coverageOk := k.smemSitesSliced + k.parametricSites.size ≥ k.smemSitesTotal && k.unresolvedGenericMemOps == 0
+  let anyParamAlwaysConf := k.parametricSites.any fun p => p.verdict == .alwaysConflict
+  let anyParamCondOrUnproved := k.parametricSites.any fun p => p.verdict != .alwaysBcf || !p.periodicityProved
+  let conflictFree := coverageOk && k.smemSitesConf == 0 && !anyParamCondOrUnproved
+  let bcfOblig :=
+    if k.smemSitesTotal == 0 then "inapplicable"
+    else if k.smemSitesConf > 0 || anyParamAlwaysConf then "refuted"
+    else if !coverageOk then "unknown"
+    else if anyParamCondOrUnproved then "conditional"
+    else "proved"
+  let boundsOblig :=
+    if k.smemSitesTotal == 0 then "inapplicable"
+    else if k.smemBoundsViolations > 0 then "refuted"
+    else if coverageOk then "proved"
+    else "unknown"
+  let covOblig := if k.smemSitesTotal == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]
     ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
@@ -146,6 +163,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"hot_int_div\":{k.hotIntDivOps}",
     s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
+    s!"\"obligations\":{obligationsJson}",
     s!"\"cert_coverage\":{covJson}",
     s!"\"ptx_lines\":{k.ptxLines}",
     s!"\"static_smem_bytes\":{k.staticSmemBytes}",
@@ -169,8 +187,8 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"smem_sites_sliced\":{k.smemSitesSliced}",
     s!"\"smem_sites_verified_bcf\":{k.smemSitesBcf}",
     s!"\"smem_sites_bank_conflicts\":{k.smemSitesConf}",
-    s!"\"conflict_free\":{k.smemSitesConf == 0 && !(k.parametricSites.any fun p => p.verdict == .alwaysConflict)}",
-    s!"\"coverage_ok\":{k.smemSitesSliced + k.parametricSites.size ≥ k.smemSitesTotal && k.unresolvedGenericMemOps == 0}",
+    s!"\"conflict_free\":{conflictFree}",
+    s!"\"coverage_ok\":{coverageOk}",
     s!"\"smem_sites_hot_loop_conflicts\":{k.smemSitesHotConf}",
     s!"\"smem_layout_conflicts\":{k.smemLayoutConflicts}",
     s!"\"smem_atomic_contention\":{k.smemAtomicContention}",

@@ -2299,12 +2299,193 @@ ret;
     assert d4["parametric_sites"][0]["worst_way"] >= 2
 
     # 5. Universal `b256` / `b8` / `b16` padding certificates (no `= some true` fallback)
-    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16")):
-        pc = tmp_path / f"pad_{w}.lean"
-        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{w}", "--emit-cert", str(pc), "--json")
+    for arch, w in (("sm100", "b256"), ("sm90", "b8"), ("sm90", "b16"), ("cdna4", "b16"), ("cdna3And4", "b8")):
+        pc = tmp_path / f"pad_{arch}_{w}.lean"
+        rp = _run_lean("optimize-parametric", "--kind", "pad", "--arch", arch, "--width", w, "--elem-bytes", "4", "--name", f"Pad_{arch}_{w}", "--emit-cert", str(pc), "--json")
         assert rp.returncode == 0
+        j = json.loads(rp.stdout)
+        assert j["cert_quantifier"] == "universal_base_cols"
         ptxt = pc.read_text(encoding="utf-8")
-        assert f"ValidatedNvidiaBankConflictFree .load .{w}" in ptxt and f"Pad_{w}_universal_bcf" in ptxt
+        assert f"Pad_{arch}_{w}_universal_bcf" in ptxt
+
+
+def test_v16_param_vec_alias_assume_launch_bounds_and_obligations(tmp_path: Path):
+    """Regression suite for PTX ld.param vector/width aliasing, exact --assume matching,
+    .maxntid/missing-.reqntid partial-warp compaction, allocation-aware --suggest-fix,
+    per-run obligations JSON, --fail-on-conflict, and --elem-bytes 0 rejection."""
+    # 1. Vector ld.param.v2.u32 storepair & load pair MUST NOT collapse components to same variable
+    storepair = tmp_path / "storepair.ptx"
+    storepair.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry storepair(.param .align 8 .b8 vals[8])
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.v2.u32 {%r2,%r3}, [vals];
+xor.b32 %r4, %r2, %r3;
+and.b32 %r5, %r4, 1;
+mad.lo.u32 %r8, %r5, 124, 4;
+mul.lo.u32 %r6, %r1, %r8;
+add.u32 %r7, %r9, %r6;
+st.volatile.shared.u32 [%r7], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    sp_cert = tmp_path / "storepair.lean"
+    r_sp = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(sp_cert), str(storepair))
+    assert r_sp.returncode == 1
+    k_sp = json.loads(r_sp.stdout)["kernels"][0]
+    assert k_sp["conflict_free"] is False and k_sp["obligations"]["bank_conflicts"] == "conditional"
+    assert k_sp["parametric_sites"][0]["verdict"] == "CONDITIONAL_BCF"
+    assert k_sp["parametric_sites"][0]["worst_way"] == 32
+    assert "ptx_cfg_cert_theorem" not in sp_cert.read_text(encoding="utf-8")
+
+    # 2. Mixed-width ld.param.u32 vs ld.param.u8 at same address MUST NOT collapse
+    alias = tmp_path / "alias.ptx"
+    alias.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry alias(.param .align 4 .b8 vals[4])
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.u32 %r2, [vals];
+ld.param.u8 %r3, [vals];
+xor.b32 %r4, %r2, %r3;
+and.b32 %r5, %r4, 256;
+shr.u32 %r8, %r5, 1;
+mul.lo.u32 %r6, %r1, %r8;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_al = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--json", str(alias))
+    assert r_al.returncode == 1
+    k_al = json.loads(r_al.stdout)["kernels"][0]
+    assert k_al["conflict_free"] is False
+    assert k_al["parametric_sites"][0]["verdict"] == "CONDITIONAL_BCF"
+    assert k_al["parametric_sites"][0]["worst_way"] == 32
+
+    # 3. Exact --assume matching: ab=0 MUST NOT specialize parameter abc
+    pn = tmp_path / "paramname.ptx"
+    pn.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry paramname(.param .u32 ab, .param .u32 abc)
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[8192];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+ld.param.u32 %r2, [abc];
+and.b32 %r3, %r2, 1;
+mul.lo.u32 %r4, %r1, %r3;
+shl.b32 %r6, %r4, 7;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_pn = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--assume", "ab=0", "--json", str(pn))
+    assert r_pn.returncode == 1
+    k_pn = json.loads(r_pn.stdout)["kernels"][0]
+    assert k_pn["conflict_free"] is False
+    assert k_pn["parametric_sites"][0]["param_name"] == "abc"
+    assert k_pn["parametric_sites"][0]["worst_way"] == 32
+    assert any("Unused --assume 'ab'" in w for w in k_pn["warnings"])
+
+    # 4. Missing .reqntid and .maxntid 32,1,1 catch partial-warp compaction (vs .reqntid 32,1,1 clean)
+    partial_tpl = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry k()
+{launch}
+{{
+.shared .align 128 .b8 smem[8192];
+.reg .pred %p<4>;
+.reg .b32 %r<24>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+shl.b32 %r6, %r1, 4;
+setp.eq.u32 %p1, %r1, 0;
+setp.ge.u32 %p2, %r1, 8;
+or.pred %p0, %p1, %p2;
+add.u32 %r7, %r9, %r6;
+@%p0 ld.volatile.shared.v4.u32 {{%r10,%r11,%r12,%r13}}, [%r7];
+ret;
+}}
+"""
+    for tag, launch, expect_clean in (
+        ("none", "", False),
+        ("max32", ".maxntid 32, 1, 1", False),
+        ("req32", ".reqntid 32, 1, 1", True),
+        ("req42", ".reqntid 42, 1, 1", False),
+    ):
+        pf = tmp_path / f"partial_{tag}.ptx"
+        pf.write_text(partial_tpl.format(launch=launch), encoding="utf-8")
+        pc = tmp_path / f"partial_{tag}.lean"
+        rp = _run_lean("audit-ptx", "--arch", "sm_90a", "--json", "--emit-cert", str(pc), str(pf))
+        kp = json.loads(rp.stdout)["kernels"][0]
+        assert kp["conflict_free"] is expect_clean, f"{tag}: {kp}"
+        if expect_clean:
+            assert kp["assumptions"] == [] and "ptx_cfg_cert_theorem" in pc.read_text(encoding="utf-8")
+        else:
+            assert kp["smem_site_reports"][0]["max_way"] == 2
+            assert kp["smem_site_reports"][0]["active_mask"] in (0x101, 0x301)
+            assert "ptx_cfg_cert_theorem" not in pc.read_text(encoding="utf-8")
+            if tag in ("none", "max32"):
+                assert any("blockDim.x % 32 == 0" in a for a in kp["assumptions"])
+
+    # 5. Allocation-bounds-aware --suggest-fix flags buffer growth on tight 252B allocation
+    pad8 = tmp_path / "pad8.ptx"
+    pad8.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry pad8()
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 smem[252];
+.reg .b32 %r<16>;
+mov.u32 %r1, %laneid;
+mov.u32 %r9, smem;
+mul.lo.u32 %r6, %r1, 8;
+add.u32 %r7, %r9, %r6;
+ld.volatile.shared.u32 %r0, [%r7];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_p8 = _run_lean("audit-ptx", "--arch", "sm_90a", "--suggest-fix", "--fail-on-conflict", "--json", str(pad8))
+    assert r_p8.returncode == 1
+    d_p8 = json.loads(r_p8.stdout)
+    fx8 = d_p8["suggested_fixes"][0]
+    assert fx8["in_place_bounds_safe"] is False
+    assert fx8["orig_alloc_bytes"] == 252 and fx8["required_alloc_bytes"] == 256
+    assert "requires alloc >= 256B" in fx8["fix"]
+
+    # 6. --elem-bytes 0 rejected with exit 2
+    r_eb0 = _run_lean("optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "0")
+    assert r_eb0.returncode == 2
 
 
 def test_oracle_triton_cpp_script():

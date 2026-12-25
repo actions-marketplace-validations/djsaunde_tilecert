@@ -702,7 +702,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             hasAnySmemStore := true
             break
 
-  let totalCtaThreads? : Option Nat :=
+  let exactCtaThreads? : Option Nat :=
     match lookupConstArg? constArgs "%ntid.x" with
     | some nx =>
         let ny := (lookupConstArg? constArgs "%ntid.y").getD (max 1 (k.ntidY?.getD 1))
@@ -714,16 +714,24 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             let ny := max 1 (k.ntidY?.getD 1)
             let nz := max 1 (k.ntidZ?.getD 1)
             if nx > 0 then some (min 1024 (nx * ny * nz)) else none
-        | none => k.maxThreadsPerCta?
+        | none => none
+
+  let totalCtaThreads? : Option Nat :=
+    exactCtaThreads?.orElse (fun _ => k.maxThreadsPerCta?)
 
   let launchMaskForWarp (wi : Nat) : Nat :=
-    match totalCtaThreads? with
+    match exactCtaThreads? with
     | some tot =>
         let start := wi * 32
         if start + 32 ≤ tot then fullWarpMask32
         else if start < tot then (1 <<< (tot - start)) - 1
         else 0
-    | none => fullWarpMask32
+    | none =>
+        match k.maxThreadsPerCta? with
+        | some tot =>
+            let start := wi * 32
+            if start < tot then fullWarpMask32 else 0
+        | none => fullWarpMask32
 
   let explicitWarpsX? : Option Nat :=
     match totalCtaThreads? with
@@ -943,6 +951,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let mut worstWay := 1
       let mut worstExcess := 0
       let mut worstUncompWay := 1
+      let mut worstMask := activeMask
+      let mut worstComp := useCompacted
       let mut misaligned := false
       let mut writeRace := false
       let mut isLoopExhaustive := true
@@ -1131,7 +1141,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w wComp wMask wAddrs
               if !fastInValidatedNvidiaEnvelopeArr kind w wMask wAddrs then
                 outsideEnvelope := true
-              if mw > worstWay then worstWay := mw
+              if mw > worstWay then
+                worstWay := mw
+                worstMask := wMask
+                worstComp := wComp
               if ex > worstExcess then worstExcess := ex
               if wComp && mw > 1 then
                 let (_, mwU, _) := fastMaskedBankStatsArrC kind w false wMask wAddrs
@@ -1139,6 +1152,35 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               if isSt && !writeRace then
                 if !fastCheckMaskedWarpByteWriteRaceFreeArr w wMask wAddrs then
                   writeRace := true
+
+      -- Partial-warp tail compaction check when launch size is unspecified or only upper-bounded
+      -- by `.maxntid`: any legal CTA launch with `1 <= tail < 32` active threads in its final warp
+      -- masks `activeMask` by `(1 <<< tail) - 1`. Contiguous unpredicated loads stay contiguous
+      -- under prefix truncation (0 false positives), whereas non-contiguous sparse predicates
+      -- (e.g., `lane == 0 || lane >= 8` under `b128` at `16*lane`) can trigger 2-way compaction.
+      if exactCtaThreads?.isNone && w.canCompact kind then
+        let maxTail : Nat := min 31 (max 1 (k.maxThreadsPerCta?.getD 31))
+        let baseVecs := evalVecs
+        for (_, vAddrs) in baseVecs do
+          for tailN in [1 : maxTail + 1] do
+            let tailMask := activeMask &&& ((1 <<< tailN) - 1)
+            if tailMask == 0 || tailMask == activeMask then continue
+            let tComp := w.loadCompacts kind tailMask
+            if !tComp then continue
+            let (_, mwT, exT) := fastMaskedBankStatsArrC kind w true tailMask vAddrs
+            if !fastInValidatedNvidiaEnvelopeArr kind w tailMask vAddrs then
+              outsideEnvelope := true
+            if mwT > worstWay then
+              worstWay := mwT
+              worstMask := tailMask
+              worstComp := true
+              multiWarpVaried := true
+              let (evs', tr') := pushEvalVec evalVecs evalVecsTruncated tailMask vAddrs
+              evalVecs := evs'; evalVecsTruncated := tr'
+            if exT > worstExcess then worstExcess := exT
+            if mwT > 1 then
+              let (_, mwU, _) := fastMaskedBankStatsArrC kind w false tailMask vAddrs
+              if mwU > worstUncompWay then worstUncompWay := mwU
 
       -- Static SMEM bounds verification (concrete / symbol-relative addresses only)
       let mut boundsOk := true
@@ -1372,7 +1414,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                     barrierTruncated := true
 
       let bcf := worstWay ≤ 1
-      let compTrig := useCompacted && !bcf && worstUncompWay ≤ 1
+      let compTrig := worstComp && !bcf && worstUncompWay ≤ 1
+      let effReportMask := worstMask
+      let effReportLanes := popcount32 effReportMask
       let addrs0 : Array Nat :=
         if hasExtraIv then mapLanes32 (fun l => expr.evalMulti l #[] 0)
         else mapLanes32 (fun l => expr.eval l 0 0 0)
@@ -1393,7 +1437,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let siteRec : PtxSiteResult := {
         pc := pcI, opcode := op, accessBytes := ab, isStore := isSt,
         maxWay := worstWay, bankConflictFree := bcf,
-        activeMask := activeMask, activeLanes := activeLanes,
+        activeMask := effReportMask, activeLanes := effReportLanes,
         inLoop := inLp, hasLoopIv := hasAnyIv,
         affineKStride? := affK?,
         sampleAddrs := addrs0,
@@ -1429,12 +1473,12 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         -- Any concrete conflicting path immediately flags the site (even alongside opaque siblings).
         didSlice := true
         sitesSliced := sitesSliced + 1
-        if activeLanes < 32 then maskedSites := maskedSites + 1
+        if effReportLanes < 32 then maskedSites := maskedSites + 1
         if compTrig then
           if unresolvedGuard then
             warnings := warnings.push s!"Sparse-mask LSU compaction hazard at pc={pcI} ({op}): unresolved predicate ({guardCause}) may trigger allQuadsLe2 phase merging (0 uncompacted conflicts, {worstWay}-way compacted)"
           else
-            warnings := warnings.push s!"Sparse-mask LSU compaction conflict at pc={pcI} ({op}): 0 conflicts under fixed phases, {worstWay}-way conflict under allQuadsLe2 phase merging (mask=0x{toHexStr activeMask})"
+            warnings := warnings.push s!"Sparse-mask LSU compaction conflict at pc={pcI} ({op}): 0 conflicts under fixed phases, {worstWay}-way conflict under allQuadsLe2 phase merging (mask=0x{toHexStr effReportMask})"
         sitesConf := sitesConf + 1
         if kind == .atomic then
           smemAtomicContention := smemAtomicContention + 1
@@ -2356,11 +2400,44 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   for lw in loopWarFindings do
     errors := errors.push s!"LOOP-WAR-RACE ({lw.readLoc} `{lw.readOp}` vs {lw.writeLoc} `{lw.writeOp}`, loop hdr pc={lw.hdrPc}, `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})): cross-warp SMEM write-after-read race across loop back-edge; add `__syncthreads()` (`bar.sync 0`) before loop end"
 
-  let kernelReadsTidX : Bool :=
-    k.insts.any fun ins => ins.srcs.any fun s => trimS s == "%tid.x"
+  -- Warn if any user-supplied `--assume` / `--align-arg` (excluding special registers) does not
+  -- match any `ld.param` symbol in this kernel, so misspelled/shadowed assumptions are never silent.
+  let allParamBases := kernelParamBaseNames k
+  let isSpecialArgName (nm : String) : Bool :=
+    let specials := ["%ntid.x", "ntid.x", "blockDim.x", "%ntid.y", "ntid.y", "blockDim.y",
+      "%ntid.z", "ntid.z", "blockDim.z", "%nctaid.x", "nctaid.x", "gridDim.x",
+      "%nctaid.y", "nctaid.y", "gridDim.y", "%nctaid.z", "nctaid.z", "gridDim.z",
+      "%ctaid.x", "ctaid.x", "blockIdx.x", "%ctaid.y", "ctaid.y", "blockIdx.y",
+      "%ctaid.z", "ctaid.z", "blockIdx.z", "%tid.y", "tid.y", "threadIdx.y",
+      "%tid.z", "tid.z", "threadIdx.z", "%warpid", "warpid"]
+    specials.contains nm
+  let paramMatchesAnyLoad (nm : String) : Bool :=
+    k.insts.any fun ins =>
+      if !ins.isLabel && ins.opcode.startsWith "ld.param" && ins.srcs.size > 0 then
+        let (pname, poff) := parseAddrBracket ins.srcs[0]!
+        if pname.isEmpty || pname.startsWith "%" then false
+        else
+          match parsePtxParamLoadInfo? ins.opcode with
+          | some (vecLen, elemBytes, _) =>
+              (List.range vecLen).any fun ci =>
+                let eo : Int := poff + Int.ofNat (ci * elemBytes)
+                let fp := if eo == 0 then pname else if eo > 0 then s!"{pname}+{eo}" else s!"{pname}{eo}"
+                matchPtxParamArg allParamBases fp pname eo nm
+          | none => false
+      else false
+  for (nm, _) in constArgs do
+    if !isSpecialArgName nm && !paramMatchesAnyLoad nm then
+      warnings := warnings.push s!"Unused --assume '{nm}': does not match any ld.param symbol/offset in '{k.name}'"
+  for (nm, _) in alignedArgs do
+    if !isSpecialArgName nm && !paramMatchesAnyLoad nm then
+      warnings := warnings.push s!"Unused --align-arg '{nm}': does not match any ld.param symbol/offset in '{k.name}'"
+
   let launchAssumptions : List String :=
-    if k.ntidX?.isNone && kernelReadsTidX then
-      ["blockDim.x % 32 == 0 (assumed: no .reqntid/.maxntid)"]
+    if exactCtaThreads?.isNone && sitesTotal > 0 then
+      if k.maxThreadsPerCta?.isSome then
+        ["blockDim.x % 32 == 0 (assumed: no .reqntid; .maxntid is an upper bound)"]
+      else
+        ["blockDim.x % 32 == 0 (assumed: no .reqntid)"]
     else []
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++

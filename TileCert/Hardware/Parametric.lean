@@ -603,6 +603,29 @@ theorem amd_col_stride_mod256_lift (arch : AmdGpuArch) (w : AmdLdsWidth) (base s
     · exact Or.inr (Or.inl (by rw [hk, hj]))
     · exact Or.inr (Or.inr (by rw [hk, hj]))
 
+/-- **Universal AMD CDNA3/CDNA4 Sub-word (`b8`/`b16`) Column-Stride Theorem (`∀ base stride : Nat`):**
+    Sub-word `ds_read_u8`/`ds_read_u16` stay on the 32-bank 1-word path on both CDNA3 and CDNA4,
+    so any odd multiple of 4 bytes (`stride % 8 = 4`) is universally bank-conflict-free. -/
+theorem amd_col_stride_subword_bcf (arch : AmdGpuArch) (w : AmdLdsWidth)
+    (hw : w = .b8 ∨ w = .b16) (base stride : Nat) (hmod : stride % 8 = 4) :
+    AmdLdsConflictFree arch w (fun l : Fin 64 => base + l.val * stride) := by
+  cases arch <;> rcases hw with rfl | rfl <;> {
+    apply amd_col_stride_mod256_lift _ _ base stride (by omega)
+    · intro _ p k1 k2 j1 j2 hbank
+      have hj1 : j1.val = 0 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+      have hj2 : j2.val = 0 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, hj1, hj2, Nat.add_zero] at hbank
+      rw [Nat.add_mul, Nat.add_mul] at hbank
+      have hp1 : (p.val * 32 * ((stride % 256) / 4)) % 32 = 0 := by
+        have hm : p.val * 32 * ((stride % 256) / 4) = 32 * (p.val * ((stride % 256) / 4)) := by ac_rfl
+        omega
+      have hk : (k1.val * ((stride % 256) / 4)) % 32 = (k2.val * ((stride % 256) / 4)) % 32 := by omega
+      have hkeq : k1.val = k2.val :=
+        mod_pow2_mul_odd_inj 5 k1.val k2.val ((stride % 256) / 4) k1.isLt k2.isLt (by omega) hk
+      exact ⟨Fin.ext hkeq, Fin.ext (by omega)⟩
+    · intro hne; exact absurd rfl hne
+  }
+
 /-- **Universal AMD CDNA3 `b32` Column-Stride Theorem (`∀ base stride : Nat`):**
     Any odd multiple of 4 bytes (`stride % 8 = 4`) is conflict-free on CDNA3 (`gfx942`). -/
 theorem amd_cdna3_col_stride_b32_bcf (base stride : Nat) (hmod : stride % 8 = 4) :
@@ -2355,10 +2378,18 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
   let p1Lim := if effP1 > 0 && effP1 < modulus && effP1 ≥ effS1 && modulus % effP1 == 0 then effP1 else modulus
   let p2Lim := if effP2 > 0 && effP2 < modulus && effP2 ≥ effS2 && modulus % effP2 == 0 then effP2 else modulus
   let cap := max 1 maxAxis
-  let n1 := min cap (max 1 (p1Lim / effS1))
-  let n2 := min cap (max 1 (p2Lim / effS2))
-  let r1s : Array Nat := (Array.range n1).map (· * effS1)
-  let r2s : Array Nat := (Array.range n2).map (· * effS2)
+  let mkAxisVals (pLim effS : Nat) : Array Nat := Id.run do
+    let cnt := min cap (max 1 (pLim / effS))
+    let mut vals : Array Nat := (Array.range cnt).map (· * effS)
+    if pLim / effS > cap then
+      for b in ([16, 32, 64, 128, 256, 512, 1024] : List Nat) do
+        if b % effS == 0 && !vals.contains b then
+          vals := vals.push b
+    return vals
+  let r1s : Array Nat := mkAxisVals p1Lim effS1
+  let r2s : Array Nat := mkAxisVals p2Lim effS2
+  let n1 := r1s.size
+  let n2 := r2s.size
   let nk := if n1 * n2 > 64 then 1 else max 1 (min 4 kIters)
   let compacts := forceCompact || w.loadCompacts kind mask
   let mut gridOk : Array Bool := Array.replicate (n1 * n2) false
@@ -2430,10 +2461,18 @@ def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : Access
   let p1Lim := if effP1 > 0 && effP1 < modulus && effP1 ≥ effS1 && modulus % effP1 == 0 then effP1 else modulus
   let p2Lim := if effP2 > 0 && effP2 < modulus && effP2 ≥ effS2 && modulus % effP2 == 0 then effP2 else modulus
   let cap := max 1 maxAxis
-  let n1 := min cap (max 1 (p1Lim / effS1))
-  let n2 := min cap (max 1 (p2Lim / effS2))
-  let r1s : Array Nat := (Array.range n1).map (· * effS1)
-  let r2s : Array Nat := (Array.range n2).map (· * effS2)
+  let mkAxisVals (pLim effS : Nat) : Array Nat := Id.run do
+    let cnt := min cap (max 1 (pLim / effS))
+    let mut vals : Array Nat := (Array.range cnt).map (· * effS)
+    if pLim / effS > cap then
+      for b in ([16, 32, 64, 128, 256, 512, 1024] : List Nat) do
+        if b % effS == 0 && !vals.contains b then
+          vals := vals.push b
+    return vals
+  let r1s : Array Nat := mkAxisVals p1Lim effS1
+  let r2s : Array Nat := mkAxisVals p2Lim effS2
+  let n1 := r1s.size
+  let n2 := r2s.size
   let mut gridOk : Array Bool := Array.replicate (n1 * n2) false
   let mut goodCount : Nat := 0
   let mut worstWay : Nat := 1
@@ -2881,12 +2920,46 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
         mkNvidia 64 32 "b256"
           s!"exact validatedNvidiaBankConflictFree_col_stride_b256 .load (by decide) base (cols * {eb} + {pb}) (by omega)"
           s!"exact validatedNvidiaBankConflictFree_col_stride_b256 .load (by decide) base (cols * {eb}) (by omega)"
+    | .cdna3, .b8  =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          s!"AmdLdsConflictFree .cdna3 .b8 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)"
+          "exact amd_col_stride_subword_bcf .cdna3 .b8 (Or.inl rfl) base _ (by omega)"
+          "exact amd_col_stride_subword_bcf .cdna3 .b8 (Or.inl rfl) base _ (by omega)"
+    | .cdna3, .b16 =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          s!"AmdLdsConflictFree .cdna3 .b16 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)"
+          "exact amd_col_stride_subword_bcf .cdna3 .b16 (Or.inr rfl) base _ (by omega)"
+          "exact amd_col_stride_subword_bcf .cdna3 .b16 (Or.inr rfl) base _ (by omega)"
     | .cdna3, .b32  => mkAmd "cdna3" "b32"  "amd_cdna3_col_stride_b32_bcf"  8  4
     | .cdna3, .b64  => mkAmd "cdna3" "b64"  "amd_cdna3_col_stride_b64_bcf"  16 8
     | .cdna3, .b128 => mkAmd "cdna3" "b128" "amd_cdna3_col_stride_b128_bcf" 32 16
+    | .cdna4, .b8  =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          s!"AmdLdsConflictFree .cdna4 .b8 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)"
+          "exact amd_col_stride_subword_bcf .cdna4 .b8 (Or.inl rfl) base _ (by omega)"
+          "exact amd_col_stride_subword_bcf .cdna4 .b8 (Or.inl rfl) base _ (by omega)"
+    | .cdna4, .b16 =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          s!"AmdLdsConflictFree .cdna4 .b16 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)"
+          "exact amd_col_stride_subword_bcf .cdna4 .b16 (Or.inr rfl) base _ (by omega)"
+          "exact amd_col_stride_subword_bcf .cdna4 .b16 (Or.inr rfl) base _ (by omega)"
     | .cdna4, .b32  => mkAmd "cdna4" "b32"  "amd_cdna4_col_stride_b32_bcf"  8  4
     | .cdna4, .b64  => mkAmd "cdna4" "b64"  "amd_cdna4_col_stride_b64_bcf"  16 8
     | .cdna4, .b128 => mkAmd "cdna4" "b128" "amd_cdna4_col_stride_b128_bcf" 32 16
+    | .cdna3And4, .b8 =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          (s!"AmdLdsConflictFree .cdna3 .b8 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols) ∧\n" ++
+           s!"    AmdLdsConflictFree .cdna4 .b8 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)")
+          "exact ⟨amd_col_stride_subword_bcf .cdna3 .b8 (Or.inl rfl) base _ (by omega), amd_col_stride_subword_bcf .cdna4 .b8 (Or.inl rfl) base _ (by omega)⟩"
+          "exact ⟨amd_col_stride_subword_bcf .cdna3 .b8 (Or.inl rfl) base _ (by omega), amd_col_stride_subword_bcf .cdna4 .b8 (Or.inl rfl) base _ (by omega)⟩"
+          "universal_bcf_cdna3_and_cdna4"
+    | .cdna3And4, .b16 =>
+        mkUniversalPadCertLines thmName eb pb 8 4
+          (s!"AmdLdsConflictFree .cdna3 .b16 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols) ∧\n" ++
+           s!"    AmdLdsConflictFree .cdna4 .b16 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols)")
+          "exact ⟨amd_col_stride_subword_bcf .cdna3 .b16 (Or.inr rfl) base _ (by omega), amd_col_stride_subword_bcf .cdna4 .b16 (Or.inr rfl) base _ (by omega)⟩"
+          "exact ⟨amd_col_stride_subword_bcf .cdna3 .b16 (Or.inr rfl) base _ (by omega), amd_col_stride_subword_bcf .cdna4 .b16 (Or.inr rfl) base _ (by omega)⟩"
+          "universal_bcf_cdna3_and_cdna4"
     | .cdna3And4, .b32 =>
         mkUniversalPadCertLines thmName eb pb 8 4
           (s!"AmdLdsConflictFree .cdna3 .b32 (fun l : Fin 64 => base + l.val * {thmName}_paddedBytes cols) ∧\n" ++

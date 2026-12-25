@@ -257,10 +257,19 @@ def jsonNatList (xs : List Nat) : String :=
 def jsonStrList (xs : List String) : String :=
   "[" ++ String.intercalate "," (xs.map jsonStr) ++ "]"
 
-/-- Explicit proved-vs-static verification boundary emitted in all 4 ISA JSON frontends. -/
+/-- Explicit proved-vs-static verification boundary emitted in all 4 ISA JSON frontends.
+    `boundary_scope` clarifies that `proved` lists the frontend's supported formal obligations
+    (per-run outcomes are reported separately in `obligations`, `conflict_free`, and `coverage_ok`). -/
 def jsonVerificationBoundary (proved staticGuardrails : List String) : String :=
-  "{\"proved\":" ++ jsonStrList proved ++
+  "{\"boundary_scope\":\"supported_capabilities\"" ++
+  ",\"proved\":" ++ jsonStrList proved ++
   ",\"static_guardrails\":" ++ jsonStrList staticGuardrails ++ "}"
+
+/-- Per-run obligation verdict summary (`proved` | `conditional` | `refuted` | `unknown` | `inapplicable`). -/
+def jsonObligations (bankConflicts bounds coverage : String) : String :=
+  "{\"bank_conflicts\":" ++ jsonStr bankConflicts ++
+  ",\"bounds\":" ++ jsonStr bounds ++
+  ",\"coverage\":" ++ jsonStr coverage ++ "}"
 
 /-- Shared JSON serializer for parametric SMEM/LDS site reports across PTX, SASS, and AMDGPU. -/
 def jsonParamSite (pc : Nat) (opcode kindStr : String) (extraFields : List String)

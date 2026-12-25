@@ -399,8 +399,23 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let allErrs := errList ++ loopWarErrs
   let probeDomainJson :=
     s!"\{\"warp_x_bases\":{jsonNatList k.probeWarpXBases},\"tid_y\":{jsonNatList k.probeTidYs},\"warp_id\":{jsonNatList k.probeWarpIds}}"
-  let conflictFree := k.conflictSites == 0 && !(k.parametricSites.any fun p => p.verdict == .alwaysConflict)
   let coverageOk := k.unresolvedSites == 0
+  let anyParamAlwaysConf := k.parametricSites.any fun p => p.verdict == .alwaysConflict
+  let anyParamCondOrUnproved := k.parametricSites.any fun p => p.verdict != .alwaysBcf || !p.periodicityProved
+  let conflictFree := coverageOk && k.conflictSites == 0 && !anyParamCondOrUnproved
+  let bcfOblig :=
+    if totalSmemSites == 0 then "inapplicable"
+    else if k.conflictSites > 0 || anyParamAlwaysConf then "refuted"
+    else if !coverageOk then "unknown"
+    else if anyParamCondOrUnproved then "conditional"
+    else "proved"
+  let boundsOblig :=
+    if totalSmemSites == 0 then "inapplicable"
+    else if k.errorSites > 0 then "refuted"
+    else if coverageOk then "proved"
+    else "unknown"
+  let covOblig := if totalSmemSites == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
     s!"\"arch\":{jsonStr k.arch}," ++
@@ -418,6 +433,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"hot_fp16_scalar_ops\":{st.hotFp16ScalarOps}," ++
     s!"\"global_devec_bursts\":{st.globalDevecBursts}," ++
     s!"\"verification_boundary\":{boundaryJson}," ++
+    s!"\"obligations\":{obligationsJson}," ++
     s!"\"cert_coverage\":{covJson}," ++
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++

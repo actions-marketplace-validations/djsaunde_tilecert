@@ -88,6 +88,23 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     addrIrCertStatus := k.addrIrCertStatus,
     barrierCertStatus := "none"
   } : CertCoverage).toJson
+  let coverageOk := resolvedTotal ≥ k.ldsSitesTotal && k.unmodeledLdsOps == 0
+  let anyParamAlwaysConf := k.parametricSites.any fun p => p.verdict == .alwaysConflict
+  let anyParamCondOrUnproved := k.parametricSites.any fun p => p.verdict != .alwaysBcf || !p.periodicityProved
+  let conflictFree := coverageOk && k.ldsSitesConf == 0 && !anyParamCondOrUnproved
+  let bcfOblig :=
+    if k.ldsSitesTotal == 0 then "inapplicable"
+    else if k.ldsSitesConf > 0 || anyParamAlwaysConf then "refuted"
+    else if !coverageOk then "unknown"
+    else if anyParamCondOrUnproved then "conditional"
+    else "proved"
+  let boundsOblig :=
+    if k.ldsSitesTotal == 0 then "inapplicable"
+    else if k.ldsBoundsViolations > 0 then "refuted"
+    else if coverageOk then "proved"
+    else "unknown"
+  let covOblig := if k.ldsSitesTotal == 0 then "inapplicable" else if coverageOk then "proved" else "unknown"
+  let obligationsJson := jsonObligations bcfOblig boundsOblig covOblig
   let boundaryJson := jsonVerificationBoundary
     ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]
     ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
@@ -95,6 +112,8 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
     s!"\"ok\":{k.errors.isEmpty}",
+    s!"\"conflict_free\":{conflictFree}",
+    s!"\"coverage_ok\":{coverageOk}",
     s!"\"smem_sites_total\":{k.ldsSitesTotal}",
     s!"\"resolved_sites\":{resolvedTotal}",
     s!"\"conflicts\":{k.ldsSitesConf}",
@@ -106,6 +125,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"hot_int_div\":{k.hotIntDivOps}",
     s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
+    s!"\"obligations\":{obligationsJson}",
     s!"\"cert_coverage\":{covJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",

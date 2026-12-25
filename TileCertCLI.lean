@@ -1223,7 +1223,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         if !s.bankConflictFree && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
             if o.suggestFix && !s.hasUnresolvedPaths then
-              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors with
+              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors s.allocBytes with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1260,13 +1260,13 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   else if o.jsonMode then
     let baseJson := auditPtxResultsToJson kernels
     if o.suggestFix then
-      let mut fixes : Array (String × Nat × String × String) := #[]
+      let mut fixes : Array (String × Nat × String × SuggestedPtxFix) := #[]
       for k in kernels do
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors then
+            if let some f := suggestPtxFix? k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors s.allocBytes then
               fixes := fixes.push (k.name, s.pc, s.opcode, f)
-      IO.println (injectJsonFixes baseJson fixes.toList)
+      IO.println (injectJsonPtxFixes baseJson fixes.toList)
     else
       IO.println baseJson
   else
@@ -1302,7 +1302,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         let mut fixEntries : Array (Option String × Option Nat × Nat × String × String) := #[]
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors with
+            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask s.hasUnresolvedGuard s.evaluatedVectors s.allocBytes with
             | some f => fixEntries := fixEntries.push (s.sourceFile, s.sourceLine, s.pc, s.opcode, f)
             | none => pure ()
         printGroupedFixes fixEntries
@@ -1334,7 +1334,9 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
     IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{paramNote}{vendorNote}{globalNote}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
-  finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
+  let anyConf := kernels.any fun k =>
+    k.smemSitesConf > 0 || k.parametricSites.any (fun p => p.verdict == .alwaysConflict)
+  finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) ((kernels.any (fun k => !k.errors.isEmpty)) || (o.failOnConflict && anyConf))
 
 private def cmdAuditSass (args : List String) : IO UInt32 := do
   let o ← match parseAuditOpts args false with
@@ -1498,7 +1500,9 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
-  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) hasErrors
+  let anySassConf := kernels.any fun k =>
+    k.conflictSites > 0 || k.parametricSites.any (fun p => p.verdict == .alwaysConflict)
+  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) (hasErrors || (o.failOnConflict && anySassConf))
 
 private def cmdAuditSpirv (args : List String) : IO UInt32 := do
   let o ← match parseAuditOpts args false with
@@ -1847,9 +1851,17 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
     | "--max-log-row" :: v :: tl =>
         match v.toNat? with | some n => maxLogRow := n; rest := tl | none => IO.eprintln s!"ERROR: invalid --max-log-row '{v}'"; return 2
     | "--elem-bytes" :: v :: tl =>
-        match v.toNat? with | some n => elemBytes := max 1 n; rest := tl | none => IO.eprintln s!"ERROR: invalid --elem-bytes '{v}'"; return 2
+        match v.toNat? with
+        | some n =>
+            if n == 0 then IO.eprintln "ERROR: --elem-bytes must be >= 1"; return 2
+            else elemBytes := n; rest := tl
+        | none => IO.eprintln s!"ERROR: invalid --elem-bytes '{v}'"; return 2
     | "--align" :: v :: tl =>
-        match v.toNat? with | some n => alignOverride? := some (max 1 n); rest := tl | none => IO.eprintln s!"ERROR: invalid --align '{v}'"; return 2
+        match v.toNat? with
+        | some n =>
+            if n == 0 then IO.eprintln "ERROR: --align must be >= 1"; return 2
+            else alignOverride? := some n; rest := tl
+        | none => IO.eprintln s!"ERROR: invalid --align '{v}'"; return 2
     | "--name" :: v :: tl => thmName := sanitizeIdent v "tilecert_param"; rest := tl
     | "--emit-cert" :: v :: tl | "--out-lean" :: v :: tl => certOut? := some v; rest := tl
     | "--json" :: tl => jsonMode := true; rest := tl
@@ -2079,7 +2091,11 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
         | some p => accessPat := p; rest := tl
         | none => IO.eprintln s!"ERROR: unknown --access-pattern '{v}' (expected col|ldmatrix|transpose)"; return 2
     | "--elem-bytes" :: v :: tl =>
-        match v.toNat? with | some n => elemBytes := max 1 n; rest := tl | none => IO.eprintln s!"ERROR: invalid --elem-bytes '{v}'"; return 2
+        match v.toNat? with
+        | some n =>
+            if n == 0 then IO.eprintln "ERROR: --elem-bytes must be >= 1"; return 2
+            else elemBytes := n; rest := tl
+        | none => IO.eprintln s!"ERROR: invalid --elem-bytes '{v}'"; return 2
     | "--min-log-row" :: v :: tl =>
         match v.toNat? with | some n => minLogRow := n; rest := tl | none => IO.eprintln s!"ERROR: invalid --min-log-row '{v}'"; return 2
     | "--max-log-row" :: v :: tl =>
@@ -2125,6 +2141,17 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
             if let .error e := ← writeFileSafe hp (emitParametricPadCpp name rule) then
               IO.eprintln s!"ERROR: {e}"; return 2
           if jsonMode then
+            let alignPremise : Nat := match width with
+              | .b8 | .b16 | .b32 => 4 | .b64 => 8 | .b256 => 32 | _ => 16
+            let certQuant : String :=
+              match arch, width with
+              | .sm90, .b8 | .sm90, .b16 | .sm90, .b32 | .sm90, .b64 | .sm90, .b128 | .sm90, .b256
+              | .sm100, .b8 | .sm100, .b16 | .sm100, .b32 | .sm100, .b64 | .sm100, .b128 | .sm100, .b256
+              | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 | .cdna3, .b64 | .cdna3, .b128
+              | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 | .cdna4, .b128
+              | .cdna3And4, .b8 | .cdna3And4, .b16 | .cdna3And4, .b32 | .cdna3And4, .b64 | .cdna3And4, .b128 =>
+                  "universal_base_cols"
+              | _, _ => "finite_all_clean_fallback"
             IO.println ("{" ++ String.intercalate "," [
               "\"kind\":\"pad\"",
               s!"\"arch\":{jsonStr arch.toName}",
@@ -2135,7 +2162,10 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
               s!"\"pad_elems\":{rule.padElems}",
               s!"\"pad_bytes\":{rule.padBytes}",
               s!"\"bad_residues\":{jsonNatList rule.badResidues}",
-              s!"\"all_clean\":{rule.allClean}"
+              s!"\"all_clean\":{rule.allClean}",
+              s!"\"cert_quantifier\":{jsonStr certQuant}",
+              "\"checked_access_kind\":\"load\"",
+              s!"\"alignment_premise_bytes\":{alignPremise}"
             ] ++ "}")
           else
             IO.println s!"[SYNTHESIZED] parametric padding for {arch.toName} {widthName width} (elemBytes={rule.elemBytes}): +{rule.padElems} elems (+{rule.padBytes}B) when (cols*{rule.elemBytes})%{rule.periodBytes} ∈ {rule.badResidues}"
