@@ -204,10 +204,13 @@ def test_tilecert_optimize_end_to_end(tmp_path: Path, verify_lean_cert):
 .target sm_90a
 .address_size 64
 .visible .entry bad_col_load(.param .u32 p0) {
-    .reg .b32 %r<8>;
+    .reg .b32 %r<10>;
     mov.u32 %r1, %tid.x;
     and.b32 %r2, %r1, 7;
     shl.b32 %r3, %r2, 7;
+    shr.u32 %r8, %r1, 3;
+    shl.b32 %r8, %r8, 4;
+    add.u32 %r3, %r3, %r8;
     ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
     ret;
 }
@@ -589,18 +592,21 @@ $L_JOIN:
     )
     assert chk1.returncode == 0, chk1.stdout + chk1.stderr
 
-    # Conflicting b128 strided load -> --suggest-fix --emit-cert emits certified_swizzle_rewrite_sound
+    # Conflicting b128 strided load -> --suggest-fix --emit-cert emits certified_swizzle_rewrite_sound_validated
     bad_ptx = tmp_path / "bad_swizzle.ptx"
     bad_ptx.write_text(
         """.version 8.5
 .target sm_90a
 .address_size 64
 .visible .entry k_bad_sw() {
-    .reg .b32 %r<8>;
+    .reg .b32 %r<10>;
     .shared .align 128 .b8 smem[4096];
     mov.u32 %r1, %tid.x;
     and.b32 %r2, %r1, 7;
     shl.b32 %r3, %r2, 7;
+    shr.u32 %r8, %r1, 3;
+    shl.b32 %r8, %r8, 4;
+    add.u32 %r3, %r3, %r8;
     ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
     ret;
 }

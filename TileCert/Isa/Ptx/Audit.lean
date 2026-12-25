@@ -2172,11 +2172,11 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=
-    if firstPartyOnly then rawEntries.filter (fun (nm, _) => !isVendorMangledKernel nm)
+    if firstPartyOnly then rawEntries.filter (fun (nm, _, _) => !isVendorMangledKernel nm)
     else rawEntries
   let omitted := rawEntries.size - selected.size
-  let res := parallelMapBalanced selected (fun (_, body) => body.size) (fun (nm, body) =>
-    let k := parsePtxKernelBody nm body globalSmem fileTable
+  let res := parallelMapBalanced selected (fun (_, body, _) => body.size) (fun (nm, body, paramSpaces) =>
+    let k := parsePtxKernelBody nm body globalSmem fileTable paramSpaces
     auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow checkLint) maxWorkers
   (res, omitted)
 

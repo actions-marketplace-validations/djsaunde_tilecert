@@ -1218,7 +1218,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         if !s.bankConflictFree && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
             if o.suggestFix then
-              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs with
+              match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1259,7 +1259,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       for k in kernels do
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs then
+            if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask then
               fixes := fixes.push (k.name, s.pc, s.opcode, f)
       IO.println (injectJsonFixes baseJson fixes.toList)
     else
@@ -1297,7 +1297,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         let mut fixEntries : Array (Option String × Option Nat × Nat × String × String) := #[]
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
-            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs with
+            match suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs s.kind s.activeMask with
             | some f => fixEntries := fixEntries.push (s.sourceFile, s.sourceLine, s.pc, s.opcode, f)
             | none => pure ()
         printGroupedFixes fixEntries
@@ -1372,7 +1372,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         if s.resolved && !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
-              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs s.kind s.activeMask with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1446,7 +1446,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         else if !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
-              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
+              match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs s.kind s.activeMask with
               | some f => s!" -> FIX: {f}"
               | none => ""
             else ""

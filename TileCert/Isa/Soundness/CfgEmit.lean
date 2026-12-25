@@ -307,9 +307,18 @@ private def verifyCfgLoweringCorrespondence (k : ParsedPtxKernel) (cfg : PtxCfg)
     let actualSmem : Array PtxCertInstr :=
       cblk.instrs.foldl (fun acc ci => match ci with | .smemMem .. => acc.push ci | _ => acc) #[]
     if actualSmem != expectedSmem then return false
+    -- Verify non-symbol `cvta` invalidation preserves exact ordered multiplicity.
+    let mut invCursor : Nat := 0
+    let invArr := cblk.instrs.toArray
     for cvtaDst in expectedNonSymCvtaDsts do
-      if !cblk.instrs.any (fun ci => ci == .invalidate cvtaDst) then
-        return false
+      let mut found := false
+      while invCursor < invArr.size do
+        let ci := invArr[invCursor]!
+        invCursor := invCursor + 1
+        if ci == .invalidate cvtaDst then
+          found := true
+          break
+      if !found then return false
     if let some lastIns := lastNonLabel? then
       let isUncondTerm :=
         lastIns.pred.isNone &&
@@ -373,7 +382,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       uniformSmemRegs := uniformSmemRegs.insert sym uid
       uniformRegIds := uniformRegIds.push uid
   let mut expectedSmemCount : Nat := 0
-  let mut hasGenericMem := false
+  let mut parsedGenericCount : Nat := 0
   for ins in k.insts do
     if ins.isLabel then continue
     let op := ins.opcode
@@ -382,11 +391,13 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
     if (classifyExplicitSmemOp? op).isSome then
       expectedSmemCount := expectedSmemCount + 1
     else if isGenericMemOp op then
-      hasGenericMem := true
+      parsedGenericCount := parsedGenericCount + 1
   if expectedSmemCount == 0 || expectedSmemCount != k.rawSmemOpCount then return none
+  if parsedGenericCount != k.rawGenericMemOpCount then return none
   -- Refuse whole-CFG emission if any generic-space memory op aliases `.shared` or cannot be
-  -- proven non-shared, so no shared-memory site can ever be silently omitted from a CFG proof.
-  if hasGenericMem then
+  -- proven non-shared by strict conservative provenance analysis, so no shared-memory site
+  -- can ever be silently omitted from a CFG proof.
+  if parsedGenericCount > 0 then
     let mut allDefs : Std.HashMap String (Array Nat) := {}
     for pc in [0:k.insts.size] do
       let ins := k.insts[pc]!
@@ -854,7 +865,8 @@ def appendPtxWholeCfgCerts (certTxt ptxText : String) (kernels : Array PtxKernel
     let hasParamProblem := kr.parametricSites.any fun ps =>
       ps.verdict != .alwaysBcf || !ps.inValidatedEnvelope
     let hasSiteEnvelopeFail := kr.sites.any fun s => !s.inValidatedEnvelope
-    if kr.smemSitesConf > 0 || !kr.errors.isEmpty || hasParamProblem || hasSiteEnvelopeFail then
+    if kr.smemSitesConf > 0 || !kr.errors.isEmpty || kr.unresolvedGenericMemOps > 0 ||
+       hasParamProblem || hasSiteEnvelopeFail then
       badKernels := badKernels.insert kr.name
   let mut extra : Array String := #[]
   let mut kIdx := 0

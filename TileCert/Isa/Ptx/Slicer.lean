@@ -527,6 +527,11 @@ where
         return applyUn .zext16 (combinePaths binInfo.op lhs rhs maxPaths)
       else
         return combinePaths binInfo.op lhs0 rhs0 maxPaths
+    else if (dop == "shr.u64" || dop == "shr.s64" || dop == "shr.b64" || dop == "shl.b64") && d.srcs.size ≥ 2 then
+      -- Identity 64-bit shift-by-0 preserves the exact pointer expression (all non-zero 64-bit shifts widen to opaque).
+      match parseIntConst? d.srcs[1]! with
+      | some 0 => recSlice d.srcs[0]!
+      | _ => return #[.var ("opaque_" ++ bop)]
     else if let some madInfo := decodePtxMad? dop d.srcs then
       let a ← recSlice d.srcs[0]!
       let b ← recSlice d.srcs[1]!
@@ -778,76 +783,154 @@ def cpAsyncAccessInfo (op : String) (srcs : Array String) : (Nat × AccessWidth)
   else if sz == 8 then (8, .b64)
   else (4, .b32)
 
-/-- Bounded backward BFS from a generic memory instruction's address operand to classify
-    whether it aliases `.shared` (`cvta.shared` / `cvta.to.shared` / `.shared` symbol),
-    a non-shared space (`cvta.global` / `cvta.local` / `cvta.const` / `cvta.param` / `ld.param`),
-    or remains `.unresolved`. -/
+/-- Four-value conservative address-provenance lattice for generic-space PTX memory instructions:
+    - `scalar`: provably non-pointer integer/index offset (`%tid.*`, literal, 8/16/32-bit `ld.param`)
+    - `nonSharedPtr`: provably non-shared pointer (`cvta.global/local/const/param`, or 64-bit
+      `ld.param` of a non-shared/plain64 `.entry` parameter)
+    - `shared`: may alias `.shared` (`.shared` symbol, `cvta.shared`/`cvta.to.shared`, `.ptr .shared` param)
+    - `unknown`: unrecognized opcode, missing def, cycle, predicated non-shared def, or fuel exhaustion.
+    Crucially, `unknown` and `shared` ALWAYS dominate `nonSharedPtr` under both path joins and
+    arithmetic combination so an unrecognized pointer op + a parameter offset NEVER produces `.nonShared`. -/
+private inductive PtrProv where
+  | scalar
+  | nonSharedPtr
+  | shared
+  | unknown
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+private def joinPtrProv : PtrProv → PtrProv → PtrProv
+  | .shared, _ | _, .shared => .shared
+  | .unknown, _ | _, .unknown => .unknown
+  | .nonSharedPtr, .nonSharedPtr => .nonSharedPtr
+  | .scalar, .scalar => .scalar
+  | _, _ => .unknown
+
+private def combineAddPtrProv : PtrProv → PtrProv → PtrProv
+  | .shared, _ | _, .shared => .shared
+  | .unknown, _ | _, .unknown => .unknown
+  | .nonSharedPtr, .scalar | .scalar, .nonSharedPtr => .nonSharedPtr
+  | .scalar, .scalar => .scalar
+  | .nonSharedPtr, .nonSharedPtr => .unknown
+
+private def combineBitOrMulPtrProv : PtrProv → PtrProv → PtrProv
+  | .shared, _ | _, .shared => .shared
+  | .scalar, .scalar => .scalar
+  | _, _ => .unknown
+
+private partial def evalPtrProv (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat))
+    (tokRaw : String) (atPc : Nat) (visited : Std.HashSet Nat) (fuel : Nat) : PtrProv := Id.run do
+  if fuel == 0 then return .unknown
+  let tok := trimS tokRaw
+  if tok.isEmpty then return .unknown
+  let (baseTok, _) := parseAddrBracket tok
+  if k.smemDecls.contains tok || k.smemDecls.contains baseTok then
+    return .shared
+  if tok.startsWith "[" && tok.endsWith "]" then
+    return evalPtrProv k cfg allDefs baseTok atPc visited (fuel - 1)
+  if (parseIntConst? tok).isSome || tok == "%tid.x" || tok == "%laneid" ||
+     tok == "%warpid" || tok == "%tid.y" || tok == "%tid.z" ||
+     tok == "%ntid.x" || tok == "%ntid.y" || tok == "%ntid.z" ||
+     tok.startsWith "%ctaid" || tok.startsWith "%nctaid" then
+    return .scalar
+  let rdefs := reachingDefs k allDefs cfg baseTok atPc
+  if rdefs.isEmpty then return .unknown
+  let mut acc? : Option PtrProv := none
+  for dPc in rdefs do
+    let dProv : PtrProv :=
+      if visited.contains dPc then .unknown
+      else
+        let visited' := visited.insert dPc
+        let d := k.insts[dPc]!
+        let dop := d.opcode
+        let bop := fastBeforeDot dop
+        let rawProv : PtrProv :=
+          if dop.startsWith "cvta.to.shared" || dop.startsWith "cvta.shared" then
+            .shared
+          else if dop.startsWith "cvta.global" || dop.startsWith "cvta.to.global" ||
+                  dop.startsWith "cvta.local" || dop.startsWith "cvta.to.local" ||
+                  dop.startsWith "cvta.const" || dop.startsWith "cvta.to.const" ||
+                  dop.startsWith "cvta.param" || dop.startsWith "cvta.to.param" then
+            .nonSharedPtr
+          else if dop.startsWith "ld.param" then
+            let isSmallScalar :=
+              hasSub dop ".u32" || hasSub dop ".s32" || hasSub dop ".b32" ||
+              hasSub dop ".u16" || hasSub dop ".s16" || hasSub dop ".b16" ||
+              hasSub dop ".u8" || hasSub dop ".s8" || hasSub dop ".b8" ||
+              hasSub dop ".f32" || hasSub dop ".f16"
+            let is64 := hasSub dop ".u64" || hasSub dop ".b64" || hasSub dop ".s64"
+            if d.srcs.isEmpty then .unknown
+            else
+              let (pname, _) := parseAddrBracket d.srcs[0]!
+              if pname.startsWith "%" then .unknown
+              else if isSmallScalar then
+                match k.paramSpaces[pname]? with
+                | some "shared" => .shared
+                | _ => .scalar
+              else if is64 then
+                match k.paramSpaces[pname]? with
+                | some "shared" => .shared
+                | some "nonshared" | some "plain64" => .nonSharedPtr
+                | some "scalar" => .scalar
+                | _ => .unknown
+              else .unknown
+          else if (bop == "mov" || bop == "cvt" || bop == "neg" || bop == "abs" || bop == "not") && d.srcs.size == 1 then
+            evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+          else if bop == "selp" && d.srcs.size ≥ 2 then
+            let p0 := evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+            let p1 := evalPtrProv k cfg allDefs d.srcs[1]! dPc visited' (fuel - 1)
+            joinPtrProv p0 p1
+          else if (bop == "add" || bop == "sub") && d.srcs.size ≥ 2 then
+            let p0 := evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+            let p1 := evalPtrProv k cfg allDefs d.srcs[1]! dPc visited' (fuel - 1)
+            combineAddPtrProv p0 p1
+          else if (bop == "shl" || bop == "shr" || bop == "and" || bop == "or" || bop == "xor" ||
+                   bop == "mul" || bop == "div" || bop == "rem" || bop == "min" || bop == "max") && d.srcs.size ≥ 2 then
+            let p0 := evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+            let p1 := evalPtrProv k cfg allDefs d.srcs[1]! dPc visited' (fuel - 1)
+            combineBitOrMulPtrProv p0 p1
+          else if (bop == "mad" || bop == "fma") && d.srcs.size ≥ 3 then
+            let p0 := evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+            let p1 := evalPtrProv k cfg allDefs d.srcs[1]! dPc visited' (fuel - 1)
+            let p2 := evalPtrProv k cfg allDefs d.srcs[2]! dPc visited' (fuel - 1)
+            combineAddPtrProv (combineBitOrMulPtrProv p0 p1) p2
+          else if (bop == "bfe" || bop == "bfi" || bop == "lop3" || bop == "shf" || bop == "prmt" || bop == "shfl") && d.srcs.size ≥ 1 then
+            let lim := if bop == "lop3" then min 3 d.srcs.size
+                       else if bop == "shf" || bop == "prmt" then min 2 d.srcs.size
+                       else if bop == "shfl" then min 1 d.srcs.size
+                       else d.srcs.size
+            Id.run do
+              let mut p : PtrProv := .scalar
+              for si in [0:lim] do
+                p := combineBitOrMulPtrProv p (evalPtrProv k cfg allDefs d.srcs[si]! dPc visited' (fuel - 1))
+              return p
+          else
+            -- Any unrecognized opcode (`ld.global`, `ld.shared`, `call`, etc.) fails closed to `.unknown`.
+            .unknown
+        -- A predicated write may leave the previous register value intact on inactive lanes.
+        if d.pred.isSome && rawProv != .shared then .unknown else rawProv
+    acc? := some (match acc? with | none => dProv | some prev => joinPtrProv prev dProv)
+  return acc?.getD .unknown
+
+/-- Strict conservative may-alias classifier for generic-space PTX memory instructions
+    (`ld.*`/`st.*`/`atom.*`/`red.*` without explicit state-space qualifier).
+    Returns `.nonShared` ONLY when every reaching def-use chain terminates in a proven
+    non-shared pointer combined exclusively with non-pointer scalar offsets. Any `.shared`
+    provenance (including `.param .u64 .ptr .shared`) returns `.shared`; any unrecognized
+    opcode, missing definition, cycle, bare `.ptr` param, or budget exhaustion fails closed
+    to `.unresolved`. -/
 def classifyGenericAddrSpace (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (allDefs : Std.HashMap String (Array Nat)) (instIdx : Nat) : GenericSpace := Id.run do
-  if instIdx ≥ k.insts.size then return .unresolved
-  let ins0 := k.insts[instIdx]!
-  if ins0.srcs.isEmpty then return .unresolved
-  let (reg0, _) := parseAddrBracket ins0.srcs[0]!
-  let mut work : Array (String × Nat) := #[(reg0, instIdx)]
-  let mut head : Nat := 0
-  let mut visitedPcs : Std.HashSet Nat := {}
-  let mut sawShared := false
-  let mut sawNonShared := false
-  let mut steps := 0
-  while head < work.size && steps < 64 do
-    steps := steps + 1
-    let (tokRaw, atPc) := work[head]!
-    head := head + 1
-    let tok := trimS tokRaw
-    if tok.isEmpty then continue
-    let (baseTok, _) := parseAddrBracket tok
-    if k.smemDecls.contains tok || k.smemDecls.contains baseTok then
-      sawShared := true
-      continue
-    if tok.startsWith "[" && tok.endsWith "]" then
-      work := work.push (baseTok, atPc)
-      continue
-    if (parseIntConst? tok).isSome || tok == "%tid.x" || tok == "%laneid" ||
-       tok == "%warpid" || tok == "%tid.y" || tok == "%tid.z" ||
-       tok == "%ntid.x" || tok == "%ntid.y" || tok == "%ntid.z" ||
-       tok.startsWith "%ctaid" || tok.startsWith "%nctaid" then
-      continue
-    for dPc in reachingDefs k allDefs cfg tok atPc do
-      if visitedPcs.contains dPc then continue
-      visitedPcs := visitedPcs.insert dPc
-      let d := k.insts[dPc]!
-      let dop := d.opcode
-      if dop.startsWith "cvta.to.shared" || dop.startsWith "cvta.shared" then
-        sawShared := true
-        continue
-      if dop.startsWith "cvta.global" || dop.startsWith "cvta.to.global" ||
-         dop.startsWith "cvta.local" || dop.startsWith "cvta.to.local" ||
-         dop.startsWith "cvta.const" || dop.startsWith "cvta.to.const" ||
-         dop.startsWith "cvta.param" || dop.startsWith "cvta.to.param" ||
-         dop.startsWith "ld.param" then
-        sawNonShared := true
-        continue
-      let bop := fastBeforeDot dop
-      if (decodePtxMov? dop d.srcs).isSome || (decodePtxCvt? dop d.srcs).isSome ||
-         bop == "cvta" || (decodePtxSelp? dop d.srcs).isSome ||
-         (decodePtxMad? dop d.srcs).isSome || isExactPtxBfeU32 dop d.srcs ||
-         isExactPtxBfiB32 dop d.srcs || isExactPtxLop3B32 dop d.srcs ||
-         (decodePtxShfB32? dop d.srcs).isSome || isExactPtxPrmtB32 dop d.srcs ||
-         (decodePtxBinOp? dop d.srcs).isSome || (decodePtxUnOp? dop d.srcs).isSome ||
-         (decodePtxShflB32? dop d.srcs).isSome then
-        let lim := if bop == "selp" then min 2 d.srcs.size
-                   else if bop == "lop3" then min 3 d.srcs.size
-                   else if bop == "shf" then min 2 d.srcs.size
-                   else if (decodePtxShflB32? dop d.srcs).isSome then min 1 d.srcs.size
-                   else if isExactPtxPrmtB32 dop d.srcs then min 2 d.srcs.size
-                   else d.srcs.size
-        for si in [0:lim] do
-          work := work.push (d.srcs[si]!, dPc)
-  -- Any reaching `.shared` provenance (even merged with a predicated non-shared write)
-  -- must be treated as a potential shared-memory access so it is audited and refused by CFG lowering.
-  if sawShared then return .shared
-  else if sawNonShared then return .nonShared
-  else return .unresolved
+    (allDefs : Std.HashMap String (Array Nat)) (instIdx : Nat) : GenericSpace :=
+  if instIdx ≥ k.insts.size then .unresolved
+  else
+    let ins0 := k.insts[instIdx]!
+    if ins0.srcs.isEmpty then .unresolved
+    else
+      match evalPtrProv k cfg allDefs ins0.srcs[0]! instIdx {} 48 with
+      | .shared       => .shared
+      | .nonSharedPtr => .nonShared
+      | .scalar       => .unresolved
+      | .unknown      => .unresolved
 
 def loopTripBoundForSlot? (cfg : PtxCfg) (loopIvs : Std.HashMap String PtxLoopIvInfo)
     (atPc slotIdx : Nat) : Option Nat := Id.run do

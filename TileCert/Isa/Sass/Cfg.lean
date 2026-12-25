@@ -376,12 +376,11 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
   let useCompacted := width.loadCompacts kind mask || (hasUnknownGuard && width.canCompact kind)
   let envOk := fastInValidatedNvidiaEnvelopeArr kind width mask addrsNat
-  let (bcf0, mw0, ex0) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
+  let (bcf0, mw, ex) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
   let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
-  let (bcf1, mw, ex) :=
-    if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)
-    else (bcf0, mw0, ex0)
-  let bcf := bcf1 && envOk
+  -- Sound atomic contention check: never suppress atomic contention on known multi-lane masks
+  -- or unknown predicates. Genuine Hopper/Blackwell `ELECT` yields a singleton `mask` (`mw = 1`).
+  let bcf := bcf0 && envOk
   let alignBytes := width.bytesPerAccess
   let mut mis := false
   for i in [0:32] do

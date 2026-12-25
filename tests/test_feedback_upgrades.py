@@ -1812,6 +1812,126 @@ ret;
         _, _, ctc = _audit(nm, _kwrap(body))
         assert ("ptx_cfg_cert_theorem" in ctc) is exp_cfg, (nm, exp_cfg)
 
+    # 8. Strict conservative generic-address provenance & --suggest-fix envelope enforcement:
+    #    8a. `shr.u64 %rd3, %rd2, 0` + `ld.param.u32` offset on generic load & store
+    for nm, mem_op in [
+        ("gen_shr_ld", "ld.volatile.u32 %r5, [%rd5];"),
+        ("gen_shr_st", "st.volatile.u32 [%rd5], %r2;"),
+    ]:
+        gptx = f""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry {nm}(.param .u32 k_param_0)
+.reqntid 32, 1, 1
+{{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u32 %r1, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  add.u32 %r4, %r3, %r1;
+  mov.u64 %rd1, buf;
+  cvta.shared.u64 %rd2, %rd1;
+  shr.u64 %rd3, %rd2, 0;
+  cvt.u64.u32 %rd4, %r4;
+  add.u64 %rd5, %rd3, %rd4;
+  {mem_op}
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}}
+"""
+        rg, kg, ctg = _audit(nm, gptx)
+        assert rg == 1
+        assert kg["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+        assert kg["parametric_sites"][0]["worst_way"] == 32
+        assert "ptx_cfg_cert_theorem" not in ctg
+
+    #    8b. Laundered unknown pointer op (`brev.b64`) + `ld.param.u32` offset MUST fail closed as unresolved!
+    launder = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry gen_launder(.param .u32 k_param_0)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u32 %r1, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  add.u32 %r4, %r3, %r1;
+  mov.u64 %rd1, buf;
+  cvta.shared.u64 %rd2, %rd1;
+  brev.b64 %rd3, %rd2;
+  cvt.u64.u32 %rd4, %r4;
+  add.u64 %rd5, %rd3, %rd4;
+  ld.volatile.u32 %r5, [%rd5];
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}
+"""
+    rl, kl, ctl = _audit("gen_launder", launder)
+    assert rl == 1
+    assert kl["unresolved_generic_mem_ops"] == 1
+    assert "ptx_cfg_cert_theorem" not in ctl
+
+    #    8c. `.param .u64 .ptr .shared` generic load MUST be classified `.shared` (not `.nonShared`)!
+    ptr_shared = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry gen_ptr_shared(.param .u64 .ptr .shared .align 16 k_param_0)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<6>;
+  .shared .align 16 .b8 buf[8192];
+  ld.param.u64 %rd3, [k_param_0];
+  mov.u32 %r2, %tid.x;
+  shl.b32 %r3, %r2, 7;
+  cvt.u64.u32 %rd4, %r3;
+  add.u64 %rd5, %rd3, %rd4;
+  ld.volatile.u32 %r5, [%rd5];
+  ld.volatile.shared.u32 %r0, [buf+4096];
+  ret;
+}
+"""
+    rp, kp, ctp = _audit("gen_ptr_shared", ptr_shared)
+    assert rp == 1
+    assert kp["parametric_sites"][0]["verdict"] == "ALWAYS_CONFLICT"
+    assert "ptx_cfg_cert_theorem" not in ctp
+
+    #    8d. `--suggest-fix` on paired-broadcast wide load (`a_l = 64*(l/2)` under `b128`):
+    #        bijective swizzle preserves pairwise duplication outside `inValidatedNvidiaEnvelope`,
+    #        so `--suggest-fix` MUST NOT emit a clean suggestion or `BankConflictFree` cert!
+    pair6 = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry pair6_env()
+.reqntid 32, 1, 1
+{
+  .reg .b32 %r<9>;
+  .shared .align 16 .b8 buf[8192];
+  mov.u32 %r1, %laneid;
+  shr.u32 %r2, %r1, 1;
+  shl.b32 %r3, %r2, 6;
+  mov.u32 %r4, buf;
+  add.u32 %r4, %r3, %r4;
+  ld.volatile.shared.v4.u32 {%r5,%r6,%r7,%r8}, [%r4];
+  ret;
+}
+"""
+    p6_f = tmp_path / "pair6_env.ptx"
+    p6_c = tmp_path / "pair6_env.lean"
+    p6_f.write_text(pair6, encoding="utf-8")
+    r6 = _run_lean("audit-ptx", "--arch", "sm_90a", "--suggest-fix", "--json", "--emit-cert", str(p6_c), str(p6_f))
+    assert r6.returncode == 0
+    d6 = json.loads(r6.stdout)
+    assert d6["kernels"][0]["conflicts"] == 1
+    assert d6.get("suggested_fixes", []) == []
+    c6_txt = p6_c.read_text(encoding="utf-8") if p6_c.exists() else ""
+    assert "suggested_swizzle" not in c6_txt and "suggested_pad" not in c6_txt and "BankConflictFree" not in c6_txt
+
 
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
