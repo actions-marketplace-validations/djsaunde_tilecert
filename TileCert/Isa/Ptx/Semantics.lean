@@ -416,14 +416,18 @@ theorem checkTmemInstrBounds_iff (shape : TmemShape) (mult : Nat) (packing : Tme
 
 /-- **Whole-Program Soundness Spec (`AllPtxSitesBcf`):**
     Asserts that every sliced `smemMem` instruction reached during 32-lane execution of `prog`
-    satisfies `MaskedBankConflictFree` under its exact predicate mask. -/
+    both lies within TileCert's silicon-validated NVIDIA hardware envelope
+    (`inValidatedNvidiaEnvelope`) and satisfies `MaskedBankConflictFree` under its exact
+    predicate mask. -/
 def AllPtxSitesBcf : PtxWarpState → List PtxInstr → Prop
   | _, [] => True
   | st, ins :: rest =>
       (match ins with
        | .smemMem _ w kind guard addrOp off =>
            match st.evalOperand addrOp with
-           | some va => MaskedBankConflictFree kind w (st.evalGuardMask guard) (ptxSiteAddrFn va off)
+           | some va =>
+               inValidatedNvidiaEnvelope kind w (st.evalGuardMask guard) (ptxSiteAddrFn va off) = true ∧
+               MaskedBankConflictFree kind w (st.evalGuardMask guard) (ptxSiteAddrFn va off)
            | none => True
        | _ => True) ∧
       AllPtxSitesBcf (stepPtxInstr st ins) rest
@@ -436,14 +440,17 @@ def checkAllPtxSitesBcf : PtxWarpState → List PtxInstr → Bool
         match ins with
         | .smemMem _ w kind guard addrOp off =>
             match st.evalOperand addrOp with
-            | some va => checkPtxSiteBcf kind w (st.evalGuardMask guard) va off
+            | some va =>
+                inValidatedNvidiaEnvelope kind w (st.evalGuardMask guard) (ptxSiteAddrFn va off) &&
+                checkPtxSiteBcf kind w (st.evalGuardMask guard) va off
             | none => true
         | _ => true
       okHere && checkAllPtxSitesBcf (stepPtxInstr st ins) rest
 
 /-- **End-to-End Whole-Program Soundness & Completeness Theorem:**
     `checkAllPtxSitesBcf st prog = true` iff EVERY sliced SMEM site in `prog` provably
-    satisfies `MaskedBankConflictFree` under the exact 32-lane NVPTX operational semantics. -/
+    lies in `inValidatedNvidiaEnvelope` and satisfies `MaskedBankConflictFree` under the
+    exact 32-lane NVPTX operational semantics. -/
 theorem checkAllPtxSitesBcf_eq_true_iff (st : PtxWarpState) (prog : List PtxInstr) :
     checkAllPtxSitesBcf st prog = true ↔ AllPtxSitesBcf st prog := by
   induction prog generalizing st with
@@ -458,8 +465,9 @@ theorem checkAllPtxSitesBcf_eq_true_iff (st : PtxWarpState) (prog : List PtxInst
           cases h : st.evalOperand addrOp with
           | none => simp [h]
           | some va =>
-              simp only [h]
-              exact checkPtxSiteBcf_eq_true_iff kind w (st.evalGuardMask guard) va off
+              simp only [h, Bool.and_eq_true]
+              exact and_congr_right fun _ =>
+                checkPtxSiteBcf_eq_true_iff kind w (st.evalGuardMask guard) va off
       | _ => simp
 
 

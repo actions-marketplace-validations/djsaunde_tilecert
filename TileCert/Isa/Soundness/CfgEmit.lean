@@ -251,7 +251,7 @@ private def computeHasDivergentCondBranch (k : ParsedPtxKernel) : Bool := Id.run
     conservative `CompactedBankConflictFree`. -/
 private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
     Option (List PtxCertCfgBlock × List Nat × List Nat × Option Nat × List Nat × Nat × String × Bool × Std.HashSet Nat) := Id.run do
-  if cfg.blocks.isEmpty || cfg.blocks.size > 128 || k.insts.size > 4096 then
+  if k.hasParseError || cfg.blocks.isEmpty || cfg.blocks.size > 128 || k.insts.size > 4096 then
     return none
   -- Sound multi-warp `%tid.x` lowering:
   -- * `.reqntid 32, *, *`: `%tid.x = %laneid` (full 32-lane warp).

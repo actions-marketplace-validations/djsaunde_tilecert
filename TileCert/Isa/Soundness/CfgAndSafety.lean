@@ -1158,7 +1158,7 @@ private def checkPtxSiteSafe (smemLimitBytes maxBaseBytes : Nat) (kind : AccessK
         let addr := ptxSiteAddrFn va off
         let bcfOk :=
           match absMask? with
-          | some m => isAtMostOneLane32 m || (fastMaskedBankStats kind w m addr).1
+          | some m => isAtMostOneLane32 m || (inValidatedNvidiaEnvelope kind w m addr && (fastMaskedBankStats kind w m addr).1)
           | none   => fastCompactedBankConflictFree kind w fullWarpMask32 addr
         let bndOk := checkMaskedPtxSmemInBounds w absMask smemLimitBytes addr
         let raceOk :=
@@ -1171,7 +1171,7 @@ private def checkPtxSiteSafe (smemLimitBytes maxBaseBytes : Nat) (kind : AccessK
         let noWrap := (List.finRange 32).all fun l => decide (addr l < 2 ^ 31)
         let bcfOk :=
           match absMask? with
-          | some m => isAtMostOneLane32 m || (fastMaskedBankStats kind w m addr).1
+          | some m => isAtMostOneLane32 m || (inValidatedNvidiaEnvelope kind w m addr && (fastMaskedBankStats kind w m addr).1)
           | none   => fastCompactedBankConflictFree kind w fullWarpMask32 addr
         let bndOk :=
           decide (maxBaseBytes < 2 ^ 31) &&
@@ -1256,7 +1256,7 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
                   rw [Bool.or_eq_true] at hbcf
                   rcases hbcf with hone | hfast
                   · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w m _ hone
-                  · exact (fastMaskedBankStats_bcf_iff kind w m _).mp hfast
+                  · exact (fastMaskedBankStats_bcf_iff kind w m _).mp (Bool.and_eq_true _ _ |>.mp hfast).2
               | none =>
                   rw [hopt] at hbcf
                   dsimp only at hbcf
@@ -1290,7 +1290,7 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
                   rcases hbcf with hone | hfast
                   · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w m _ hone
                   · exact (maskedBankConflictFree_ptxSite_shifted kind w m va off base h128 hbase hlt).mpr
-                      ((fastMaskedBankStats_bcf_iff kind w m _).mp hfast)
+                      ((fastMaskedBankStats_bcf_iff kind w m _).mp (Bool.and_eq_true _ _ |>.mp hfast).2)
               | none =>
                   rw [hopt] at hbcf
                   dsimp only at hbcf

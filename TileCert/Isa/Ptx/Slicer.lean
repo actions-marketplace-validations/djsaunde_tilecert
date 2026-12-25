@@ -100,12 +100,13 @@ def lastLtSorted? (arr : Array Nat) (bound : Nat) : Option Nat := Id.run do
   return some arr[lo]!
 
 /-- Collect all definitions of `tok` reaching `beforePc` in `k`/`cfg`, preserving earlier
-    definitions across predicated writes (`@%p mov/ld/...`) because a predicated definition
-    does not kill the prior value on lanes where the predicate is false. -/
+    definitions across predicated writes (`@%p mov/ld/...`) AND traversing all CFG predecessors
+    including loop back-edges and self-loops (`pp ≥ pbb`, full `[startPc, endPc)` block scan)
+    so loop-carried updates appearing after `beforePc` are never missed. -/
 def reachingDefs (k : ParsedPtxKernel) (allDefs : Std.HashMap String (Array Nat)) (cfg : PtxCfg)
     (tok : String) (beforePc : Nat) : Array Nat := Id.run do
   let some candsAll := allDefs[tok]? | return #[]
-  let some lastBefore := lastLtSorted? candsAll beforePc | return #[]
+  if candsAll.isEmpty then return #[]
   let isPredAt (pc : Nat) : Bool :=
     pc < k.insts.size && k.insts[pc]!.pred.isSome
   let collectInBlock (startPc hiPc : Nat) : Array Nat × Bool := Id.run do
@@ -123,7 +124,8 @@ def reachingDefs (k : ParsedPtxKernel) (allDefs : Std.HashMap String (Array Nat)
             break
           curHi := pcLast
     return (acc, killed)
-  if candsAll.size == 1 && !isPredAt lastBefore then return #[lastBefore]
+  if candsAll.size == 1 && candsAll[0]! < beforePc && !isPredAt candsAll[0]! then
+    return #[candsAll[0]!]
   let useBb := if beforePc < cfg.pcToBb.size then cfg.pcToBb[beforePc]! else 0
   let mut found : Array Nat := #[]
   if useBb < cfg.blocks.size then
@@ -132,8 +134,9 @@ def reachingDefs (k : ParsedPtxKernel) (allDefs : Std.HashMap String (Array Nat)
     for d in localDefs do
       if !found.contains d then found := found.push d
     if killed then return found.qsort (· < ·)
-  -- Bounded CFG predecessor BFS using O(log D) per-block PC range lookup
-  let mut visited : Std.HashSet Nat := ({} : Std.HashSet Nat).insert useBb
+  -- Full cyclic CFG predecessor DFS (including back-edges and self-loops on `useBb`)
+  -- using O(log D) per-block PC range lookup over the full `[pBb.startPc, pBb.endPc)`.
+  let mut visited : Std.HashSet Nat := {}
   let mut stack : Array Nat := if useBb < cfg.blocks.size then cfg.blocks[useBb]!.preds else #[]
   while !stack.isEmpty do
     let pbb := stack[stack.size - 1]!
@@ -142,15 +145,16 @@ def reachingDefs (k : ParsedPtxKernel) (allDefs : Std.HashMap String (Array Nat)
     visited := visited.insert pbb
     if pbb < cfg.blocks.size then
       let pBb := cfg.blocks[pbb]!
-      let hiPc := min beforePc pBb.endPc
-      let (blkDefs, killed) := collectInBlock pBb.startPc hiPc
+      let (blkDefs, killed) := collectInBlock pBb.startPc pBb.endPc
       for d in blkDefs do
         if !found.contains d then found := found.push d
       if !killed then
         for pp in pBb.preds do
-          if !visited.contains pp && pp < pbb then stack := stack.push pp
+          if !visited.contains pp then stack := stack.push pp
   if found.isEmpty then
-    return #[lastBefore]
+    match lastLtSorted? candsAll beforePc with
+    | some lastBefore => return #[lastBefore]
+    | none => return #[]
   return found.qsort (· < ·)
 
 def symExprSizeBounded (cap : Nat) : SymPtxExpr → Nat
@@ -215,14 +219,20 @@ def simplifyRingMod (op : PtxBinOp) (l r : SymPtxExpr) : SymPtxExpr :=
 
 def combinePaths (op : PtxBinOp) (lhs rhs : Array SymPtxExpr) (maxPaths : Nat) : Array SymPtxExpr := Id.run do
   let mut out : Array SymPtxExpr := #[]
+  let mut truncated := false
   for l in lhs do
     for r in rhs do
+      if out.size ≥ maxPaths then
+        truncated := true
+        break
       out := out.push (simplifyRingMod op l r)
-      if out.size ≥ maxPaths then return out
+    if truncated then break
+  if truncated then
+    out := out.push (.var "opaque_path_trunc")
   return out
 
 def symHasPhi : SymPtxExpr → Bool
-  | .var nm => nm.startsWith "phi_" || nm == "opaque_budget"
+  | .var nm => nm.startsWith "phi_" || nm == "opaque_budget" || nm == "opaque_path_trunc"
   | .const _ | .k2 | .stage _ | .iv _ | .argAligned _ _ => false
   | .bin _ a b => symHasPhi a || symHasPhi b
   | .unOp _ a => symHasPhi a
@@ -278,7 +288,9 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
   let tokActive := active.any (fun p => p.1 == tok)
   if !tokActive then
     if let some cached := st0.memo[(tok, atPc)]? then
-      return if cached.size > maxPaths then cached.extract 0 maxPaths else cached
+      return if cached.size > maxPaths then
+        (cached.extract 0 maxPaths).push (.var "opaque_path_trunc")
+      else cached
   set { st0 with budget := st0.budget - 1 }
   -- Check affine loop IV before chasing cyclic edges (inner loop -> `k`, outer loop -> `k2`)
   match loopIvs[tok]? with
@@ -309,6 +321,7 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
     return #[.var ("phi_" ++ tok)]
   else
     let mut res : Array SymPtxExpr := #[]
+    let mut truncated := false
     for dPc in rdefs do
       let d := k.insts[dPc]!
       let canUseDefMemo :=
@@ -320,7 +333,9 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
         if canUseDefMemo then
           match stCur.defMemo[dPc]? with
           | some cached =>
-              pure (if cached.size > maxPaths then cached.extract 0 maxPaths else cached)
+              pure (if cached.size > maxPaths then
+                (cached.extract 0 maxPaths).push (.var "opaque_path_trunc")
+              else cached)
           | none => do
               let s ← slicePtxDef k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder
                 d dPc depth maxPaths ((tok, dPc) :: active) warpIdx siteActiveMask evalPred?
@@ -332,9 +347,13 @@ partial def slicePtxToken (k : ParsedPtxKernel) (cfg : PtxCfg)
           slicePtxDef k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder
             d dPc depth maxPaths ((tok, dPc) :: active) warpIdx siteActiveMask evalPred?
       for e in sub do
+        if res.size ≥ maxPaths then
+          truncated := true
+          break
         res := res.push e
-        if res.size ≥ maxPaths then break
-      if res.size ≥ maxPaths then break
+      if truncated then break
+    if truncated then
+      res := res.push (.var "opaque_path_trunc")
     -- Under a potentially divergent conditional branch, multiple reaching definitions that yield
     -- distinct lane expressions can execute on different lanes of the SAME reconverged warp.
     -- Evaluating each path in isolation would miss cross-branch bank conflicts, so widen to opaque.
@@ -437,35 +456,46 @@ where
     else if decodePtxCvtaShared? dop d.srcs then
       recSlice d.srcs[0]!
     else if let some (isRight, isWrap) := decodePtxShfB32? dop d.srcs then
-      let shVal? : Option Nat ←
+      let shVals? : Option (Array Nat) ←
         match parseIntConst? d.srcs[2]! with
-        | some iv => pure (some ((iv % (0x100000000 : Int)).toNat))
+        | some iv => pure (some #[((iv % (0x100000000 : Int)).toNat)])
         | none => do
-            let sp ← recSlice d.srcs[2]! 1
-            match sp[0]? with
-            | some (SymPtxExpr.const v) => pure (some v)
-            | _ => pure none
-      match shVal? with
-      | some sv =>
-          let s := if isWrap then sv % 32 else min sv 32
-          if isRight then
-            if s == 0 then
-              recSlice d.srcs[0]!
-            else if s ≥ 32 then
-              recSlice d.srcs[1]!
+            let sp ← recSlice d.srcs[2]!
+            if sp.isEmpty then pure none
             else
-              let a ← recSlice d.srcs[0]!
-              let b ← recSlice d.srcs[1]!
-              return combinePaths .bor (combinePaths .shr a #[.const s] maxPaths) (combinePaths .shl b #[.const (32 - s)] maxPaths) maxPaths
-          else
-            if s == 0 then
-              recSlice d.srcs[1]!
-            else if s ≥ 32 then
-              recSlice d.srcs[0]!
-            else
-              let a ← recSlice d.srcs[0]!
-              let b ← recSlice d.srcs[1]!
-              return combinePaths .bor (combinePaths .shl b #[.const s] maxPaths) (combinePaths .shr a #[.const (32 - s)] maxPaths) maxPaths
+              let mut vs : Array Nat := #[]
+              let mut allConst := true
+              for e in sp do
+                match e with
+                | SymPtxExpr.const v =>
+                    if !vs.contains v then vs := vs.push v
+                | _ => allConst := false
+              pure (if allConst then some vs else none)
+      match shVals? with
+      | some svs =>
+          let a ← recSlice d.srcs[0]!
+          let b ← recSlice d.srcs[1]!
+          let mut out : Array SymPtxExpr := #[]
+          let mut truncated := false
+          for sv in svs do
+            let s := if isWrap then sv % 32 else min sv 32
+            let sub :=
+              if isRight then
+                if s == 0 then a
+                else if s ≥ 32 then b
+                else combinePaths .bor (combinePaths .shr a #[.const s] maxPaths) (combinePaths .shl b #[.const (32 - s)] maxPaths) maxPaths
+              else
+                if s == 0 then b
+                else if s ≥ 32 then a
+                else combinePaths .bor (combinePaths .shl b #[.const s] maxPaths) (combinePaths .shr a #[.const (32 - s)] maxPaths) maxPaths
+            for e in sub do
+              if out.size ≥ maxPaths then
+                truncated := true
+                break
+              out := out.push e
+            if truncated then break
+          if truncated then out := out.push (.var "opaque_path_trunc")
+          return out
       | none => return #[.var "opaque_shf"]
     else if let some selpW := decodePtxSelp? dop d.srcs then
       let tp0 ← recSlice d.srcs[0]!
@@ -512,56 +542,123 @@ where
       else
         return applyUn unInfo.op a
     else if isExactPtxPrmtB32 dop d.srcs then
-      let a ← recSlice d.srcs[0]! 1
-      let b ← recSlice d.srcs[1]! 1
-      let sel ← recSlice d.srcs[2]! 1
-      if a.size > 0 && b.size > 0 && sel.size > 0 then
-        match a[0]!, b[0]!, sel[0]! with
-        | .const va, .const vb, .const vs =>
-            return #[.const (evalPtxPrmt (UInt32.ofNat va) (UInt32.ofNat vb) (UInt32.ofNat vs)).toNat]
-        | ae, be, se => return #[.prmt ae be se]
-      else return #[.var "opaque_prmt"]
+      let a ← recSlice d.srcs[0]!
+      let b ← recSlice d.srcs[1]!
+      let sel ← recSlice d.srcs[2]!
+      if a.isEmpty || b.isEmpty || sel.isEmpty then return #[.var "opaque_prmt"]
+      let mut out : Array SymPtxExpr := #[]
+      let mut truncated := false
+      for ae in a do
+        for be in b do
+          for se in sel do
+            if out.size ≥ maxPaths then truncated := true; break
+            let e := match ae, be, se with
+              | .const va, .const vb, .const vs =>
+                  .const (evalPtxPrmt (UInt32.ofNat va) (UInt32.ofNat vb) (UInt32.ofNat vs)).toNat
+              | _, _, _ => .prmt ae be se
+            out := out.push e
+          if truncated then break
+        if truncated then break
+      if truncated then out := out.push (.var "opaque_path_trunc")
+      return out
     else if let some mode := decodePtxShflB32? dop d.srcs then
       let srcPaths ← recSlice d.srcs[0]!
-      let offVal? : Option Nat ←
+      let offVals? : Option (Array Nat) ←
         match parseIntConst? d.srcs[1]! with
-        | some iv => pure (some ((iv % (0x100000000 : Int)).toNat))
+        | some iv => pure (some #[((iv % (0x100000000 : Int)).toNat)])
         | none => do
-            let opaths ← recSlice d.srcs[1]! 1
-            match opaths[0]? with
-            | some (SymPtxExpr.const v) => pure (some v)
-            | _ => pure none
-      let clampVal? : Option Nat ←
+            let opaths ← recSlice d.srcs[1]!
+            if opaths.isEmpty then pure none
+            else
+              let mut vs : Array Nat := #[]
+              let mut allConst := true
+              for e in opaths do
+                match e with
+                | SymPtxExpr.const v => if !vs.contains v then vs := vs.push v
+                | _ => allConst := false
+              pure (if allConst then some vs else none)
+      let clampVals? : Option (Array Nat) ←
         match parseIntConst? d.srcs[2]! with
-        | some iv => pure (some ((iv % (0x100000000 : Int)).toNat))
+        | some iv => pure (some #[((iv % (0x100000000 : Int)).toNat)])
         | none => do
-            let cpaths ← recSlice d.srcs[2]! 1
-            match cpaths[0]? with
-            | some (SymPtxExpr.const v) => pure (some v)
-            | _ => pure none
-      match offVal?, clampVal? with
-      | some ov, some cv =>
-          return srcPaths.map fun se =>
-            if !se.hasL then se else .shfl mode se ov cv
+            let cpaths ← recSlice d.srcs[2]!
+            if cpaths.isEmpty then pure none
+            else
+              let mut vs : Array Nat := #[]
+              let mut allConst := true
+              for e in cpaths do
+                match e with
+                | SymPtxExpr.const v => if !vs.contains v then vs := vs.push v
+                | _ => allConst := false
+              pure (if allConst then some vs else none)
+      match offVals?, clampVals? with
+      | some ovs, some cvs =>
+          let mut out : Array SymPtxExpr := #[]
+          let mut truncated := false
+          for se in srcPaths do
+            for ov in ovs do
+              for cv in cvs do
+                if out.size ≥ maxPaths then truncated := true; break
+                out := out.push (if !se.hasL then se else .shfl mode se ov cv)
+              if truncated then break
+            if truncated then break
+          if truncated then out := out.push (.var "opaque_path_trunc")
+          return out
       | _, _ => return #[.var "opaque_shfl"]
     else if isExactPtxBfeU32 dop d.srcs then
-      let a ← recSlice d.srcs[0]! 1
-      let p ← recSlice d.srcs[1]! 1
-      let l ← recSlice d.srcs[2]! 1
-      return if a.size > 0 && p.size > 0 && l.size > 0 then #[.bfe a[0]! p[0]! l[0]!] else #[.var "opaque_bfe"]
+      let a ← recSlice d.srcs[0]!
+      let p ← recSlice d.srcs[1]!
+      let l ← recSlice d.srcs[2]!
+      if a.isEmpty || p.isEmpty || l.isEmpty then return #[.var "opaque_bfe"]
+      let mut out : Array SymPtxExpr := #[]
+      let mut truncated := false
+      for ae in a do
+        for pe in p do
+          for le in l do
+            if out.size ≥ maxPaths then truncated := true; break
+            out := out.push (.bfe ae pe le)
+          if truncated then break
+        if truncated then break
+      if truncated then out := out.push (.var "opaque_path_trunc")
+      return out
     else if isExactPtxBfiB32 dop d.srcs then
-      let f ← recSlice d.srcs[0]! 1
-      let a ← recSlice d.srcs[1]! 1
-      let p ← recSlice d.srcs[2]! 1
-      let l ← recSlice d.srcs[3]! 1
-      return if f.size > 0 && a.size > 0 && p.size > 0 && l.size > 0 then #[.bfi f[0]! a[0]! p[0]! l[0]!] else #[.var "opaque_bfi"]
+      let f ← recSlice d.srcs[0]!
+      let a ← recSlice d.srcs[1]!
+      let p ← recSlice d.srcs[2]!
+      let l ← recSlice d.srcs[3]!
+      if f.isEmpty || a.isEmpty || p.isEmpty || l.isEmpty then return #[.var "opaque_bfi"]
+      let mut out : Array SymPtxExpr := #[]
+      let mut truncated := false
+      for fe in f do
+        for ae in a do
+          for pe in p do
+            for le in l do
+              if out.size ≥ maxPaths then truncated := true; break
+              out := out.push (.bfi fe ae pe le)
+            if truncated then break
+          if truncated then break
+        if truncated then break
+      if truncated then out := out.push (.var "opaque_path_trunc")
+      return out
     else if isExactPtxLop3B32 dop d.srcs then
-      let a ← recSlice d.srcs[0]! 1
-      let b ← recSlice d.srcs[1]! 1
-      let c ← recSlice d.srcs[2]! 1
+      let a ← recSlice d.srcs[0]!
+      let b ← recSlice d.srcs[1]!
+      let c ← recSlice d.srcs[2]!
       let imm := parseIntConst? d.srcs[3]!
       match imm with
-      | some iv => return if a.size > 0 && b.size > 0 && c.size > 0 then #[.lop3 a[0]! b[0]! c[0]! iv.toNat] else #[.var "opaque_lop3"]
+      | some iv =>
+          if a.isEmpty || b.isEmpty || c.isEmpty then return #[.var "opaque_lop3"]
+          let mut out : Array SymPtxExpr := #[]
+          let mut truncated := false
+          for ae in a do
+            for be in b do
+              for ce in c do
+                if out.size ≥ maxPaths then truncated := true; break
+                out := out.push (.lop3 ae be ce iv.toNat)
+              if truncated then break
+            if truncated then break
+          if truncated then out := out.push (.var "opaque_path_trunc")
+          return out
       | none => return #[.var "opaque_lop3"]
     else return #[.var ("opaque_" ++ bop)]
 

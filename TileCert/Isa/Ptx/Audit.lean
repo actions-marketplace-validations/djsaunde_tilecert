@@ -445,6 +445,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
   let mut errors : Array String := #[]
   let mut warnings : Array String := #[]
+  if k.hasParseError then
+    warnings := warnings.push "Unrecognized or malformed PTX statement encountered; failing closed (refusing clean certification)"
   for se in syncErrors do
     errors := errors.push se
   if !checkTmemCtaGroupConsistent ctaSummary then
@@ -830,6 +832,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       normPaths := normPaths.push expr
     let hasOpaqueSibling := normPaths.any (fun e => !e.onlyLK)
     let mut cleanCandidate? : Option PtxSiteResult := none
+    let mut siteOutsideEnvelope := false
+    let mut siteNonExhaustive := false
     for pi in [0:paths.size] do
       let exprRaw := paths[pi]!
       let exprNorm := normalizeRingStage exprRaw
@@ -858,6 +862,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       let mut worstUncompWay := 1
       let mut misaligned := false
       let mut writeRace := false
+      let mut isLoopExhaustive := true
+      let mut outsideEnvelope := false
 
       if !hasExtraIv then
         let mut p1 :=
@@ -870,10 +876,25 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           else match affK2? with
             | some st => ptxPeriod128 st
             | none    => 16
+        let mut capped := false
         if p1 * p2 * nStage > 512 then
+          capped := true
           if p2 > 8 then p2 := 8
           if p1 * p2 * nStage > 512 then
             p1 := max 1 (512 / max 1 (p2 * nStage))
+        let kExh :=
+          if !hasK then true
+          else if affK?.isSome then !capped
+          else match loopTripBoundForSlot? cfg loopIvs pcI 0 with
+            | some tb => tb ≤ p1
+            | none    => false
+        let k2Exh :=
+          if !hasK2 then true
+          else if affK2?.isSome then !capped
+          else match loopTripBoundForSlot? cfg loopIvs pcI 1 with
+            | some tb2 => tb2 ≤ p2
+            | none     => false
+        isLoopExhaustive := kExh && k2Exh
 
         ivStrides :=
           (match affK? with | some s => [s] | none => []) ++
@@ -890,6 +911,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+              if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
+                outsideEnvelope := true
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
               if useCompacted && mw > 1 then
@@ -907,13 +930,19 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         ivStrides := slotInfos.toList.filterMap (fun (_, a?, _) => a?)
         let prodOf (ps : Array Nat) : Nat := ps.foldl (· * ·) nStage
         let mut periods : Array Nat := slotInfos.map (fun (_, _, per) => max 1 per)
+        let mut cappedExtra := false
         if prodOf periods > 512 then
+          cappedExtra := true
           for cap in ([8, 4, 2, 1] : List Nat) do
             let mut idx := periods.size
             while idx > 0 && prodOf periods > 512 do
               idx := idx - 1
               if periods[idx]! > cap then
                 periods := periods.set! idx cap
+        isLoopExhaustive := (!cappedExtra) && (slotInfos.zip periods).all fun ((sl, a?, _), per) =>
+          a?.isSome || match loopTripBoundForSlot? cfg loopIvs pcI sl with
+            | some tb => tb ≤ per
+            | none    => false
         let tupleCount := periods.foldl (· * ·) 1
         let slotArr := slotInfos.map (fun (sl, _, _) => sl)
         let arrLen := (slotArr.foldl max 0) + 1
@@ -933,6 +962,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 if ab > 1 && !misaligned && (a % ab != 0) then
                   misaligned := true
             let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
+            if !fastInValidatedNvidiaEnvelopeArr kind w activeMask addrs then
+              outsideEnvelope := true
             if mw > worstWay then worstWay := mw
             if ex > worstExcess then worstExcess := ex
             if useCompacted && mw > 1 then
@@ -991,6 +1022,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
               let (_, mw, ex) := fastMaskedBankStatsArrC kind w wComp wMask wAddrs
+              if !fastInValidatedNvidiaEnvelopeArr kind w wMask wAddrs then
+                outsideEnvelope := true
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
               if wComp && mw > 1 then
@@ -1300,7 +1333,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         sites := sites.push siteRec
         cleanCandidate? := none
         break
-      else if !hasOpaqueSibling && !hasOpaqueWarp && cleanCandidate?.isNone then
+      else if outsideEnvelope then
+        siteOutsideEnvelope := true
+        warnings := warnings.push s!"Outside silicon-validated NVIDIA envelope (partial wide-load broadcast) at pc={pcI} ({op}): refusing clean certification"
+        cleanCandidate? := none
+      else if !isLoopExhaustive then
+        siteNonExhaustive := true
+        cleanCandidate? := none
+      else if !k.hasParseError && !hasOpaqueSibling && !hasOpaqueWarp && !siteOutsideEnvelope && !siteNonExhaustive && cleanCandidate?.isNone then
         cleanCandidate? := some siteRec
     if !didSlice then
       if let some siteRec := cleanCandidate? then
@@ -1309,7 +1349,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         if activeLanes < 32 then maskedSites := maskedSites + 1
         sitesBcf := sitesBcf + 1
         sites := sites.push siteRec
-    if !didSlice && parametricSites.size < 64 then
+    if !didSlice && !k.hasParseError && !siteOutsideEnvelope && parametricSites.size < 64 then
       let multiPath := normPaths.size > 1
       for expr in normPaths do
         -- Hard O(1) DAG-blowup guard: real parametric stride/offset expressions have

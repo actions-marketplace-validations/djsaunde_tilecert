@@ -304,6 +304,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
       let baseFn : Fin 32 → Nat := fun l => s.sampleAddrs[l.val]!
       if !s.hasLoopIv then
+        if !inValidatedNvidiaEnvelope kind w s.activeMask (fun l => s.sampleAddrs[l.val]!) then
+          continue
         if s.hasAlignedBase then
           lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (active_lanes={s.activeLanes}, explicit 128B base-alignment hypothesis). -/"
           lines := lines.push s!"theorem {thmName}{userAssumeBinders} (base : Nat) (hBase : base % 128 = 0) :"

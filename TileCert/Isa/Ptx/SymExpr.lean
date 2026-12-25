@@ -163,7 +163,7 @@ def detectLoopIvs (k : ParsedPtxKernel) (cfg : PtxCfg) :
       if ins.isLabel then continue
       if let some dst := ins.dst then
         let bop := fastBeforeDot ins.opcode
-        if (bop == "add" || bop == "sub") && ins.srcs.size ≥ 2 then
+        if ins.pred.isNone && (bop == "add" || bop == "sub") && ins.srcs.size ≥ 2 then
           let s0 := trimS ins.srcs[0]!
           let s1 := trimS ins.srcs[1]!
           if s0 == dst then
@@ -184,13 +184,27 @@ def detectLoopIvs (k : ParsedPtxKernel) (cfg : PtxCfg) :
     for (reg, stride) in updates.toList do
       if nonAffine.contains reg || stride == 0 then continue
       let mut initPc? : Option Nat := none
+      let mut multiInit := false
       let mut p := hdrStart
       while p > 0 do
         p := p - 1
         let ins := k.insts[p]!
         if !ins.isLabel && ins.dst == some reg then
-          initPc? := some p
-          break
+          match initPc? with
+          | none =>
+              if ins.pred.isSome then
+                multiInit := true
+                break
+              initPc? := some p
+          | some prevPc =>
+              -- If another def exists in an earlier basic block before the loop header,
+              -- do not pick a single textual def blindly.
+              let bb1 := if prevPc < cfg.pcToBb.size then cfg.pcToBb[prevPc]! else 0
+              let bb2 := if p < cfg.pcToBb.size then cfg.pcToBb[p]! else 0
+              if bb1 != bb2 then
+                multiInit := true
+                break
+      if multiInit then continue
       if let some ipc := initPc? then
         -- Detect optional constant trip bound for positive affine IVs initialized to 0
         let mut tripB? : Option Nat := none
