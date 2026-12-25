@@ -39,11 +39,17 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
     let ins := k.insts[pc]!
     if ins.isLabel then
       isLeader := isLeader.set! pc true
-    else if ins.opcode.startsWith "bra" || ins.opcode == "ret" || ins.opcode == "exit" then
+    else if ins.opcode.startsWith "bra" || ins.opcode.startsWith "brx" || ins.opcode == "ret" || ins.opcode == "exit" then
       if pc + 1 < n then isLeader := isLeader.set! (pc + 1) true
       if ins.opcode.startsWith "bra" && ins.srcs.size > 0 then
         if let some tpc := resolvePtxLabel? k pc (trimS ins.srcs[0]!) then
           if tpc < n then isLeader := isLeader.set! tpc true
+      else if ins.opcode.startsWith "brx" && ins.srcs.size > 1 then
+        let jtLbl := trimS ins.srcs[1]!
+        if let some tgts := k.branchTargets[jtLbl]? then
+          for tgt in tgts do
+            if let some tpc := resolvePtxLabel? k pc tgt then
+              if tpc < n then isLeader := isLeader.set! tpc true
   let mut leaders : Array Nat := #[]
   for pc in [0:n] do
     if isLeader[pc]! then leaders := leaders.push pc
@@ -66,6 +72,25 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
       if last.opcode == "ret" || last.opcode == "exit" then
         if last.pred.isSome && idx + 1 < blocks.size then
           succs := succs.push (idx + 1)
+      else if last.opcode.startsWith "brx" then
+        let mut added := false
+        if last.srcs.size > 1 then
+          let jtLbl := trimS last.srcs[1]!
+          if let some tgts := k.branchTargets[jtLbl]? then
+            for tgt in tgts do
+              if let some tpc := resolvePtxLabel? k lastPc tgt then
+                if tpc < n then
+                  let tbb := pcToBb[tpc]!
+                  if !succs.contains tbb then succs := succs.push tbb
+                  added := true
+        -- Conservative fallback if `.branchtargets` table wasn't resolved: jump to any labeled BB
+        if !added then
+          for bIdx in [0:blocks.size] do
+            let b0 := blocks[bIdx]!
+            if b0.startPc < n && k.insts[b0.startPc]!.isLabel && !succs.contains bIdx then
+              succs := succs.push bIdx
+        if last.pred.isSome && idx + 1 < blocks.size then
+          if !succs.contains (idx + 1) then succs := succs.push (idx + 1)
       else if last.opcode.startsWith "bra" then
         if last.srcs.size > 0 then
           if let some tpc := resolvePtxLabel? k lastPc (trimS last.srcs[0]!) then
@@ -250,18 +275,22 @@ def SymPtxExpr.eval (e : SymPtxExpr) (lane kVal : Nat) (k2Val : Nat := 0) (stage
         (UInt32.ofNat (c.eval lane kVal k2Val stageVal)) imm).toNat
   | .bfe a pos len =>
       let av := a.eval lane kVal k2Val stageVal
-      let p := pos.eval lane kVal k2Val stageVal &&& 31
-      let l := len.eval lane kVal k2Val stageVal &&& 31
-      let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      ((av >>> p) &&& mask) % m32
+      let p := pos.eval lane kVal k2Val stageVal &&& 0xFF
+      let l := len.eval lane kVal k2Val stageVal &&& 0xFF
+      if p ≥ 32 then 0
+      else
+        let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        ((av >>> p) &&& mask) % m32
   | .bfi f a pos len =>
       let fv := f.eval lane kVal k2Val stageVal
       let av := a.eval lane kVal k2Val stageVal
-      let p := pos.eval lane kVal k2Val stageVal &&& 31
-      let l := len.eval lane kVal k2Val stageVal &&& 31
-      let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      let insMask := (m <<< p) &&& 0xFFFFFFFF
-      (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
+      let p := pos.eval lane kVal k2Val stageVal &&& 0xFF
+      let l := len.eval lane kVal k2Val stageVal &&& 0xFF
+      if p ≥ 32 then av % m32
+      else
+        let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        let insMask := (m <<< p) &&& 0xFFFFFFFF
+        (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
   | .unOp op a =>
       (evalPtxUnOp op (UInt32.ofNat (a.eval lane kVal k2Val stageVal))).toNat
   | .prmt a b sel =>
@@ -289,8 +318,14 @@ theorem SymPtxExpr.eval_lt (e : SymPtxExpr) (lane kVal : Nat) (k2Val : Nat := 0)
   | argAligned _ _ => simp [SymPtxExpr.eval]
   | bin _ _ _ _ _ => exact UInt32.toNat_lt _
   | lop3 _ _ _ _ _ _ _ => exact UInt32.toNat_lt _
-  | bfe _ _ _ _ _ _ => exact Nat.mod_lt _ (by decide)
-  | bfi _ _ _ _ _ _ _ _ => exact Nat.mod_lt _ (by decide)
+  | bfe a pos len _ _ _ =>
+      simp only [SymPtxExpr.eval]
+      split
+      · decide
+      · exact Nat.mod_lt _ (by decide)
+  | bfi f a pos len _ _ _ _ =>
+      simp only [SymPtxExpr.eval]
+      split <;> exact Nat.mod_lt _ (by decide)
   | unOp _ _ _ => exact UInt32.toNat_lt _
   | prmt _ _ _ _ _ _ => exact UInt32.toNat_lt _
   | shfl mode _ off clamp ih => exact ih (evalPtxShflLane mode (lane % 32) off clamp)
@@ -422,21 +457,27 @@ def SymPtxExpr.reqParamBits : SymPtxExpr → Nat → Option Nat
       if needBits == 0 then some 0
       else match pos, len with
         | .const p, .const l =>
-            let sh := p &&& 31
-            let effL := min needBits (min 32 l)
-            if effL == 0 then some 0
-            else if effL + sh ≤ 32 then a.reqParamBits (effL + sh)
-            else none
+            let sh := p &&& 0xFF
+            let effLen := min 32 (l &&& 0xFF)
+            if sh ≥ 32 then some 0
+            else
+              let effL := min needBits effLen
+              if effL == 0 then some 0
+              else if effL + sh ≤ 32 then a.reqParamBits (effL + sh)
+              else none
         | _, _ => if !a.usesParam && !pos.usesParam && !len.usesParam then some 0 else none
   | .bfi f a pos len, needBits =>
       if needBits == 0 then some 0
       else match pos, len with
         | .const p, .const l =>
-            let sh := p &&& 31
-            let fNeed := if sh ≥ needBits then 0 else min (needBits - sh) l
-            match f.reqParamBits fNeed, a.reqParamBits needBits with
-            | some x, some y => some (max x y)
-            | _, _ => none
+            let sh := p &&& 0xFF
+            let effLen := min 32 (l &&& 0xFF)
+            if sh ≥ 32 then a.reqParamBits needBits
+            else
+              let fNeed := if sh ≥ needBits then 0 else min (needBits - sh) effLen
+              match f.reqParamBits fNeed, a.reqParamBits needBits with
+              | some x, some y => some (max x y)
+              | _, _ => none
         | _, _ => if !f.usesParam && !a.usesParam && !pos.usesParam && !len.usesParam then some 0 else none
   | .prmt a b sel, needBits =>
       if needBits == 0 || (!a.usesParam && !b.usesParam && !sel.usesParam) then some 0 else none
@@ -552,18 +593,22 @@ def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr → Opt
       | .brev | .clz | .popc | .absS => none
   | .bfe a (.const pos) (.const len) => do
       let sa ← a.toBv32Lean? pMap
-      let p := pos &&& 31
-      let l := min 32 len
-      let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      some s!"(({sa} >>> {p}#32) &&& {m}#32)"
+      let p := pos &&& 0xFF
+      let l := min 32 (len &&& 0xFF)
+      if p ≥ 32 then some "0#32"
+      else
+        let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        some s!"(({sa} >>> {p}#32) &&& {m}#32)"
   | .bfi f a (.const pos) (.const len) => do
       let sf ← f.toBv32Lean? pMap
       let sa ← a.toBv32Lean? pMap
-      let p := pos &&& 31
-      let l := min 32 len
-      let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      let sm := (m <<< p) &&& 0xFFFFFFFF
-      some s!"(({sa} &&& (~~~{sm}#32)) ||| ((({sf} &&& {m}#32) <<< {p}#32)))"
+      let p := pos &&& 0xFF
+      let l := min 32 (len &&& 0xFF)
+      if p ≥ 32 then some sa
+      else
+        let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        let sm := (m <<< p) &&& 0xFFFFFFFF
+        some s!"(({sa} &&& (~~~{sm}#32)) ||| ((({sf} &&& {m}#32) <<< {p}#32)))"
   | _ => none
 
 @[inline] def natPow2Factor256 (c : Nat) : Nat := pow2Factor256 c
@@ -765,18 +810,22 @@ def SymPtxExpr.evalWithParam2 (e : SymPtxExpr) (pv1 pv2 : String) (p1Val p2Val l
         (UInt32.ofNat (c.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal)) imm).toNat
   | .bfe a pos len =>
       let av := a.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal
-      let p := pos.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 31
-      let l := len.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 31
-      let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      ((av >>> p) &&& mask) % m32
+      let p := pos.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 0xFF
+      let l := len.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 0xFF
+      if p ≥ 32 then 0
+      else
+        let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        ((av >>> p) &&& mask) % m32
   | .bfi f a pos len =>
       let fv := f.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal
       let av := a.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal
-      let p := pos.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 31
-      let l := len.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 31
-      let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      let insMask := (m <<< p) &&& 0xFFFFFFFF
-      (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
+      let p := pos.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 0xFF
+      let l := len.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal &&& 0xFF
+      if p ≥ 32 then av % m32
+      else
+        let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        let insMask := (m <<< p) &&& 0xFFFFFFFF
+        (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
   | .unOp op a =>
       (evalPtxUnOp op (UInt32.ofNat (a.evalWithParam2 pv1 pv2 p1Val p2Val lane kVal k2Val stageVal))).toNat
   | .prmt a b sel =>
@@ -884,18 +933,22 @@ def SymPtxExpr.evalMulti (e : SymPtxExpr) (lane : Nat) (ivVals : Array Nat) (stV
         (UInt32.ofNat (c.evalMulti lane ivVals stVal)) imm).toNat
   | .bfe a pos len =>
       let av := a.evalMulti lane ivVals stVal
-      let p := pos.evalMulti lane ivVals stVal &&& 31
-      let l := len.evalMulti lane ivVals stVal &&& 31
-      let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      ((av >>> p) &&& mask) % m32
+      let p := pos.evalMulti lane ivVals stVal &&& 0xFF
+      let l := len.evalMulti lane ivVals stVal &&& 0xFF
+      if p ≥ 32 then 0
+      else
+        let mask := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        ((av >>> p) &&& mask) % m32
   | .bfi f a pos len =>
       let fv := f.evalMulti lane ivVals stVal
       let av := a.evalMulti lane ivVals stVal
-      let p := pos.evalMulti lane ivVals stVal &&& 31
-      let l := len.evalMulti lane ivVals stVal &&& 31
-      let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
-      let insMask := (m <<< p) &&& 0xFFFFFFFF
-      (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
+      let p := pos.evalMulti lane ivVals stVal &&& 0xFF
+      let l := len.evalMulti lane ivVals stVal &&& 0xFF
+      if p ≥ 32 then av % m32
+      else
+        let m := if l ≥ 32 then 0xFFFFFFFF else (1 <<< l) - 1
+        let insMask := (m <<< p) &&& 0xFFFFFFFF
+        (((av &&& (0xFFFFFFFF ^^^ insMask)) ||| (((fv &&& m) <<< p) &&& insMask)) &&& 0xFFFFFFFF) % m32
   | .unOp op a =>
       (evalPtxUnOp op (UInt32.ofNat (a.evalMulti lane ivVals stVal))).toNat
   | .prmt a b sel =>
