@@ -452,6 +452,20 @@ structure ParsedPtxKernel where
   /-- True if any unrecognized or malformed statement was encountered during parsing (forces
       fail-closed refusal of clean verdicts and whole-CFG/AST certificates). -/
   hasParseError     : Bool := false
+  /-- True if any `.reg` declaration binds a bare (non-`%`) identifier (outside canonical NVVM PTX). -/
+  hasBareRegDecl    : Bool := false
+  /-- True if any inner `{ ... }` scope declares a `.reg` or label (outside canonical NVVM PTX). -/
+  hasInnerScopeDecl : Bool := false
+  /-- True if non-canonical PTX syntax appeared (multiline/same-line `.loc`/`.file`/`.reqntid`,
+      whitespace before label `:`, or unrecognized body `.directive`). -/
+  hasNonCanonicalSyntax : Bool := false
+
+/-- Explicit canonical NVVM-emitted PTX subset accepted for whole-CFG Lean 4 certificate emission
+    (`ptx_cfg_cert_theorem`). Exotic hand-written PTX constructs (bare non-`%` registers, nested
+    scoped `.reg`/label shadowing, multiline or same-line `.loc` tricks, space-before-colon labels,
+    unknown directives, or malformed statements) are conservatively rejected at the CFG boundary. -/
+def ParsedPtxKernel.inCanonicalCfgSubset (k : ParsedPtxKernel) : Bool :=
+  !k.hasParseError && !k.hasBareRegDecl && !k.hasInnerScopeDecl && !k.hasNonCanonicalSyntax
 
 /-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
     Uses full PTX ISA §4.5.1 integer literal decoding (`0x` hex, `0b` binary, `0...` octal, decimal).
@@ -670,6 +684,9 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut nextScopeId : Nat := 1
   let mut nextRegUid : Nat := 0
   let mut hasParseError : Bool := false
+  let mut hasBareRegDecl : Bool := false
+  let mut hasInnerScopeDecl : Bool := false
+  let mut hasNonCanonicalSyntax : Bool := false
   let mut branchTargets : Std.HashMap String (Array String) := {}
   let mut lastLabel? : Option String := none
   let mut smemDecls : Std.HashMap String PtxSmemDecl := {}
@@ -839,6 +856,19 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     if isLineDirectiveAt bodyText pos then
       let start := pos
       pos := scanDirectiveEnd start
+      let rawSlice := fastSlice bodyText start pos
+      if rawSlice.contains '\n' then
+        hasNonCanonicalSyntax := true
+      -- Check if a non-whitespace token follows on the same physical line before `\n` (ignoring optional `;`)
+      let mut checkP := pos
+      if checkP < bn && fastByteAt bodyText checkP == 59 then checkP := checkP + 1
+      while checkP < bn do
+        let cb := fastByteAt bodyText checkP
+        if cb == 10 then break
+        else if cb == 32 || cb == 9 || cb == 13 then checkP := checkP + 1
+        else
+          hasNonCanonicalSyntax := true
+          break
       let stmt := (fastTrimSlice bodyText start pos).replace "\n" " " |>.replace "\r" " "
       if pos < bn && fastByteAt bodyText pos == 59 then
         pos := pos + 1
@@ -883,8 +913,11 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
       let colonPos := skipAllWs li
       if li > pos && colonPos < bn && fastByteAt bodyText colonPos == 58 &&
          !(colonPos + 1 < bn && fastByteAt bodyText (colonPos + 1) == 58) then
+        if colonPos > li then
+          hasNonCanonicalSyntax := true
         let lbl := fastSlice bodyText pos li
         if curScope > 0 then
+          hasInnerScopeDecl := true
           scopedLabels := scopedLabels.insert (curScope, lbl) insts.size
         else
           labels := labels.insert lbl insts.size
@@ -943,10 +976,12 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
         let isPred := fastHasSub stmt ".pred"
         let entries := parseRegDeclEntries stmt
         if curScope > 0 && !entries.isEmpty then
+          hasInnerScopeDecl := true
           let topIdx := regScopes.size - 1
           let wasEmpty := regScopes[topIdx]!.isEmpty
           let mut topM := regScopes[topIdx]!
           for (base, cnt?) in entries do
+            if !base.startsWith "%" then hasBareRegDecl := true
             let uid := nextRegUid
             nextRegUid := nextRegUid + 1
             let bareBase := if base.startsWith "%" then (base.drop 1).toString else base
@@ -967,6 +1002,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           let mut topM := regScopes[0]!
           for (base, cnt?) in entries do
             if !base.startsWith "%" then
+              hasBareRegDecl := true
               let uid := nextRegUid
               nextRegUid := nextRegUid + 1
               let scopedName := s!"{scopePrefix}0_{uid}_{base}"
@@ -991,6 +1027,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           else
             smemDecls := smemDecls.insert d.name d
         continue
+      if !(stmt.startsWith ".pragma" || stmt.startsWith ".local" || stmt.startsWith ".const" || stmt.startsWith ".param") then
+        hasNonCanonicalSyntax := true
       continue
 
     let mut pred? : Option String := none
@@ -1059,7 +1097,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
     ntidX? := ntidX?, ntidY? := ntidY?, ntidZ? := ntidZ?, maxThreadsPerCta? := maxThreadsPerCta?,
     predDecls := predDecls, rawSmemOpCount := rawSmemOpCount, branchTargets := branchTargets,
-    hasParseError := hasParseError
+    hasParseError := hasParseError, hasBareRegDecl := hasBareRegDecl,
+    hasInnerScopeDecl := hasInnerScopeDecl, hasNonCanonicalSyntax := hasNonCanonicalSyntax
   }
 
 /-- Extract `.reqntid` / `.maxntid` directives from a normalized (single-line) `.entry` header. -/

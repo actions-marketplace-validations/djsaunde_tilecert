@@ -241,17 +241,54 @@ private def computeHasDivergentCondBranch (k : ParsedPtxKernel) : Bool := Id.run
     if !uniformSet.contains preg then return true
   return false
 
-/-- Fail-closed lowering of a parsed `ParsedPtxKernel`'s `PtxCfg` into `List PtxCertCfgBlock`.
-    Assigns the largest referenced `.shared` symbol to the `base`-aligned primary origin `.zero`,
-    and binds any additional referenced `.shared` symbols to independent read-only `.uniform`
-    registers (requiring zero relative alignment or non-aliasing assumptions across symbols).
-    Rejects `call`, invalidates all destination registers of shared loads, predicated ALU ops,
-    and unmodeled register-writing instructions. Under any conditional branch, forces compactable
-    (`b64`/`b128`) loads to carry an unknown predicate guard so `checkPtxCertCfgBcf` verifies
-    conservative `CompactedBankConflictFree`. -/
+/-- Checkable lowered-CFG correspondence validator verifying that:
+    (1) source register/predicate interning maps `regIds` and `predIds` are injective;
+    (2) every branch target in `k.insts` resolves to a valid block present in `bb.succs`;
+    (3) every non-terminating block includes its fallthrough successor in `bb.succs`; and
+    (4) all successor indices lie strictly within `cfg.blocks.size`. -/
+private def verifyCfgLoweringCorrespondence (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (regIds predIds : Std.HashMap String Nat) (certBlockCount : Nat) : Bool := Id.run do
+  if certBlockCount != cfg.blocks.size then return false
+  let mut seenRegs : Std.HashSet Nat := {}
+  for (_, rid) in regIds.toList do
+    if seenRegs.contains rid then return false
+    seenRegs := seenRegs.insert rid
+  let mut seenPreds : Std.HashSet Nat := {}
+  for (_, pid) in predIds.toList do
+    if seenPreds.contains pid then return false
+    seenPreds := seenPreds.insert pid
+  for bbIdx in [0:cfg.blocks.size] do
+    let bb := cfg.blocks[bbIdx]!
+    for s in bb.succs do
+      if s ≥ cfg.blocks.size then return false
+    let mut lastNonLabel? : Option RawPtxInst := none
+    for pc in [bb.startPc : bb.endPc] do
+      let ins := k.insts[pc]!
+      if ins.isLabel then continue
+      lastNonLabel? := some ins
+      if ins.opcode.startsWith "bra" then
+        let some tgt := ins.srcs[0]? | return false
+        let some tgtPc := k.labels[trimS tgt]? | return false
+        if tgtPc ≥ cfg.pcToBb.size then return false
+        let tgtBb := cfg.pcToBb[tgtPc]!
+        if !bb.succs.contains tgtBb then return false
+    if let some lastIns := lastNonLabel? then
+      let isUncondTerm :=
+        lastIns.pred.isNone &&
+        (lastIns.opcode.startsWith "bra" || lastIns.opcode == "ret" || lastIns.opcode == "exit")
+      if !isUncondTerm && bbIdx + 1 < cfg.blocks.size then
+        if !bb.succs.contains (bbIdx + 1) then return false
+    else if bbIdx + 1 < cfg.blocks.size then
+      if !bb.succs.contains (bbIdx + 1) then return false
+  return true
+
+/-- Fail-closed lowering of a canonical NVVM `ParsedPtxKernel`'s `PtxCfg` into `List PtxCertCfgBlock`.
+    Enforces `k.inCanonicalCfgSubset` (zero parse errors, zero bare registers, zero inner-scope
+    declarations, zero multiline/same-line directive or space-before-colon label tricks) and
+    `verifyCfgLoweringCorrespondence` (4-way SMEM parity, binder injectivity, and complete CFG edges). -/
 private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
     Option (List PtxCertCfgBlock × List Nat × List Nat × Option Nat × List Nat × Nat × String × Bool × Std.HashSet Nat) := Id.run do
-  if k.hasParseError || cfg.blocks.isEmpty || cfg.blocks.size > 128 || k.insts.size > 4096 then
+  if !k.inCanonicalCfgSubset || cfg.blocks.isEmpty || cfg.blocks.size > 128 || k.insts.size > 4096 then
     return none
   -- Sound multi-warp `%tid.x` lowering:
   -- * `.reqntid 32, *, *`: `%tid.x = %laneid` (full 32-lane warp).
@@ -574,9 +611,10 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           defCounts := defCounts.insert d (defCounts.getD d 0 + 1)
       | _ => pure ()
     certBlocks := certBlocks.push { instrs := insOut.toList, succs := bb.succs.toList }
-  -- Mandatory site-inventory parity gate: every explicit shared-memory site recognized in the
-  -- source kernel must be lowered and retained in the emitted CFG certificate.
+  -- Mandatory site-inventory parity & lowered-CFG correspondence gate: every explicit
+  -- shared-memory site, binder identity, and CFG branch/fallthrough edge must match verbatim.
   if smemCount == 0 || smemCount != expectedSmemCount then return none
+  if !verifyCfgLoweringCorrespondence k cfg regIds predIds certBlocks.size then return none
   -- Count entry live-in register bindings (`baseRegId?` and `uniformRegIds`) as an initial definition
   -- so overwriting a live-in uniform register on one branch of a divergent join marks it multi-def.
   if let some bid := baseRegId? then
