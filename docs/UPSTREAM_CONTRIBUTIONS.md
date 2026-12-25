@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-22.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-25.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -15,7 +15,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `triton-lang/triton` | [#13292](https://github.com/triton-lang/triton/pull/13292) | Merged | Use 32 effective LDS banks for `<=32-bit` ops on AMD CDNA4 (`gfx950`, `-80.0%` `SQ_LDS_BANK_CONFLICT` on `solve_tril`, 1.02x to 1.03x faster on MI350X) |
 | `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Merged | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Merged | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 55.3x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.7x on `bf16/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
-| `turboderp-org/exllamav3` | [#800](https://github.com/turboderp-org/exllamav3/pull/800) | Merged (`dev`) | Specialize `moe_unswizzle_kernel` for integer planar rates (`1..8 bpw`, `group=2`) to eliminate hot-loop integer div/mod (2.00x to 3.03x faster on H100, up to 2.95 TB/s, -87% to -89.5% instructions) |
+| `turboderp-org/exllamav3` | [#800](https://github.com/turboderp-org/exllamav3/pull/800) | Merged | Specialize `moe_unswizzle_kernel` for integer planar rates (`1..8 bpw`, `group=2`) to eliminate hot-loop integer div/mod (2.00x to 3.03x faster on H100, up to 2.95 TB/s, -87% to -89.5% instructions) |
 | `HazyResearch/ThunderKittens` | [#229](https://github.com/HazyResearch/ThunderKittens/pull/229) | Merged | Eliminate SMEM bank conflicts and stack spills in Blackwell `mxfp8` and `nvfp4` quantize kernels (1.20x / 1.10x faster on B200) |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |

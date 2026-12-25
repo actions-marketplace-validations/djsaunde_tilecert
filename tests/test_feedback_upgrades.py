@@ -1725,6 +1725,21 @@ ret;
         assert any("Outside silicon-validated NVIDIA envelope" in w for w in kp.get("warnings", []))
         assert "ptx_cfg_cert_theorem" not in ctp and "ptx_ast_cert_theorem" not in ctp and "MaskedBankConflictFree" not in ctp
 
+    # 7. Canonical NVVM-PTX subset gate for whole-CFG cert emission (`inCanonicalCfgSubset`):
+    #    canonical NVVM PTX gets a whole-CFG cert, while non-canonical hand-written syntax
+    #    (bare registers, inner-scope `.reg`, same-line/multiline `.loc`, space-before-colon label)
+    #    is categorically refused for `ptx_cfg_cert_theorem` even when conflict-free!
+    for nm, body, exp_cfg in [
+        ("canon_clean", "add.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;", True),
+        ("noncanon_bare", ".reg .b32 tmp;\nshl.b32 tmp, %i, 2;\nadd.u32 %t, %base, tmp;\nst.volatile.shared.u32 [%t], %i;", False),
+        ("noncanon_inner", "{ .reg .b32 %r2; shl.b32 %r2, %i, 2; add.u32 %t, %base, %r2; st.volatile.shared.u32 [%t], %i; }", False),
+        ("noncanon_samelineloc", ".loc 1 2 0 shl.b32 %a, %i, 2;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;", False),
+        ("noncanon_multilineloc", ".loc 1\n2 0\nshl.b32 %a, %i, 2;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;", False),
+        ("noncanon_spacelabel", "L : shl.b32 %a, %i, 2;\nadd.u32 %t, %base, %a;\nst.volatile.shared.u32 [%t], %i;", False),
+    ]:
+        _, _, ctc = _audit(nm, _kwrap(body))
+        assert ("ptx_cfg_cert_theorem" in ctc) is exp_cfg, (nm, exp_cfg)
+
 
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
