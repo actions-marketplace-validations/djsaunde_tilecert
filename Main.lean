@@ -239,8 +239,14 @@ private def evalCommand (parts : List String) : Except String String :=
       | some w, some arr =>
           if hsz : arr.size = 32 then
             let addr : Fin 32 → Nat := fun l => arr[l.val]'(by omega)
-            let (bcf, maxWay, excess) := fastMaskedBankStats .load w fullWarpMask32 addr
-            .ok s!"{if bcf then 1 else 0},{maxWay},{excess}"
+            let res := fastMaskedBankStats .load w fullWarpMask32 addr
+            let resArr := fastMaskedBankStatsArr .load w fullWarpMask32 arr
+            let resC := fastMaskedBankStatsC .load w true fullWarpMask32 addr
+            let resArrC := fastMaskedBankStatsArrC .load w true fullWarpMask32 arr
+            if res != resArr || resC != resArrC then
+              .error s!"array-vs-functional mismatch on bankcheck {widthStr}"
+            else
+              .ok s!"{if res.1 then 1 else 0},{res.2.1},{res.2.2}"
           else
             .error "internal size error"
       | _, _ => .error s!"parse error: bankcheck {widthStr}"
@@ -249,8 +255,14 @@ private def evalCommand (parts : List String) : Except String String :=
       | some w, some kind, some mask, some arr =>
           if hsz : arr.size = 32 then
             let addr : Fin 32 → Nat := fun l => arr[l.val]'(by omega)
-            let (bcf, maxWay, excess) := fastMaskedBankStats kind w mask addr
-            .ok s!"{if bcf then 1 else 0},{maxWay},{excess}"
+            let res := fastMaskedBankStats kind w mask addr
+            let resArr := fastMaskedBankStatsArr kind w mask arr
+            let resC := fastMaskedBankStatsC kind w true mask addr
+            let resArrC := fastMaskedBankStatsArrC kind w true mask arr
+            if res != resArr || resC != resArrC then
+              .error s!"array-vs-functional mismatch on bankcheck_masked {widthStr} {kindStr} mask={mask}"
+            else
+              .ok s!"{if res.1 then 1 else 0},{res.2.1},{res.2.2}"
           else
             .error "internal size error"
       | _, _, _, _ => .error s!"parse error: bankcheck_masked {widthStr} {kindStr}"

@@ -53,6 +53,7 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"iv_strides\":{jsonNatList s.ivStrides}",
     s!"\"stage_mod\":{jsonOptNat s.stageMod}",
     s!"\"has_unresolved_guard\":{s.hasUnresolvedGuard}",
+    s!"\"unresolved_guard_cause\":{ptxJsonStr s.unresolvedGuardCause}",
     s!"\"compaction_triggered\":{s.compactionTriggered}",
     "\"evaluator\":\"tilecert_lean_native\"",
     "\"cert_replayed\":false"

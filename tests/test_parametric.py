@@ -46,7 +46,7 @@ def test_layer1_quack_uncapped_vs_capped_grid(tmp_path: Path, verify_lean_cert):
     assert ce is not None
     assert ce["param_n"] == 16384
     assert ce["swizzle"] == "Swizzle<4,4,3>"
-    assert ce["reason"] == "non_bijective_swizzle"
+    assert ce["reason"] == "non_involutive_swizzle"
 
     # Capped quack swizzle (bit_shift <= 5) passes all 9 grid points N=256..65536 and emits a Lean cert
     cert = tmp_path / "quack_capped_cert.lean"
@@ -342,7 +342,7 @@ def test_layer1_custom_grid_file_verified_and_counterexample(tmp_path: Path, ver
     d_bad = json.loads(r_bad.stdout)
     assert d_bad["verified"] is False
     assert d_bad["counterexample"]["param_n"] == 16384
-    assert d_bad["counterexample"]["reason"] == "non_bijective_swizzle"
+    assert d_bad["counterexample"]["reason"] == "non_involutive_swizzle"
 
 
 def test_layer2_ptx_periodicity_guard_2param_and_sarif_fix(tmp_path: Path):
@@ -701,7 +701,7 @@ def test_audit_defaults_param_tag_always_conflict_and_grid_autodiscovery(tmp_pat
     sarif_out = tmp_path / "grid.sarif"
     r_gbad = _run_py_cli(["audit", str(bad_dir), "--sarif", str(sarif_out)])
     assert r_gbad.returncode == 1
-    assert "[FAIL]" in r_gbad.stdout and "non_bijective_swizzle" in r_gbad.stdout
+    assert "[FAIL]" in r_gbad.stdout and "non_involutive_swizzle" in r_gbad.stdout
     sarif = json.loads(sarif_out.read_text())
     assert any(res["ruleId"] == "tilecert/parametric-grid-failure" for res in sarif["runs"][0]["results"])
 

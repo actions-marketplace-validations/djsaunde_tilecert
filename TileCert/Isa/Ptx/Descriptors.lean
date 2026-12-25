@@ -68,6 +68,7 @@ structure PtxSiteResult where
   ptxasFusedWidth?      : Option AccessWidth := none
   ptxasFusedMaxWay?     : Option Nat := none
   hasUnresolvedGuard    : Bool := false
+  unresolvedGuardCause  : String := "none"
   compactionTriggered   : Bool := false
   deriving Repr
 
@@ -81,7 +82,8 @@ instance : Inhabited PtxSiteResult where
 /-- Total shared-memory wavefronts for one warp execution of this site (`active base phases + excess conflict wavefronts`),
     accounting for both sparse-mask empty-phase skipping and Hopper/Ada/Blackwell quad compaction. -/
 def PtxSiteResult.totalWavefronts (s : PtxSiteResult) : Nat :=
-  let compacts := s.accessWidth.loadCompacts s.kind s.activeMask
+  let compacts := s.accessWidth.loadCompacts s.kind s.activeMask ||
+    (s.hasUnresolvedGuard && s.accessWidth.canCompact s.kind)
   let nPh := s.accessWidth.phaseCount compacts
   let lpp := s.accessWidth.phaseLanes compacts
   let basePh := (List.range nPh).foldl (fun acc p =>
@@ -924,7 +926,7 @@ partial def slicePtxKnownBits64M (k : ParsedPtxKernel) (cfg : PtxCfg)
   | some c => return (KnownBits64.const c, true)
   | none =>
     if active.contains tok then return (KnownBits64.top, false)
-    let rdefs := reachingDefs allDefs cfg tok atPc
+    let rdefs := reachingDefs k allDefs cfg tok atPc
     match rdefs.toList with
     | [dPc] =>
         let memo ← get
@@ -1028,7 +1030,7 @@ partial def slicePtxKnownBits64M (k : ParsedPtxKernel) (cfg : PtxCfg)
                     pure (⟨baseKb.mask &&& 0xFFFFFFFFFFFF0000, baseKb.val &&& 0xFFFFFFFFFFFF0000⟩, okC)
                 else pure (KnownBits64.top, okC)
               else pure (KnownBits64.top, okC)
-          else if (ptxShflModeOf? dop).isSome && d.srcs.size > 0 then
+          else if (decodePtxShflB32? dop d.srcs).isSome && d.srcs.size > 0 then
             recTok d.srcs[0]!
           else if bop == "bfi" && d.srcs.size ≥ 4 then
             let (f, c0) ← recTok d.srcs[0]!

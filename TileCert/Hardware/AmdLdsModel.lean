@@ -14,11 +14,13 @@
   - **CDNA4 (`gfx950` / MI350X, 24/24 exact cycle & cache-line match):**
       * 64-lane wavefront (`Fin 64`), 160 KiB LDS/CU, **128-byte** global L1/TCC cache-line
         coalescing (`TCP_TCC_READ_REQ_sum`).
-      * Every `ds_*` instruction executes in **2 half-wavefronts** (`lanes 0..31`, then `lanes 32..63`):
-        - `b8`/`b16`/`b32` (and `ds_read2_b32` per offset): **32 banks** (`word % 32`), 1 baseline cycle/half-wave
-        - `b64` / `ds_read_b64_tr_*`:                       **64 banks** (`word % 64`), 1 baseline cycle/half-wave
-        - `b96`/`b128`:                                     **64 banks** (`word % 64`), **2 baseline cycles/half-wave**
-          (any bank hit by ≤ 2 distinct dwords per 32-lane half-wavefront completes with 0 stalls!)
+      * Read path (`ds_read_*`) vs. store path (`ds_write_*`):
+        - `b8`/`b16`/`b32` (and `ds_read2_b32` per offset): **32 banks** (`word % 32`), 2 phases × 32 lanes
+        - `ds_read_b64` / `ds_read_b64_tr_*`:               **64 banks** (`word % 64`), 2 phases × 32 lanes
+        - `ds_read_b96`:                                    **64 banks** (`word % 64`), 2 phases × 32 lanes
+        - `ds_read_b128`:                                   **64 banks** (`word % 64`), **4 phases × 16 lanes**
+          partitioned by 3-bit quad parity `(q0, q6, q3, q5)` etc. (1 baseline cycle per 16-lane phase)
+        - `ds_write_b64`/`b96`/`b128`:                      **32 banks** (CDNA3 write datapath)
   - Hardware `SQ_LDS_BANK_CONFLICT` stalls count distinct 32-bit dwords per bank for BOTH loads
     (`ds_read_*`) and stores (`ds_write_*`); intra-wavefront write-write collisions are tracked
     separately via `MaskedAmdLdsWriteCollisionFree`.

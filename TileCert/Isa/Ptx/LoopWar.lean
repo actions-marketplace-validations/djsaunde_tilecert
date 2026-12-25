@@ -124,19 +124,22 @@ private def traceSmemBaseAndStaging (k : ParsedPtxKernel) (cfg : PtxCfg)
       continue
     if loopCarried.contains tok then
       isStaged := true
-    for dPc in reachingDefs allDefs cfg tok atPc do
+    for dPc in reachingDefs k allDefs cfg tok atPc do
       if visited.contains dPc then continue
       visited := visited.insert dPc
       let d := k.insts[dPc]!
       let dop := d.opcode
       let bop := fastBeforeDot dop
-      if bop == "mov" || bop == "cvt" || bop == "cvta" || bop == "selp" ||
-         bop == "mad" || bop == "bfe" || bop == "bfi" || bop == "lop3" || bop == "shf" ||
-         (ptxBinOpOf? dop).isSome || (ptxUnOpOf? dop).isSome then
+      if (decodePtxMov? dop d.srcs).isSome || (decodePtxCvt? dop d.srcs).isSome ||
+         decodePtxCvtaShared? dop d.srcs || (decodePtxSelp? dop d.srcs).isSome ||
+         (decodePtxMad? dop d.srcs).isSome || isExactPtxBfeU32 dop d.srcs ||
+         isExactPtxBfiB32 dop d.srcs || isExactPtxLop3B32 dop d.srcs ||
+         (decodePtxShfB32? dop d.srcs).isSome ||
+         (decodePtxBinOp? dop d.srcs).isSome || (decodePtxUnOp? dop d.srcs).isSome then
         let lim := if bop == "selp" then min 2 d.srcs.size
                    else if bop == "lop3" then min 3 d.srcs.size
                    else if bop == "mad" then min 3 d.srcs.size
-                   else if (ptxBinOpOf? dop).isSome then min 2 d.srcs.size
+                   else if (decodePtxBinOp? dop d.srcs).isSome then min 2 d.srcs.size
                    else min 1 d.srcs.size
         for si in [0:lim] do
           work := work.push (d.srcs[si]!, dPc)
@@ -177,7 +180,7 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
     match evalSmemOff32 k cfg allDefs baseSym constArgs tidXBase tidY warpId r2 atPc (depth + 1) with
     | some arr => return some (arr.map (· + off2))
     | none => return none
-  let rdefs := reachingDefs allDefs cfg tok atPc
+  let rdefs := reachingDefs k allDefs cfg tok atPc
   -- Pick the unique reaching def, OR if an inner-loop IV has a preheader def + back-edge
   -- self-update, pick the earliest (iter-0 preheader) def strictly before `atPc`.
   let dPc? : Option Nat :=
@@ -197,16 +200,16 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
   let d := k.insts[dPc]!
   if d.isLabel then return none
   let dop := d.opcode
-  let bop := fastBeforeDot dop
   let ev (x : String) := evalSmemOff32 k cfg allDefs baseSym constArgs tidXBase tidY warpId x dPc (depth + 1)
-  if (bop == "mov" || bop == "cvt" || bop == "cvta") && d.srcs.size ≥ 1 then
+  if ((decodePtxMov? dop d.srcs).isSome || (decodePtxCvt? dop d.srcs).isSome || decodePtxCvtaShared? dop d.srcs) && d.srcs.size ≥ 1 then
     return ev d.srcs[0]!
-  else if bop == "mad" && d.srcs.size ≥ 3 then
+  else if let some md := decodePtxMad? dop d.srcs then
+    if !md.cfgExact32 then return none
     match ev d.srcs[0]!, ev d.srcs[1]!, ev d.srcs[2]! with
     | some va, some vb, some vc =>
         return some ((Array.range 32).map fun i => va[i]! * vb[i]! + vc[i]!)
     | _, _, _ => return none
-  else if bop == "bfe" && d.srcs.size ≥ 3 then
+  else if isExactPtxBfeU32 dop d.srcs then
     match ev d.srcs[0]!, ev d.srcs[1]!, ev d.srcs[2]! with
     | some vs, some vp, some vl =>
         return some ((Array.range 32).map fun i =>
@@ -216,10 +219,9 @@ private partial def evalSmemOff32 (k : ParsedPtxKernel) (cfg : PtxCfg)
           if l == 0 || l ≥ 32 then Int.ofNat (s >>> p)
           else Int.ofNat ((s >>> p) &&& ((1 <<< l) - 1)))
     | _, _, _ => return none
-  else if isUnsafe64BitPtxOp dop d.srcs then
-    return none
-  else if let some bin := ptxBinOpOf? dop then
-    if d.srcs.size < 2 then return none
+  else if let some binInfo := decodePtxBinOp? dop d.srcs then
+    if binInfo.is16BitDst then return none
+    let bin := binInfo.op
     match ev d.srcs[0]!, ev d.srcs[1]! with
     | some va, some vb =>
         return some ((Array.range 32).map fun i =>
