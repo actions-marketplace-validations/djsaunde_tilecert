@@ -870,12 +870,17 @@ private partial def evalPtrProv (k : ParsedPtxKernel) (cfg : PtxCfg)
               else if is64 then
                 match k.paramSpaces[pname]? with
                 | some "shared" => .shared
-                | some "nonshared" | some "plain64" => .nonSharedPtr
+                | some "nonshared" => .nonSharedPtr
                 | some "scalar" => .scalar
                 | _ => .unknown
               else .unknown
-          else if (bop == "mov" || bop == "cvt" || bop == "neg" || bop == "abs" || bop == "not") && d.srcs.size == 1 then
+          else if (bop == "mov" || bop == "cvt") && d.srcs.size == 1 then
             evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
+          else if (bop == "neg" || bop == "abs" || bop == "not") && d.srcs.size == 1 then
+            match evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1) with
+            | .shared => .shared
+            | .scalar => .scalar
+            | _ => .unknown
           else if bop == "selp" && d.srcs.size ≥ 2 then
             let p0 := evalPtrProv k cfg allDefs d.srcs[0]! dPc visited' (fuel - 1)
             let p1 := evalPtrProv k cfg allDefs d.srcs[1]! dPc visited' (fuel - 1)

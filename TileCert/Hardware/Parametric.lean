@@ -1042,6 +1042,7 @@ inductive ParamFailureKind where
   | vectorAlignmentBroken  -- 2^M < vecBytes (breaks LDS.64 / LDS.128 vectorization!)
   | bufferSpanMismatch     -- bufBytes = 0 or bufBytes % spanSize ≠ 0
   | outOfBoundsAccess      -- some lane's swizzled access [sw(addr l), sw(addr l) + vecBytes) exceeds bufBytes
+  | outsideNvidiaEnvelope  -- partial wide-load broadcast exits silicon-validated NVIDIA envelope
   | loadBankConflict (way : Nat)
   | storeBankConflict (way : Nat)
   deriving Repr, BEq, DecidableEq
@@ -1639,9 +1640,11 @@ def checkSwizzledAddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWid
   let eval64 : Nat → Nat := fun l => if h : l < 64 then sw.applyNat (addr64 ⟨l, h⟩) else 0
   match arch with
   | .sm90 | .sm100 =>
-      if kind == .load && fastNvBcf w eval32 then (true, 1)
+      let swAddr : Fin 32 → Nat := fun l => sw.applyNat (addr32 l)
+      if !inValidatedNvidiaEnvelope kind w fullWarpMask32 swAddr then (false, 2)
+      else if kind == .load && fastNvBcf w eval32 then (true, 1)
       else
-        let (ok, mw, _) := fastMaskedBankStats kind w fullWarpMask32 (fun l => sw.applyNat (addr32 l))
+        let (ok, mw, _) := fastMaskedBankStats kind w fullWarpMask32 swAddr
         (ok, mw)
   | .cdna3 =>
       let aw := accessWidthToAmd w
@@ -1669,14 +1672,24 @@ def checkSwizzledAddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWid
           (ok, mw)
       (ok3 && ok4, max mw3 mw4)
 
+/-- True iff the swizzled read/write accesses lie inside the silicon-validated NVIDIA wide-load
+    applicability envelope (`inValidatedNvidiaEnvelope`) on SM90/SM100 (trivially true on AMD). -/
+def swizzledAccessesInEnvelope (arch : ParamArch) (w : AccessWidth) (sw : Swizzle)
+    (rdAddr32 wrAddr32 : Fin 32 → Nat) : Bool :=
+  match arch with
+  | .sm90 | .sm100 =>
+      inValidatedNvidiaEnvelope .load w fullWarpMask32 (fun l => sw.applyNat (rdAddr32 l)) &&
+      inValidatedNvidiaEnvelope .store w fullWarpMask32 (fun l => sw.applyNat (wrAddr32 l))
+  | .cdna3 | .cdna4 | .cdna3And4 => true
+
 /-- Check a single point in a parametric swizzle family for:
     1. Bijectivity (`|S| ≥ B`),
     2. Vector width & alignment safety (`pt.vecBytes ≥ w.bytesPerAccess`, `2^M ≥ pt.vecBytes`,
        and every lane's swizzled load/store address aligned to `w.bytesPerAccess`),
     3. Buffer span safety (`bufBytes > 0 ∧ bufBytes % spanSize = 0`),
-    4. Allocation in-bounds safety for all warp/wavefront lanes on BOTH loads and stores
-       (covering `[sw(addr l), sw(addr l) + pt.vecBytes)`, hence `[sw(addr l), sw(addr l) + w.bytesPerAccess)`),
-    5. 0 bank conflicts on BOTH column-strided loads (`.load`) AND row-strided stores (`.store`). -/
+    4. Allocation in-bounds safety for all warp/wavefront lanes on BOTH loads and stores,
+    5. Membership in the silicon-validated NVIDIA wide-load applicability envelope (`inValidatedNvidiaEnvelope`),
+    6. 0 bank conflicts on BOTH column-strided loads (`.load`) AND row-strided stores (`.store`). -/
 def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) :
     Option ParamFailureKind :=
   if !(pt.swizzle.B ≤ pt.swizzle.S.natAbs) then
@@ -1697,6 +1710,10 @@ def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
             swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
               (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)) then
     some .outOfBoundsAccess
+  else if !(swizzledAccessesInEnvelope arch w pt.swizzle
+              (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+              (fun l => l.val * pt.vecBytes)) then
+    some .outsideNvidiaEnvelope
   else
     let (rdOk, rdWay) := checkSwizzledAddrClean arch .load w pt.swizzle
       (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
@@ -1715,8 +1732,8 @@ def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
     bijective (`Swizzle.Valid`), vector-width and alignment safe (`pt.vecBytes ≥ w.bytesPerAccess`,
     `2^M ≥ pt.vecBytes`, and every lane's swizzled read/write address aligned to `w.bytesPerAccess`),
     buffer-span safe, in-bounds across all active lanes (`Fin 32` / `Fin 64`) on both reads and
-    writes, and bank-conflict-free under `.load` semantics for reads and `.store` semantics for
-    writes. -/
+    writes, inside `inValidatedNvidiaEnvelope` on SM90/SM100, and bank-conflict-free under `.load`
+    semantics for reads and `.store` semantics for writes. -/
 def ParamSwizzlePointValid (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) : Prop :=
   pt.swizzle.Valid ∧
   pt.vecBytes ≥ w.bytesPerAccess ∧
@@ -1733,6 +1750,9 @@ def ParamSwizzlePointValid (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
     (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) = true ∧
   swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
     (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) = true ∧
+  swizzledAccessesInEnvelope arch w pt.swizzle
+    (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+    (fun l => l.val * pt.vecBytes) = true ∧
   (checkSwizzledAddrClean arch .load w pt.swizzle
     (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
     (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes)).1 = true ∧
@@ -1744,7 +1764,7 @@ theorem ParamSwizzlePointValid.accessWidth_in_bounds_nv {arch : ParamArch}
     (hv : ParamSwizzlePointValid arch w pt) :
     (∀ l : Fin 32, pt.swizzle.applyNat (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes l) + w.bytesPerAccess ≤ pt.bufBytes) ∧
     (∀ l : Fin 32, pt.swizzle.applyNat (l.val * pt.vecBytes) + w.bytesPerAccess ≤ pt.bufBytes) := by
-  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _⟩
+  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _, _⟩
   have hrd := (swizzledAccessesInBounds_nv_iff arch hnv _ _ _ _ _).mp hbdRd
   have hwr := (swizzledAccessesInBounds_nv_iff arch hnv _ _ _ _ _).mp hbdWr
   exact ⟨fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hrd l),
@@ -1755,7 +1775,7 @@ theorem ParamSwizzlePointValid.accessWidth_in_bounds_amd {arch : ParamArch}
     (hv : ParamSwizzlePointValid arch w pt) :
     (∀ l : Fin 64, pt.swizzle.applyNat (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes l) + w.bytesPerAccess ≤ pt.bufBytes) ∧
     (∀ l : Fin 64, pt.swizzle.applyNat (l.val * pt.vecBytes) + w.bytesPerAccess ≤ pt.bufBytes) := by
-  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _⟩
+  rcases hv with ⟨_, hvec, _, _, _, _, _, hbdRd, hbdWr, _, _, _⟩
   have hrd := (swizzledAccessesInBounds_amd_iff arch hamd _ _ _ _ _).mp hbdRd
   have hwr := (swizzledAccessesInBounds_amd_iff arch hamd _ _ _ _ _).mp hbdWr
   exact ⟨fun l => Nat.le_trans (Nat.add_le_add_left hvec _) (hrd l),
@@ -1796,21 +1816,27 @@ theorem checkParamSwizzlePoint_none_sound (arch : ParamArch) (w : AccessWidth) (
               | false => simp [hbdRd, hbdWr] at h
               | true =>
                 simp only [hbdRd, hbdWr, Bool.and_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                cases hrd : checkSwizzledAddrClean arch .load w pt.swizzle
+                cases henv : swizzledAccessesInEnvelope arch w pt.swizzle
                     (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
-                    (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
-                | mk rdOk rdWay =>
-                  rw [hrd] at h
-                  cases rdOk
-                  · simp at h
-                  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                    cases hwr : checkSwizzledAddrClean arch .store w pt.swizzle
-                        (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
-                    | mk wrOk wrWay =>
-                      rw [hwr] at h
-                      cases wrOk
-                      · simp at h
-                      · exact ⟨h1, hvec.1, hvec.2, rfl, rfl, h3.1, h3.2, rfl, rfl, by simp, by simp⟩
+                    (fun l => l.val * pt.vecBytes) with
+                | false => simp [henv] at h
+                | true =>
+                  simp only [henv, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                  cases hrd : checkSwizzledAddrClean arch .load w pt.swizzle
+                      (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+                      (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
+                  | mk rdOk rdWay =>
+                    rw [hrd] at h
+                    cases rdOk
+                    · simp at h
+                    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                      cases hwr : checkSwizzledAddrClean arch .store w pt.swizzle
+                          (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+                      | mk wrOk wrWay =>
+                        rw [hwr] at h
+                        cases wrOk
+                        · simp at h
+                        · exact ⟨h1, hvec.1, hvec.2, rfl, rfl, h3.1, h3.2, rfl, rfl, rfl, by simp, by simp⟩
           · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = false := by
               by_cases ha : pt.bufBytes > 0
               · have hb : pt.bufBytes % pt.swizzle.spanSize ≠ 0 := fun heq => h3 ⟨ha, heq⟩
@@ -2638,7 +2664,7 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
   let pb := rule.padBytes
   let mkNvidia (modN alignN : Nat) (wName pPad pNoPad : String) (doc : List String := []) :=
     mkUniversalPadCertLines thmName eb pb modN alignN
-      s!"BankConflictFree .{wName} (fun l : Fin 32 => base + l.val * {thmName}_paddedBytes cols)"
+      s!"ValidatedNvidiaBankConflictFree .load .{wName} fullWarpMask32 (fun l : Fin 32 => base + l.val * {thmName}_paddedBytes cols)"
       pPad pNoPad "universal_bcf" doc
   let mkAmd (archName wName thmBase : String) (modN alignN : Nat) :=
     mkUniversalPadCertLines thmName eb pb modN alignN
@@ -2648,18 +2674,18 @@ def emitParametricPadLeanCert (thmName : String) (rule : ParamPadRule) : String 
     match rule.arch, rule.width with
     | .sm90, .b32 | .sm100, .b32 =>
         mkNvidia 8 4 "b32"
-          s!"exact (nvidia_col_stride_b32_bcf_iff base (cols * {eb} + {pb}) (by omega) (by omega)).mpr (by omega)"
-          s!"exact (nvidia_col_stride_b32_bcf_iff base (cols * {eb}) (by omega) halign).mpr (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b32 .load (by decide) base (cols * {eb} + {pb}) (by omega) (by omega) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b32 .load (by decide) base (cols * {eb}) (by omega) halign (by omega)"
           [ s!"/-- Universal proof: for ALL `base` and `cols` (with `cols * {eb}` 4B-aligned),",
-            s!"    applying `{thmName}_paddedBytes` is bank-conflict-free under `b32`. -/" ]
+            s!"    applying `{thmName}_paddedBytes` is hardware-validated bank-conflict-free under `b32`. -/" ]
     | .sm90, .b64 | .sm100, .b64 =>
         mkNvidia 16 8 "b64"
-          s!"exact nvidia_col_stride_b64_bcf base (cols * {eb} + {pb}) (by omega)"
-          s!"exact nvidia_col_stride_b64_bcf base (cols * {eb}) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b64 .load (by decide) base (cols * {eb} + {pb}) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b64 .load (by decide) base (cols * {eb}) (by omega)"
     | .sm90, .b128 | .sm100, .b128 =>
         mkNvidia 32 16 "b128"
-          s!"exact nvidia_col_stride_b128_bcf base (cols * {eb} + {pb}) (by omega)"
-          s!"exact nvidia_col_stride_b128_bcf base (cols * {eb}) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b128 .load (by decide) base (cols * {eb} + {pb}) (by omega)"
+          s!"exact validatedNvidiaBankConflictFree_col_stride_b128 .load (by decide) base (cols * {eb}) (by omega)"
     | .cdna3, .b32  => mkAmd "cdna3" "b32"  "amd_cdna3_col_stride_b32_bcf"  8  4
     | .cdna3, .b64  => mkAmd "cdna3" "b64"  "amd_cdna3_col_stride_b64_bcf"  16 8
     | .cdna3, .b128 => mkAmd "cdna3" "b128" "amd_cdna3_col_stride_b128_bcf" 32 16

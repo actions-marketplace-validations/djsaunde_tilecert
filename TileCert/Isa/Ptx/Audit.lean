@@ -1317,7 +1317,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         hasUnresolvedGuard := unresolvedGuard,
         unresolvedGuardCause := guardCause,
         compactionTriggered := compTrig,
-        inValidatedEnvelope := !outsideEnvelope
+        inValidatedEnvelope := !outsideEnvelope,
+        hasUnresolvedPaths := hasOpaqueSibling || hasOpaqueWarp || !isLoopExhaustive || normPaths.size > 1
       }
       if !bcf then
         -- Any concrete conflicting path immediately flags the site (even alongside opaque siblings).

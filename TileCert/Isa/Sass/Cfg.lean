@@ -195,6 +195,7 @@ def joinSassState (s1 s2 : SassState) : SassState := Id.run do
     rRegs, urRegs, urKb, bflySym, bflyPartner, pMasks, upVals, localMem,
     activeWarpMask := s1.activeWarpMask ||| s2.activeWarpMask,
     seenCondBranch := s1.seenCondBranch || s2.seenCondBranch,
+    hasUnknownBranchMask := s1.hasUnknownBranchMask || s2.hasUnknownBranchMask,
     sttmPending := s1.sttmPending || s2.sttmPending
   }
 
@@ -255,8 +256,10 @@ def refineBranchEdge (st : SassState) (pred? : Option (Bool × Bool × Nat))
             else st
         | _ => st
       let kb := st.evalPredKb (some p)
+      let exactPred := p.2.1 || (kb.mask.toNat &&& st.activeWarpMask) == st.activeWarpMask
       let laneMask := (if taken then kb32MayBeTrue kb else kb32MayBeFalse kb).toNat
-      { s1 with activeWarpMask := st.activeWarpMask &&& laneMask }
+      { s1 with activeWarpMask := st.activeWarpMask &&& laneMask,
+                hasUnknownBranchMask := st.hasUnknownBranchMask || !exactPred }
 
 def preserveNonZeroMask (baseMask : Nat) (s : SassState) : SassState :=
   if s.activeWarpMask == 0 then { s with activeWarpMask := baseMask } else s
@@ -357,6 +360,7 @@ structure ConcreteSmemEval where
   activeLanes         : Nat
   hasParamBase        : Bool
   inValidatedEnvelope : Bool := true
+  useCompacted        : Bool := false
 
 @[inline] def effectiveSmemMask (st : SassState) (ins : SassInstr) (width : AccessWidth) : Nat :=
   let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
@@ -374,7 +378,8 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   let some (addrsU32, isUnifAddr) := resolveConcreteAddr? mask aval | return none
   let addrsNat := addrsU32.map UInt32.toNat
   let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
-  let useCompacted := width.loadCompacts kind mask || (hasUnknownGuard && width.canCompact kind)
+  let hasUnknownMask := hasUnknownGuard || st.hasUnknownBranchMask
+  let useCompacted := width.loadCompacts kind mask || (hasUnknownMask && width.canCompact kind)
   let envOk := fastInValidatedNvidiaEnvelopeArr kind width mask addrsNat
   let (bcf0, mw, ex) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
   let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
@@ -427,7 +432,8 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
     misaligned := mis, writeRace := wr, idempotentRedMask := idemMask,
     activeMask := mask, activeLanes := actLanes,
     hasParamBase := aval.isParamBase,
-    inValidatedEnvelope := envOk
+    inValidatedEnvelope := envOk,
+    useCompacted := useCompacted
   }
 
 /-- Build the next-iteration loop-header state from `hdrSt` and `latchSt`:
@@ -455,7 +461,8 @@ def advanceLoopHeaderState (hdrSt latchSt : SassState) : Option SassState := Id.
     upVals := latchSt.upVals,
     localMem := latchSt.localMem,
     activeWarpMask := hdrSt.activeWarpMask,
-    seenCondBranch := hdrSt.seenCondBranch || latchSt.seenCondBranch
+    seenCondBranch := hdrSt.seenCondBranch || latchSt.seenCondBranch,
+    hasUnknownBranchMask := hdrSt.hasUnknownBranchMask || latchSt.hasUnknownBranchMask
   }
 
 /-- Merge a secondary concrete evaluation (from loop iteration `k ≥ 1` or non-zero `tid.y`/`warpid`)

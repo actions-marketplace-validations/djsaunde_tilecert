@@ -203,6 +203,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               misaligned := ev.misaligned, writeRace := ev.writeRace,
               idempotentRedMask := ev.idempotentRedMask,
               inValidatedEnvelope := ev.inValidatedEnvelope,
+              compacted := ev.useCompacted,
               hasParamBase := ev.hasParamBase, resolved := true,
               sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
             }
@@ -328,7 +329,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         let takenFeasible := stTaken.activeWarpMask != 0
         let fallFeasible := falls && stFall.activeWarpMask != 0
         if isIndirect && takenFeasible then
-          let stBrx := { stTaken with seenCondBranch := true }
+          let stBrx := { stTaken with seenCondBranch := true, hasUnknownBranchMask := true }
           brxJoin := if enteredViaStatic then some stBrx else mergeIntoOpt brxJoin stBrx
         if let some tpc := tgt? then
           if let some dstBlk := pcToBlk.get? tpc then

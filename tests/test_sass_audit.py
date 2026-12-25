@@ -871,6 +871,27 @@ def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tm
     assert kunk["sites"][0]["bank_conflict_free"] is False
     assert kunk["sites"][0]["max_way"] == 32
 
+    # Unknown-predicate branch around LDS.128 MUST match direct predication (2-way compaction hazard, no clean cert)!
+    sass_br = """
+        code for sm_90
+                Function : branch_comp
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDG.E R1, [R2.64] ;
+        /*0020*/  ISETP.NE.AND P0, PT, R1, RZ, PT ;
+        /*0030*/  @!P0 BRA 0x60 ;
+        /*0040*/  LEA R2, R0, RZ, 0x4 ;
+        /*0050*/  LDS.128 R4, [R2] ;
+        /*0060*/  EXIT ;
+"""
+    br_cert = tmp_path / "branch_comp.lean"
+    rbr = run_sass(sass_br, "--json", "--emit-cert", str(br_cert), tmp_path=tmp_path)
+    assert rbr.returncode == 0, rbr.stderr
+    kbr = json.loads(rbr.stdout)["kernels"][0]
+    assert kbr["conflict_sites"] == 1
+    assert kbr["sites"][0]["bank_conflict_free"] is False
+    assert kbr["sites"][0]["max_way"] == 2 and kbr["sites"][0]["excess_wavefronts"] == 2
+    assert "BankConflictFree" not in (br_cert.read_text() if br_cert.exists() else "")
+
     sass_real_race = """
 	code for sm_90a
 		Function : unguarded_write_race

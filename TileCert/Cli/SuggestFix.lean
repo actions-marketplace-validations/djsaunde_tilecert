@@ -85,14 +85,15 @@ def accessKindName : AccessKind → String
   | .atomic => "atomic"
 
 def suggestPtxFix? (archStr : String) (w : AccessWidth) (sampleAddrs : Array Nat)
-    (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32) : Option SuggestedPtxFix := Id.run do
+    (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32)
+    (forceCompacted : Bool := false) : Option SuggestedPtxFix := Id.run do
   if sampleAddrs.size < 32 then return none
   let addrs : Fin 32 → Nat := fun l => sampleAddrs[l.val]?.getD 0
   let arch : GpuArch :=
     if archStr.startsWith "sm_10" || archStr.startsWith "sm_11" || archStr.startsWith "sm_12" then .sm100
     else if archStr.startsWith "sm_9" then .sm90
     else .sm80
-  let useComp := w.loadCompacts kind activeMask
+  let useComp := w.loadCompacts kind activeMask || (forceCompacted && w.canCompact kind)
   let passesHardwareModel (cand : Array Nat) : Bool :=
     fastInValidatedNvidiaEnvelopeArr kind w activeMask cand &&
     (fastMaskedBankStatsArrC kind w useComp activeMask cand).1
@@ -122,8 +123,9 @@ def formatSuggestedPtxFix : SuggestedPtxFix → String
       s!"PAD_ROW_STRIDE(+{pad}B: stride {stride}B->{stride + pad}B, maxWay {om}->1)"
 
 def suggestPtxFixStr (archStr : String) (w : AccessWidth) (sampleAddrs : Array Nat)
-    (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32) : Option String :=
-  (suggestPtxFix? archStr w sampleAddrs kind activeMask).map formatSuggestedPtxFix
+    (kind : AccessKind := .load) (activeMask : Nat := fullWarpMask32)
+    (forceCompacted : Bool := false) : Option String :=
+  (suggestPtxFix? archStr w sampleAddrs kind activeMask forceCompacted).map formatSuggestedPtxFix
 
 def injectJsonFixes (baseJson : String) (fixes : List (String × Nat × String × String)) : String :=
   let fixObjs := fixes.map fun (kn, pc, op, fx) =>
@@ -134,14 +136,14 @@ def injectJsonFixes (baseJson : String) (fixes : List (String × Nat × String �
   else baseJson
 
 def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
-    (items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Array Nat)) : String := Id.run do
+    (items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat)) : String := Id.run do
   let mut thms : Array String := #[]
-  for (kIdx, kName, arch, pc, opcode, kind, effW, activeMask, sampleAddrs) in items do
-    if let some fx := suggestPtxFix? arch effW sampleAddrs kind activeMask then
+  for (kIdx, kName, arch, pc, opcode, kind, effW, activeMask, forceComp, sampleAddrs) in items do
+    if let some fx := suggestPtxFix? arch effW sampleAddrs kind activeMask forceComp then
       let wStr := accessWidthName effW
       let kStr := accessKindName kind
       let maskExpr := if activeMask == fullWarpMask32 then "fullWarpMask32" else toString activeMask
-      let useComp := effW.loadCompacts kind activeMask
+      let useComp := effW.loadCompacts kind activeMask || (forceComp && effW.canCompact kind)
       let kDoc := sanitizeCommentStr kName
       let opDoc := sanitizeCommentStr opcode
       match fx with
@@ -156,7 +158,7 @@ def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
           if useComp then
             thms := thms.push s!"theorem {nm}_bcf :"
             thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
-            thms := thms.push s!"  (fastMaskedBankStatsC_compacted_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
           else
             thms := thms.push s!"theorem {nm}_bcf :"
             thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
@@ -182,7 +184,7 @@ def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
           if useComp then
             thms := thms.push s!"theorem {nm}_bcf :"
             thms := thms.push s!"    CompactedBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) :="
-            thms := thms.push s!"  (fastMaskedBankStatsC_compacted_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
+            thms := thms.push s!"  (fastCompactedBankConflictFree_iff .{kStr} .{wStr} {maskExpr} _).mp (by decide)"
           else
             thms := thms.push s!"theorem {nm}_bcf :"
             thms := thms.push s!"    ValidatedNvidiaBankConflictFree .{kStr} .{wStr} {maskExpr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) :="
@@ -194,22 +196,22 @@ def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
   withImport.replace endMarker (body ++ endMarker)
 
 def appendPtxSuggestedFixCerts (certTxt : String) (kernels : Array PtxKernelResult) (hotOnly : Bool) : String := Id.run do
-  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Array Nat) := #[]
+  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
-      if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!hotOnly || s.inLoop) then
-        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.effectiveWidth, s.activeMask, s.sampleAddrs)
+      if !s.bankConflictFree && s.kind != .atomic && !s.hasUnresolvedPaths && s.impactTier != "likely-ptxas-fused" && (!hotOnly || s.inLoop) then
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.effectiveWidth, s.activeMask, s.hasUnresolvedGuard, s.sampleAddrs)
     kIdx := kIdx + 1
   appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Ptx" "" items
 
 def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array SassKernelResult) : String := Id.run do
-  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Array Nat) := #[]
+  let mut items : Array (Nat × String × String × Nat × String × AccessKind × AccessWidth × Nat × Bool × Array Nat) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
       if s.resolved && !s.bankConflictFree && s.kind != .atomic && s.sampleAddrs.size == 32 then
-        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.accessWidth, s.activeMask, s.sampleAddrs)
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.kind, s.accessWidth, s.activeMask, s.compacted, s.sampleAddrs)
     kIdx := kIdx + 1
   appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Sass" "SASS " items
 

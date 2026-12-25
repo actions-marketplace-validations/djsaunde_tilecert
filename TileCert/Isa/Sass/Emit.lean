@@ -94,17 +94,26 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       let wC := sassWidthCtor s.accessWidth
       let arrStr := String.intercalate ", " (s.sampleAddrs.toList.map toString)
       let opDoc := sanitizeCommentStr s.opcode
-      -- 1. Hardware-validated masked bank-conflict-freedom (`inValidatedNvidiaEnvelope ∧ MaskedBankConflictFree`)
+      -- 1. Hardware-validated masked (or conservative compacted) bank-conflict-freedom
       if s.bankConflictFree && s.inValidatedEnvelope &&
-         fastInValidatedNvidiaEnvelopeArr s.kind s.accessWidth s.activeMask s.sampleAddrs &&
-         (fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then
-        let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
-        lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-        lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
-        lines := lines.push ""
-        smemEmitted := smemEmitted + 1
+         fastInValidatedNvidiaEnvelopeArr s.kind s.accessWidth s.activeMask s.sampleAddrs then
+        if s.compacted then
+          if (fastMaskedBankStatsArrC s.kind s.accessWidth true s.activeMask s.sampleAddrs).1 then
+            let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
+            lines := lines.push s!"/-- Verified conservative compacted NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
+            lines := lines.push s!"theorem {thmName} :"
+            lines := lines.push s!"    CompactedBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+            lines := lines.push s!"  (fastCompactedBankConflictFree_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
+            lines := lines.push ""
+            smemEmitted := smemEmitted + 1
+        else if (fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then
+          let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
+          lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
+          lines := lines.push s!"theorem {thmName} :"
+          lines := lines.push s!"    ValidatedNvidiaBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+          lines := lines.push s!"  (validatedNvidiaBankConflictFree_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
+          lines := lines.push ""
+          smemEmitted := smemEmitted + 1
       -- 2. Byte-level write-race-freedom (disjoint `STS`) or idempotent post-`SHFL.BFLY` broadcast safety
       if s.kind == .store && !s.writeRace then
         if fastCheckMaskedWarpByteWriteRaceFreeArr s.accessWidth s.activeMask s.sampleAddrs then

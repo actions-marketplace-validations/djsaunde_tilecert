@@ -38,6 +38,7 @@ structure SassSiteResult where
   resolved         : Bool           -- true if concrete 32-lane address was recovered
   idempotentRedMask   : Option Nat := none -- non-zero XOR symmetry mask when colliding STS is proved idempotent
   inValidatedEnvelope : Bool := true       -- false when partial wide-load broadcast exits validated NVIDIA envelope
+  compacted           : Bool := false      -- true when conservative compacted phases were required (sparse/unknown guard or branch)
   sourceFile          : Option String := none
   sourceLine          : Option Nat := none
   deriving Repr

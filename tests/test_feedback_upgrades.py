@@ -1932,6 +1932,110 @@ ret;
     c6_txt = p6_c.read_text(encoding="utf-8") if p6_c.exists() else ""
     assert "suggested_swizzle" not in c6_txt and "suggested_pad" not in c6_txt and "BankConflictFree" not in c6_txt
 
+    # 9. Finite NVIDIA parametric grid envelope, --suggest-fix unresolved-guard/opaque refusal,
+    #    and unannotated `.param .u64` generic-address provenance fail-closed regressions:
+    #    9a. `grid.json`: 1-point SM90 b128 transpose with row_bytes=16 exits `inValidatedNvidiaEnvelope`
+    grid_f = tmp_path / "grid_outside_env.json"
+    grid_c = tmp_path / "grid_outside_env.lean"
+    grid_f.write_text(
+        '{"arch":"sm90","width":"b128","points":[{"B":0,"M":4,"S":3,"vec_bytes":16,"row_bytes":16,"buf_bytes":512,"access_pattern":"transpose"}]}',
+        encoding="utf-8",
+    )
+    rg_env = _run_lean("check-parametric", "--grid-file", str(grid_f), "--json", "--emit-cert", str(grid_c))
+    assert rg_env.returncode == 1
+    dg_env = json.loads(rg_env.stdout)
+    assert dg_env["verified"] is False and dg_env["counterexample"]["reason"] == "outside_nvidia_envelope"
+    assert not grid_c.exists()
+
+    #    9b. `fix.ptx`: runtime predicate bitmask on b128 load (`has_unresolved_guard=true`) MUST NOT
+    #        receive a full-warp-only `Swizzle<3,4,3>` repair that conflicts under sparse mask `0x11111111`
+    fix_ptx = tmp_path / "fix_unresolved_guard.ptx"
+    fix_c = tmp_path / "fix_unresolved_guard.lean"
+    fix_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry fix(.param .u32 bits) .reqntid 32,1,1 {
+  .reg .b32 %r<16>;
+  .reg .pred %q<4>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, buf;
+  ld.param.u32 %r5, [bits];
+  shr.u32 %r6, %r5, %r0;
+  and.b32 %r7, %r6, 1;
+  setp.ne.u32 %q0, %r7, 0;
+  shl.b32 %r2, %r0, 7;
+  add.u32 %r3, %r1, %r2;
+  @%q0 ld.volatile.shared.v4.u32 {%r8,%r9,%r10,%r11}, [%r3];
+  ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_fix = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--suggest-fix", "--json", "--emit-cert", str(fix_c), str(fix_ptx))
+    assert r_fix.returncode == 0
+    d_fix = json.loads(r_fix.stdout)
+    assert d_fix["kernels"][0]["conflicts"] == 1 and d_fix.get("suggested_fixes", []) == []
+    assert "suggested_swizzle" not in (fix_c.read_text(encoding="utf-8") if fix_c.exists() else "")
+
+    #    9c. `opaque.ptx`: predicated `brev.b32` sibling path MUST NOT receive a single-vector repair proof
+    opaq_ptx = tmp_path / "opaque_sibling.ptx"
+    opaq_c = tmp_path / "opaque_sibling.lean"
+    opaq_ptx.write_text(
+        """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry opaque(.param .u32 a) .reqntid 32,1,1 {
+  .reg .b32 %r<16>;
+  .reg .pred %q<4>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, buf;
+  shl.b32 %r2, %r0, 7;
+  add.u32 %r3, %r1, %r2;
+  ld.param.u32 %r5, [a];
+  setp.ne.u32 %q0, %r5, 0;
+  @%q0 brev.b32 %r3, %r5;
+  ld.volatile.shared.v4.u32 {%r8,%r9,%r10,%r11}, [%r3];
+  ret;
+}
+""",
+        encoding="utf-8",
+    )
+    r_op = _run_lean("audit-ptx", "--arch", "sm_90a", "--strict", "--suggest-fix", "--json", "--emit-cert", str(opaq_c), str(opaq_ptx))
+    assert r_op.returncode == 0
+    d_op = json.loads(r_op.stdout)
+    assert d_op["kernels"][0]["conflicts"] == 1 and d_op.get("suggested_fixes", []) == []
+    assert "suggested_swizzle" not in (opaq_c.read_text(encoding="utf-8") if opaq_c.exists() else "")
+
+    #    9d. `generic.ptx`: unannotated `.param .u64 a` tested against `cvta.shared.u64 buf` MUST fail closed
+    #        as `.unresolved` (never omitted from `--strict` or whole-CFG certificate!)
+    unann_gen = """.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry generic_plain64(.param .u64 a) .reqntid 32,1,1 {
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<6>;
+  .reg .pred %q<2>;
+  .shared .align 128 .b8 buf[8192];
+  mov.u32 %r0, %laneid;
+  ld.param.u64 %rd0, [a];
+  cvta.shared.u64 %rd1, buf;
+  setp.ne.u64 %q0, %rd0, %rd1;
+  @%q0 bra DONE;
+  mul.wide.u32 %rd2, %r0, 128;
+  add.u64 %rd3, %rd0, %rd2;
+  st.volatile.u32 [%rd3], %r0;
+DONE:
+  ld.volatile.shared.u32 %r4, [buf+4096];
+  ret;
+}
+"""
+    ru, ku, ctu = _audit("generic_plain64", unann_gen)
+    assert ru == 1 and ku["unresolved_generic_mem_ops"] == 1
+    assert "ptx_cfg_cert_theorem" not in ctu
+
 
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
