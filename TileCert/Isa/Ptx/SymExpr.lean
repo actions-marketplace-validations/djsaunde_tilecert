@@ -1014,15 +1014,11 @@ def SymPtxExpr.extractBv32Aligned4Shift? (pMap : List (String × String)) :
   | .bin .add a b =>
       match a.matchUniformShl4Bv32? pMap with
       | some (sb, s) =>
-          if b.paramVars? == some [] then
-            b.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
-          else none
+          b.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
       | none =>
           match b.matchUniformShl4Bv32? pMap with
           | some (sb, s) =>
-              if a.paramVars? == some [] then
-                a.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
-              else none
+              a.toBv32Lean? [] |>.map fun sl => (sb, s, sl)
           | none => none
   | _ => none
 
